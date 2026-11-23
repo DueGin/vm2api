@@ -1088,7 +1088,7 @@ export async function buildClaudeResetQuery({ cfg, id, transport, now } = {}) {
   })
 }
 
-export async function buildClaudeResetRedeem({ cfg, id, idempotencyKey, card, transport, now } = {}) {
+export async function buildClaudeResetRedeem({ cfg, id, idempotencyKey, card, transport, now, accountQuota } = {}) {
   const result = await redeemClaudeResetCredit({
     projectRoot: cfg.paths.project,
     vmId: id,
@@ -1098,6 +1098,16 @@ export async function buildClaudeResetRedeem({ cfg, id, idempotencyKey, card, tr
     ...(now ? { now } : {}),
   })
   if (!result.ok) return claudeResetFail(result)
+  // A confirmed reset clears the upstream window, but the passively sampled header
+  // keeps the pre-reset reading and outranks the `/usage` probe. Drop those samples
+  // so the quota guard stops rejecting large requests on an open window.
+  if (accountQuota?.invalidatePassiveWindows && Array.isArray(result.cleared) && result.cleared.length) {
+    try {
+      const vm = getVm(cfg.paths.project, id)
+      const accountId = accountIdOf(vm || { id }, cfg.paths.project || null)
+      if (accountId) accountQuota.invalidatePassiveWindows(accountId, result.cleared)
+    } catch {}
+  }
   return ok({
     vm_id: id,
     source: 'claude-reset-redeem',

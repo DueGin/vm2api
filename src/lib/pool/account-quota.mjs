@@ -148,6 +148,33 @@ export class AccountQuota {
     } catch {}
   }
 
+  /**
+   * A confirmed upstream reset (reset card, operator action) makes the passively
+   * sampled header stale. `shouldCopyOfficialToExtra` deliberately keeps a live
+   * high sample over a low official reading, so without this the pre-reset sample
+   * outlives the reset and the quota guard keeps rejecting large requests even
+   * though the window is open again. Drop the sample; the next `/usage` probe
+   * refills it.
+   */
+  invalidatePassiveWindows(accountId, cleared = []) {
+    if (!accountId) return null
+    const acc = this.repo.get(accountId)
+    if (!acc?.unified?.headers) return null
+    const names = { five_hour: '5h', '5h': '5h', seven_day: '7d', '7d': '7d' }
+    const keys = [...new Set((cleared || []).map((window) => names[window]).filter(Boolean))]
+    if (!keys.length) return null
+    let changed = false
+    for (const key of keys) {
+      if (!(key in acc.unified.headers)) continue
+      delete acc.unified.headers[key]
+      changed = true
+    }
+    if (!changed) return null
+    acc.unified.headers.exhausted_at = null
+    acc.unified.updated_at = new Date().toISOString()
+    return this.repo.save(acc)
+  }
+
   /** Archive the window that just rolled over; live headers win over the official probe, as in `_writeSessionWindow`. */
   _rollWindowHistory(acc) {
     if (!acc?.unified) return

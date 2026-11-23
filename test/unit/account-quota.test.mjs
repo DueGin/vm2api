@@ -1306,3 +1306,63 @@ test('a 限额查询 Fable hop that needs usage credits sets the same mark, and 
   assert.equal(cleared.fable_credits_required, undefined)
   assert.equal(cleared.model_denied_until[key], undefined)
 })
+
+test('a confirmed reset drops the passively sampled window that outranks the probe', () => {
+  const q = new AccountQuota({
+    dataDir: tmpDir(),
+    config: { quota: { safety_ratio: 1, weekly_safety_ratio: 1, block_on_5h: true, block_on_7d: true } },
+  })
+  q.ingestOAuthUsage('acc-reset', {
+    ok: true,
+    source: 'official-cc-usage',
+    usage_status: 200,
+    five_hour: { utilization: 0.12, status: 'allowed' },
+    seven_day: { utilization: 0.99, status: 'allowed_warning', resets_at: '2026-11-30T00:00:00Z' },
+    probed_at: '2026-11-23T07:54:00.000Z',
+  })
+  // The passive header sample carries the pre-reset weekly reading and, by design,
+  // outranks a low official probe so a stale 0 cannot wipe a live 99%.
+  const stale = q.repo.get('acc-reset')
+  stale.unified.headers = {
+    '5h': { utilization: 0.12, status: 'allowed', reset: null },
+    '7d': { utilization: 0.99, status: 'allowed_warning', reset: '1795741200' },
+    exhausted_at: '2026-11-23T07:00:00.000Z',
+    sampled_at: '2026-11-23T08:09:33.247Z',
+  }
+  q.repo.save(stale)
+  assert.equal(q.repo.get('acc-reset').unified.headers['7d'].utilization, 0.99)
+  // A reset card clears seven_day upstream; the panel reports it as cleared.
+  q.invalidatePassiveWindows('acc-reset', ['five_hour', 'seven_day', 'seven_day_overage_included'])
+  const headers = q.repo.get('acc-reset').unified.headers
+  assert.equal(headers['7d'], undefined)
+  assert.equal(headers['5h'], undefined)
+  assert.equal(headers.exhausted_at, null)
+  // The official window stays the source of truth after the sample is dropped.
+  const official = q.repo.get('acc-reset').unified.official
+  assert.equal(official['7d'].utilization, 0.99)
+})
+
+test('an unresolved or partial reset leaves untouched windows alone', () => {
+  const q = new AccountQuota({ dataDir: tmpDir(), config: {} })
+  q.ingestOAuthUsage('acc-partial', {
+    ok: true,
+    source: 'official-cc-usage',
+    usage_status: 200,
+    five_hour: { utilization: 0.4, status: 'allowed' },
+    seven_day: { utilization: 0.5, status: 'allowed' },
+    probed_at: '2026-11-23T07:54:00.000Z',
+  })
+  const acc = q.repo.get('acc-partial')
+  acc.unified.headers = {
+    '5h': { utilization: 0.4, status: 'allowed', reset: null },
+    '7d': { utilization: 0.5, status: 'allowed', reset: null },
+    sampled_at: '2026-11-23T08:09:33.247Z',
+  }
+  q.repo.save(acc)
+  q.invalidatePassiveWindows('acc-partial', [])
+  assert.equal(q.repo.get('acc-partial').unified.headers['7d'].utilization, 0.5)
+  q.invalidatePassiveWindows('acc-partial', ['five_hour'])
+  const headers = q.repo.get('acc-partial').unified.headers
+  assert.equal(headers['5h'], undefined)
+  assert.equal(headers['7d'].utilization, 0.5)
+})

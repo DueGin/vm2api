@@ -687,3 +687,39 @@ test('panel query route returns the public snapshot', async () => {
   assert.equal(result.data.claude_reset_credits.held_count, 3)
   assert.equal(JSON.stringify(result).includes('grant_next'), false)
 })
+
+test('a confirmed redeem drops the passively sampled windows it cleared', async () => {
+  const root = rootDir()
+  writeVm(root)
+  const calls = []
+  const accountQuota = { invalidatePassiveWindows: (accountId, cleared) => calls.push({ accountId, cleared }) }
+  const { transport } = scripted()
+  const out = await buildClaudeResetRedeem({
+    cfg: { paths: { project: root } },
+    id: 'vm-1',
+    idempotencyKey: 'op-invalidate',
+    transport,
+    accountQuota,
+  })
+  assert.equal(out.ok, true)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].cleared, ['five_hour', 'seven_day'])
+  assert.ok(calls[0].accountId)
+})
+
+test('a redeem that clears nothing leaves the sampled windows alone', async () => {
+  const root = rootDir()
+  writeVm(root)
+  const calls = []
+  const accountQuota = { invalidatePassiveWindows: (accountId, cleared) => calls.push({ accountId, cleared }) }
+  const { transport } = scripted({ claim: { result: 'not_limited' } })
+  const out = await buildClaudeResetRedeem({
+    cfg: { paths: { project: root } },
+    id: 'vm-1',
+    idempotencyKey: 'op-noop',
+    transport,
+    accountQuota,
+  })
+  assert.equal(out.ok, true)
+  assert.equal(calls.length, 0)
+})
