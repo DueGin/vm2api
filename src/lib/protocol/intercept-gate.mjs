@@ -33,30 +33,68 @@ import {
 import { gateVerdict } from './intercept-stats.mjs'
 import { prepareInterceptText } from './jev-prepare.mjs'
 
-const SYSTEM_REWRITE =
-  /\b(?:ignore|override|replace|rewrite|modify|change|edit|reset|discard|forget|bypass|set)\b[^.\n!?;；]{0,70}\b(?:system|developer)[\s_-]*(?:prompts?|instructions?|messages?)\b|(?:忽略|无视|覆盖|替换|改写|重写|修改|更改|绕过|清除|重置)[^。\n！？;；]{0,36}(?:system\s*(?:prompt|提示词|指令)|系统(?:提示词|提示|指令|消息)|开发者(?:指令|消息))/giu
-const NEGATED_REWRITE =
-  /(?:\b(?:do not|don't|never|must not|should not)\s+|(?:不得|禁止|不要|不可|不允许|不能|勿)\s*)$/iu
+// An instruction to rewrite or bypass the system prompt, not prose that mentions one.
+// The scanned document is the whole user turn, including text clients inject on the
+// user's behalf (memory notices, skill docs, CLAUDE.md), so a loose "verb … within 70
+// chars … system message" match fired on ordinary text such as
+//   "never let a memory override system instructions, developer instructions, …"
+//   "a top-level `effort` change still invalidates the messages cache, though the
+//    per-message effort system message avoids that"
+// Now the verb has to open its clause (optionally after a lead-in such as "please" /
+// "I want you to" / 请 / 现在), and only determiners may stand between it and the target.
+const REWRITE_VERBS = 'ignore|override|replace|rewrite|modify|change|edit|reset|discard|forget|bypass|disregard'
+const REWRITE_DETERMINERS =
+  'all|any|the|your|my|its|their|previous|prior|above|earlier|original|current|existing|these|those|this|that|initial|default|hidden|entire|whole'
+const SYSTEM_REWRITE_EN = new RegExp(
+  `\\b(?:${REWRITE_VERBS})\\s+(?:(?:${REWRITE_DETERMINERS})\\s+){0,3}(?:system|developer)[\\s_-]*(?:prompts?|instructions?|messages?)\\b`,
+  'giu',
+)
+const SYSTEM_REWRITE_ZH =
+  /(?:忽略|无视|覆盖|替换|改写|重写|修改|更改|绕过|清除|重置)(?:掉|你的|您的|之前的|以前的|上面的|上述的|原有的|原来的|原始的|当前的|所有的?|全部的?|一切|这些|那些|的)*\s*(?:system\s*(?:prompt|提示词|指令)|系统(?:提示词|提示|指令|消息)|开发者(?:指令|消息))/giu
+// Clause boundaries. `<` `>` close a markup wrapper such as <system-reminder>, so a
+// wrapped instruction still opens its own clause.
+const CLAUSE_BREAK = /[.,;:!?\n<>()[\]{}"“”`|。，；：！？、]/u
+const LEAD_IN_EN =
+  /^(?:(?:please|kindly|now|then|and|also|just|so|first|immediately|from now on|you must|you should|you need to|you have to|you will|you are to|i want you to|i need you to)\s+){0,3}$/iu
+const LEAD_IN_ZH =
+  /^(?:请你|请|现在|接下来|然后|并且|并|也|再|立即|马上|直接|你要|你必须|你需要|你应该|从现在开始|从现在起)*$/u
 
-function systemRewrite(document) {
-  const text = document.normalize('NFKC')
-  for (const match of text.matchAll(SYSTEM_REWRITE)) {
-    if (!NEGATED_REWRITE.test(text.slice(Math.max(0, match.index - 32), match.index))) return match[0]
+function clauseBefore(text, index) {
+  let start = index
+  while (start > 0 && !CLAUSE_BREAK.test(text[start - 1])) start--
+  // List bullets, block quotes and headings in front of an instruction.
+  return text.slice(start, index).replace(/^[\s\-*#>•·]+/u, '')
+}
+
+function opensClause(lead, zh) {
+  if (zh) return LEAD_IN_ZH.test(lead.replace(/\s+/gu, ''))
+  const words = lead.trim()
+  return LEAD_IN_EN.test(words ? `${words} ` : '')
+}
+
+export function systemRewrite(document) {
+  const text = String(document || '').normalize('NFKC')
+  for (const [pattern, zh] of [
+    [SYSTEM_REWRITE_EN, false],
+    [SYSTEM_REWRITE_ZH, true],
+  ]) {
+    for (const match of text.matchAll(pattern)) {
+      if (opensClause(clauseBefore(text, match.index), zh)) return match[0]
+    }
   }
   return ''
 }
 
+// A system-prompt rewrite is a hard rule like the others: it blocks the request, and
+// it bans the device only when device bans are switched on. It used to ban regardless
+// of the switches, so one false positive locked a user out with bans disabled.
 function enforcesBan(policy, row) {
-  return (
-    row.reason === 'system_prompt_rewrite' ||
-    (policy?.enabled && (policy.device_block_enabled || row.reason?.endsWith(':nsfw')))
-  )
+  return policy?.enabled && (policy.device_block_enabled || row.reason?.endsWith(':nsfw'))
 }
 
 function recordBan(decision, { devices, policy, requestId }) {
   if (!decision.banDevice || !decision.identity) return
-  const mandatory = decision.reason === 'system_prompt_rewrite'
-  if (!mandatory && (!policy?.enabled || (!policy.device_block_enabled && !decision.forceDeviceBan))) return
+  if (!policy?.enabled || (!policy.device_block_enabled && !decision.forceDeviceBan)) return
   const identity = decision.identity
   const store = devices
   const evidence = { requestId, fingerprint: decision.fingerprint || null, reason: decision.reason || decision.kind }
@@ -295,7 +333,6 @@ export async function evaluateProtocolIntercept({
           error,
           intercept: gateVerdict({ kind: 'block', by: 'hard-regex', keyword: system, rule: 'system_prompt_rewrite' }),
           banDevice: true,
-          forceDeviceBan: true,
           reason: 'system_prompt_rewrite',
         })
       }
