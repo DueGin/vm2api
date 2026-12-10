@@ -284,6 +284,21 @@ test('service binary publication rewrites only binaries whose node copy differs'
   assert.notEqual(changed.digest, first.digest)
 })
 
+test('worker-only sync for a slot without a zone keeps the kernel config deployed on the node', async () => {
+  const node = fakeNode()
+  const slotDir = localSlot(null)
+  const remoteRun = `${node.session.host.root}/vms/${vm.id}/run`
+  node.files.set(`${remoteRun}/kernel.json`, Buffer.from('{"timezone":"Asia/Tokyo"}'))
+  fs.mkdirSync(path.join(slotDir, 'run'))
+  fs.writeFileSync(path.join(slotDir, 'run', 'kernel.json'), '{"timezone":""}')
+  fs.writeFileSync(path.join(slotDir, 'run', 'worker.json'), '{"proxy_url":""}')
+  fs.writeFileSync(path.join(slotDir, 'run', 'internal.token'), 'token')
+  await pushSlotFiles(vm, slotDir, ['worker'], node.session)
+  assert.equal(node.files.get(`${remoteRun}/kernel.json`).toString(), '{"timezone":"Asia/Tokyo"}')
+  assert.equal(node.files.get(`${remoteRun}/worker.json`).toString(), '{"proxy_url":""}')
+  assert.ok(!node.published.includes(`${remoteRun}/kernel.json`))
+})
+
 test('KVM run publication selects the live guest kernel and preserves node credentials', async (t) => {
   const node = fakeNode()
   const root = tmpDir('kin-kvm-config-')

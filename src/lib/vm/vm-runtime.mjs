@@ -32,7 +32,7 @@ import {
 } from './crag-license.mjs'
 import { withCragRuntimeAdmission } from './slot-runtime-admission.mjs'
 import { CRAG_HOST_MOUNT, cragSubscriptionPublicDirectory } from './crag-subscription-paths.mjs'
-import { isNativeNodeVm } from '../cluster/placement.mjs'
+import { ensurePlacementSlotTimezone, isNativeNodeVm } from '../cluster/placement.mjs'
 import { workerPaths as transportWorkerPaths } from '../transport/go-worker-client.mjs'
 import {
   activeCragManifestForSlot,
@@ -207,6 +207,16 @@ const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
 export function kernelForIndex(i) {
   const pool = GENERAL_OS_ORDER.length ? GENERAL_OS_ORDER : OS_ORDER
   return pool[(Number(i) - 1) % pool.length]
+}
+
+/** Refusal for a slot whose zone has not been read from its exit nor set by hand. */
+export function slotTimezoneUnknown(vm) {
+  const reason = vm?.exit_timezone?.reason ? `（${vm.exit_timezone.reason}）` : ''
+  return {
+    ok: false,
+    code: 'slot_timezone_unknown',
+    error: `槽位时区未知${reason}：出口地理位置还没检测成功。请在代理池检测该出口的地理位置，或在槽位设置里手动指定时区后再启动。`,
+  }
 }
 
 /**
@@ -1005,25 +1015,30 @@ async function reloadSlotWorkerAdmitted(vm, projectRoot, { routing }) {
   }
   const paths = workerPaths(projectRoot, vm.id, vm)
   const name = containerName(vm.id)
+  // No zone from the exit and none from the operator: never write one into the
+  // kernel config, and never recreate the container (recreation needs a zone).
+  const zone = await ensurePlacementSlotTimezone(vm, projectRoot)
+  const existing = inspectContainer(name)
+  if (!zone && !existing) return slotTimezoneUnknown(vm)
   let worker
   try {
     if (!isLocalEgressProxy(vm.proxy) && vm.proxy_required !== false && !workerProxyUrl(vm))
       throw new Error('slot SOCKS5 proxy is required')
-    worker = writeWorkerFiles(vm, projectRoot, { routing })
+    worker = writeWorkerFiles(vm, projectRoot, { routing, writeKernel: Boolean(zone) })
   } catch (error) {
     if (!fs.existsSync(paths.config) || !fs.existsSync(paths.token)) {
       return { ok: false, error: String(error.message || error) }
     }
     worker = paths
   }
-  const existing = inspectContainer(name)
   if (!existing) return startVmRuntimeAdmitted(vm, projectRoot, { recreate: false, routing })
   // Before the KVM branch so a runner on the wrong kin-eg-* is recreated too.
   // Docker restart keeps HostConfig, so a pre-sandbox CRAG v2 container stays EPERM until rm.
   if (
-    slotWorkerNeedsRecreate(existing, vm, paths) ||
-    nativeSlotSandboxNeedsRecreate(existing, vm, routing) ||
-    kvmVsockSandboxNeedsRecreate(existing, vm)
+    zone &&
+    (slotWorkerNeedsRecreate(existing, vm, paths) ||
+      nativeSlotSandboxNeedsRecreate(existing, vm, routing) ||
+      kvmVsockSandboxNeedsRecreate(existing, vm))
   ) {
     return startVmRuntimeAdmitted(vm, projectRoot, { recreate: true, routing })
   }
@@ -1113,7 +1128,7 @@ export function resolveSlotRouting(projectRoot, routing) {
   return readProjectRouting(projectRoot) || {}
 }
 
-export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel } = {}) {
+export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel, writeKernel = true } = {}) {
   assertProxyAllowed(vm.proxy)
   const paths = workerPaths(projectRoot, vm.id, vm)
   const uid = runtimeUidNum(vm)
@@ -1185,15 +1200,19 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel 
   shareRuntimeFile(paths.config)
   const allowed = assertCliHopAllowed(vm, resolvedRouting)
   if (!allowed.ok) throw new Error(allowed.error)
-  const kernel = writeKernelConfig(projectRoot, vm, {
-    token,
-    proxyUrl,
-    proxyRequired: vm.proxy_required !== false,
-    officialCcInference: resolveOfficialCcInference(vm, resolvedRouting),
-    timezone: vm.timezone || '',
-    routing: resolvedRouting,
-    accel: accel || vm?.runtime?.accel || '',
-  })
+  // A slot whose zone nobody knows yet keeps the kernel config it already has:
+  // rewriting it with an empty zone is how a default zone leaks back in.
+  const kernel = writeKernel
+    ? writeKernelConfig(projectRoot, vm, {
+        token,
+        proxyUrl,
+        proxyRequired: vm.proxy_required !== false,
+        officialCcInference: resolveOfficialCcInference(vm, resolvedRouting),
+        timezone: vm.timezone || '',
+        routing: resolvedRouting,
+        accel: accel || vm?.runtime?.accel || '',
+      })
+    : null
   // Slot uid is added via --group-add. These files stay in the control-plane
   // group; chownSlotRuntimeFile would move a successful chown back to KIN_VM_GID.
   try {
@@ -1947,6 +1966,36 @@ export function inspectInstalledCragEntry(projectRoot, vm) {
   return failure
 }
 
+/**
+ * Start a deployed container whose slot has no zone, without inventing one.
+ *
+ * The container keeps the TZ it was created with; the slot stays out of the
+ * pool anyway (exit_timezone_unknown, see schedule-eligibility.mjs) until the
+ * exit's location is read or the operator sets a zone. Never creates anything.
+ */
+function resumeLocalSlotWithoutTimezone(vm, projectRoot, routing, existing = null) {
+  const name = containerName(vm.id)
+  let info = existing || inspectContainer(name)
+  if (!info) return slotTimezoneUnknown(vm)
+  if (!info.running) {
+    const started = sh(['docker', 'start', name], { timeout: 60_000 })
+    if (!started.ok) return { ok: false, error: started.stderr || 'docker start failed' }
+    const chownErr = applyKvmBindChown(name, vm)
+    if (chownErr) return chownErr
+    info = inspectContainer(name) || info
+  }
+  const paths = workerPaths(projectRoot, vm.id, vm)
+  runtimePatch(vm, info, {
+    worker_socket: paths.socket,
+    worker_run_dir: paths.runDir,
+    worker_token_file: paths.token,
+    kernel_socket: paths.kernelSocket,
+    routing,
+    ...(isKvmRuntime(vm) ? { accel: vm.runtime?.accel } : {}),
+  })
+  return { ok: true, action: existing?.running ? 'already-running' : 'started', runtime: vm.runtime }
+}
+
 async function startVmRuntimeAdmitted(
   vm,
   projectRoot,
@@ -1992,6 +2041,15 @@ async function startVmRuntimeAdmitted(
   if (licensed.license?.scope === 'kernel') await projectCragUniversalVm(projectRoot, vm)
   const kvm = isKvmRuntime(vm)
   if (!kvm) slotDockerCpus(vm) // reject corrupt persisted quotas before any lifecycle changes
+  // TZ is baked into the container below. Without a zone read from the exit (or
+  // set by hand) it would come up on UTC, which the exit IP contradicts. A slot
+  // that already has a container may still be resumed exactly as deployed.
+  const zone = await ensurePlacementSlotTimezone(vm, projectRoot)
+  if (!zone) {
+    const deployed = inspectContainer(containerName(vm.id))
+    if (recreate || !deployed) return slotTimezoneUnknown(vm)
+    return resumeLocalSlotWithoutTimezone(vm, projectRoot, resolvedRouting, deployed)
+  }
   let accelOpt = accel
   if (kvm && accelOpt !== 'kvm' && accelOpt !== 'tcg') {
     accelOpt = vm.runtime?.accel
@@ -2006,8 +2064,6 @@ async function startVmRuntimeAdmitted(
   let host = String(vm.fingerprint?.hostname || '').trim() || slotName
   const kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
   vm.kernel = kernel
-  const zone = validTimezone(vm.timezone)
-  if (zone) vm.timezone = zone
   vm.locale = vm.locale || STANDARD_LOCALE
   const mem = slotMemory(vm, resolvedRouting)
   // A slot resized in place keeps booting the exact base image it was created on

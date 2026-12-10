@@ -13,6 +13,7 @@ import { kernelFaults } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { dockerEnvMap, ensureKvmMachineRecord, kvmEnvMapIncomplete } from '../../src/lib/vm/kvm-machine.mjs'
 import { REMOTE_CRAG_ENTRY, REMOTE_KERNEL_ENTRY } from '../../src/lib/vm/slot-engine.mjs'
 import { kernelCpuCommand } from '../../src/lib/vm/kernel-cpu.mjs'
+import { validTimezone } from '../../src/lib/core/timezone.mjs'
 
 // Execute the exact production lifecycle body with synthetic I/O boundaries.
 // No SSH, Docker daemon, credentials or production filesystem is accessed.
@@ -28,6 +29,10 @@ const reload = source.slice(
 const restartPolicy = source.slice(
   source.indexOf('function remoteSlotRestartPolicy('),
   source.indexOf('/** Reconcile an existing node slot'),
+)
+const resume = source.slice(
+  source.indexOf('async function resumeRemoteSlotWithoutTimezone('),
+  source.indexOf('function remoteSlotRestartPolicy('),
 )
 
 test('remote CRAG KVM preparation resolves guest and egress images instead of rejecting placement', async () => {
@@ -106,6 +111,7 @@ function fixture({
     id: 'vm-restart-fixture',
     node_id: 'node-fixture',
     status: 'running',
+    timezone: 'Asia/Tokyo',
     runtime: { type: kind, accel: 'kvm' },
   }
   const kvmEnv = kind === 'kvm' ? ['KIN_KVM_MAC=52:54:00:11:22:33', 'KIN_KVM_DISK_SERIAL=KINfixture01'] : undefined
@@ -145,6 +151,15 @@ function fixture({
       remoteDir: '/fixture',
       slotDir: '/fixture',
     }),
+    // A slot whose zone the exit could not supply (legacy record, unread exit).
+    ensurePlacementSlotTimezone: async (vm) => validTimezone(vm.timezone),
+    slotTimezoneUnknown: () => ({ ok: false, code: 'slot_timezone_unknown' }),
+    vmNodeId: (vm) => vm.node_id,
+    nodeSession: async () => ({ docker: {}, client: {}, host: { root: '/fixture', uid: 1000, gid: 1000 } }),
+    remoteSlotOwner: () => ({ uid: 1000, gid: 1000 }),
+    path: { join: (...parts) => parts.join('/') },
+    slotExecArgv: () => ['exec', 'fixture'],
+    kvmCragAppArmorCommand: () => [],
     isKvmRuntime: () => kind === 'kvm',
     ensureRemoteEgress: async () => ({ ok: true, network: 'network' }),
     containerName: () => 'kin-fixture',
@@ -187,11 +202,16 @@ function fixture({
       if (!id || id === 'kin-fixture' || id === 'fixture-cid') info = null
       if (String(id).includes('-pre-recreate-')) backupInfo = null
     },
-    writeWorkerFiles: () => calls.push('files'),
+    writeWorkerFiles: (_vm, _root, options) => calls.push(options?.writeKernel === false ? 'worker-only' : 'files'),
     ensureGuestMachineIdFile: () => {},
-    pushSlotFiles: async () => {},
+    pushSlotFiles: async (_vm, _dir, sets) => {
+      // `sets` comes from the sandbox realm: compare by value, not by prototype.
+      if (sets.includes('worker')) calls.push(sets.length === 1 ? 'push-worker' : `push:${sets.join(',')}`)
+    },
     migrateClaudeDir: async () => {},
-    runRemote: async () => {},
+    runRemote: async (_client, command) => {
+      if (command === 'docker exec fixture') calls.push('restart-guest-kernel')
+    },
     shellQuote: (s) => s,
     reconcileSlotCredentials: async () => {},
     releaseRemoteEgress: async () => {},
@@ -229,18 +249,52 @@ function fixture({
     pushClusterComputer: async () => computerRequired,
   }
   const fns = vmContext.runInNewContext(
-    `${restartPolicy}; ${start.replace('export ', '')}; ${reload.replace('export ', '')}; ({ startRemoteSlot, reloadRemoteSlot })`,
+    `${restartPolicy}; ${resume}; ${start.replace('export ', '')}; ${reload.replace('export ', '')}; ({ startRemoteSlot, reloadRemoteSlot })`,
     io,
   )
   return {
     calls,
     target,
     io,
-    boot: () => fns.startRemoteSlot(target, '/fixture'),
+    boot: (options) => fns.startRemoteSlot(target, '/fixture', options),
     reload: () => fns.reloadRemoteSlot(target, '/fixture'),
     state: () => info?.State,
   }
 }
+
+test('legacy remote slot with no zone starts its existing container even if image metadata differs', async () => {
+  const f = fixture({ running: false, mismatch: true })
+  f.target.timezone = null
+  assert.equal((await f.boot()).action, 'started')
+  // Kernel config stays as deployed: only worker files are written and pushed.
+  assert.deepEqual(f.calls, ['worker-only', 'push-worker', 'start', 'runtime'])
+})
+
+for (const kind of ['docker', 'kvm']) {
+  test(`legacy remote ${kind} reload with no zone keeps the deployed config`, async () => {
+    const f = fixture({ kind, mismatch: true })
+    f.target.timezone = null
+    assert.equal((await f.reload()).action, 'reloaded')
+    assert.deepEqual(f.calls, [
+      'worker-only',
+      'push-worker',
+      kind === 'kvm' ? 'restart-guest-kernel' : 'restart',
+      'runtime',
+    ])
+  })
+}
+
+test('a remote slot with no zone is refused a new container and an explicit recreate', async () => {
+  for (const [fixtureOptions, bootOptions] of [
+    [{ missing: true }, {}],
+    [{}, { recreate: true }],
+  ]) {
+    const f = fixture(fixtureOptions)
+    f.target.timezone = null
+    assert.equal((await f.boot(bootOptions)).code, 'slot_timezone_unknown')
+    assert.deepEqual(f.calls, [])
+  }
+})
 
 test('a telemetry-on cluster Docker slot without computer binds is recreated on start and reload; telemetry-off is left alone', async () => {
   const legacyStart = fixture({ cragReady: true, computerRequired: true, computerBinds: false })

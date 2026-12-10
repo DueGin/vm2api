@@ -79,9 +79,9 @@ import {
   containerName,
   displayName,
   kvmBindChownArgv,
-  normalizeTimezone,
   resolveSlotRouting,
   KVM_CAPS,
+  slotTimezoneUnknown,
   STANDARD_LOCALE,
   writeWorkerFiles,
 } from '../vm/vm-runtime.mjs'
@@ -117,6 +117,7 @@ import { refreshNativeSlotPayload, currentNativePayloadDigest } from './native-s
 import {
   awaitSlotImageBuild,
   clusterManager,
+  ensurePlacementSlotTimezone,
   isNativeNodeVm,
   nodeSession,
   parseMemoryBytes,
@@ -1842,7 +1843,8 @@ export async function refreshClusterSlotPayloads(
 
 async function prepare(vm, projectRoot, routing, { pinnedImageId = null } = {}) {
   vm.kernel = vm.kernel && OS_CATALOG[vm.kernel] ? vm.kernel : 'ubuntu-24.04'
-  vm.timezone = normalizeTimezone(vm.timezone)
+  // Callers fill the zone from the exit first (ensurePlacementSlotTimezone):
+  // no default belongs here, a Tokyo exit on an LA clock is a contradiction.
   vm.locale = vm.locale || STANDARD_LOCALE
   const nodeId = vmNodeId(vm)
   const session = await nodeSession(nodeId)
@@ -1899,6 +1901,62 @@ export function codexRoleMatches(info, vm) {
 async function chownRemoteKvmBinds(session, name, vm) {
   if (!isKvmRuntime(vm)) return
   await runRemote(session.client, kvmBindChownArgv(name, vm).map(shellQuote).join(' '), { timeoutMs: 15_000 })
+}
+
+/**
+ * Start/reload a deployed container whose slot has no zone, without inventing
+ * one. The container keeps the TZ it was created with and the node keeps its
+ * own kernel config / refresh grants; the slot stays out of the pool
+ * (exit_timezone_unknown) until the exit is read or the operator sets a zone.
+ * Never creates anything: no container means no zone means refuse.
+ */
+async function resumeRemoteSlotWithoutTimezone(vm, projectRoot, routing, { reload = false } = {}) {
+  const nodeId = vmNodeId(vm)
+  const session = await nodeSession(nodeId)
+  const name = containerName(vm.id)
+  const existing = await inspectContainerOrNull(session.docker, name)
+  if (!existing) return slotTimezoneUnknown(vm)
+  const running = !!existing.State?.Running
+  const restarting = !!existing.State?.Restarting
+  const relays = await clusterManager().ensureSlotRelays(nodeId, vm.id)
+  const slotDir = path.join(projectRoot, 'vms', vm.id)
+  if (isKvmRuntime(vm)) {
+    ensureKvmMachineRecord(vm, { projectRoot, containerEnv: dockerEnvMap(existing.Config?.Env), persist: true })
+  }
+  // Worker files only: the kernel config on the node stays the deployed one.
+  writeWorkerFiles(vm, projectRoot, { transparent: true, routing, writeKernel: false })
+  await pushSlotFiles(vm, slotDir, ['worker'], session)
+  await reconcileSlotCredentials(vm, slotDir, session)
+  if (reload || !running || restarting) {
+    if (isKvmRuntime(vm) && running && !restarting) {
+      const argv = slotExecArgv(
+        { ...vm, runtime: { ...(vm.runtime || {}), container: name, type: 'kvm' } },
+        kvmCragAppArmorCommand({ restart: true }),
+        { user: '0', interactive: true },
+      )
+      await runRemote(session.client, ['docker', ...argv].map(shellQuote).join(' '), { timeoutMs: 60_000 })
+    } else {
+      await containerAction(session.docker, name, running || restarting ? 'restart' : 'start')
+      await chownRemoteKvmBinds(session, name, vm)
+    }
+  }
+  const owner = remoteSlotOwner(session.host, vm)
+  applyRuntime(vm, {
+    nodeId,
+    name,
+    image: existing.Config?.Image,
+    network: existing.HostConfig?.NetworkMode,
+    user: existing.Config?.User || `${owner.uid}:${owner.gid}`,
+    relays,
+    slotDir,
+    egress: vm.runtime?.egress,
+    egressContainer: vm.runtime?.egress_container,
+    routing,
+    accel: vm.runtime?.accel,
+    info: (await inspectContainerOrNull(session.docker, name)) || existing,
+  })
+  const action = !running ? 'started' : reload || restarting ? 'reloaded' : 'already-running'
+  return { ok: true, action, runtime: vm.runtime }
 }
 
 function remoteSlotRestartPolicy(vm, routing) {
@@ -1958,6 +2016,12 @@ async function startRemoteSlotAdmitted(vm, projectRoot, { recreate, routing, pin
   let rollbackDocker = null
   try {
     if (!isKvmRuntime(vm)) slotDockerCpus(vm)
+    if (!(await ensurePlacementSlotTimezone(vm, projectRoot))) {
+      // A new container needs a zone; a deployed one is resumed as it stands.
+      return recreate || pinnedImageId
+        ? slotTimezoneUnknown(vm)
+        : await resumeRemoteSlotWithoutTimezone(vm, projectRoot, routing)
+    }
     const p = await prepare(vm, projectRoot, routing, { pinnedImageId })
     if (p.fail) return p.fail
     if (resolveKernelDataplane(vm, routing) === 'crag') await projectCragUniversalVm(projectRoot, vm)
@@ -2162,6 +2226,9 @@ export async function reloadRemoteSlot(vm, projectRoot, opts = {}) {
 async function reloadRemoteSlotAdmitted(vm, projectRoot, { routing }) {
   try {
     if (!isKvmRuntime(vm)) slotDockerCpus(vm)
+    if (!(await ensurePlacementSlotTimezone(vm, projectRoot))) {
+      return await resumeRemoteSlotWithoutTimezone(vm, projectRoot, routing, { reload: true })
+    }
     const p = await prepare(vm, projectRoot, routing)
     if (p.fail) return p.fail
     const { nodeId, session, image, user, remoteDir, slotDir } = p

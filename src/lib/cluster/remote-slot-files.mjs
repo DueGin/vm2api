@@ -55,6 +55,8 @@ const SEED_SETTINGS_FILES = Object.freeze([
 ])
 export const SLOT_FILE_SETS = Object.freeze({
   run: ['run/kernel.json', 'run/worker.json', 'run/internal.token'],
+  // Worker only: a slot with no zone keeps the kernel config it was deployed with.
+  worker: ['run/worker.json', 'run/internal.token'],
   seed: [...SEED_SETTINGS_FILES, 'machine-id'],
   // Policy publication must not overwrite node-owned identity or OAuth files.
   seed_settings: SEED_SETTINGS_FILES,

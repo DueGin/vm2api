@@ -11,6 +11,7 @@ import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 import { isCodexSlotReady } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { stateOfReason } from '../../src/lib/pool/schedule-state.mjs'
 import { getVm, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
+import { slotTimezoneUnknown } from '../../src/lib/vm/vm-runtime.mjs'
 
 // v2 keeps the proxy pool in PostgreSQL: each test gets its own schema.
 async function setup(t, { geo = [] } = {}) {
@@ -221,6 +222,13 @@ test('slots follow a moved exit and the new zone goes into the kernel config', a
   assert.equal(getVm(root, 'vm-02').timezone, 'Asia/Tokyo')
   assert.equal(results[1].reason, 'timezone_pinned')
   assert.match(warnings[0], /proxy-exit-ip-changed/)
+})
+
+test('a slot with no zone is refused rather than started on a default zone', () => {
+  const refused = slotTimezoneUnknown({ exit_timezone: { status: 'unknown', reason: 'geo_timeout' } })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.code, 'slot_timezone_unknown')
+  assert.match(refused.error, /geo_timeout/)
 })
 
 test('GPT slots follow the same rule', () => {
