@@ -4181,7 +4181,7 @@ export function createHandleProtocol(deps) {
                 })
           // One version for this attempt: the slot binary's, shared by the UA, the
           // `cc_version` in the billing header and every persona render below.
-          const slotCliVersion = resolveSlotClaude(selected.vm, routingNow).version
+          const slotCliVersion = resolveSlotClaude(selected.vm, routingNow, { projectRoot: cfg.paths?.project }).version
           const identity = loadVmIdentity(selected.exec, { cliVersion: slotCliVersion })
           if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
           const hasSlotToolMapping = Boolean(!isStrictIngressAttempt && slotProfile?.tool_id_seed)

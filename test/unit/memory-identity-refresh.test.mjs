@@ -90,15 +90,19 @@ test('a profile-backed slot is skipped: its hardware is not taken from the probe
 test('a stopped or deleted slot is skipped without a probe', async (t) => {
   const root = projectWith({ id: 'vm-04', status: 'stopped' })
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  fs.writeFileSync(
-    path.join(root, 'vms', 'vm-05.json'),
-    JSON.stringify({ id: 'vm-05', status: 'running', runtime: { stopped: true } }),
-  )
+  for (const [id, vm] of [
+    ['vm-05', { id: 'vm-05', status: 'running', runtime: { stopped: true } }],
+    ['vm-06d', { id: 'vm-06d', status: 'dead' }],
+    ['vm-06e', { id: 'vm-06e', status: 'error' }],
+    ['vm-06x', { id: 'vm-06x', status: 'disabled' }],
+  ]) {
+    fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(vm))
+  }
   const rec = recorder()
   const { refresh } = createMemoryIdentityRefresher({ collect: rec.collect, log: rec.log })
-  refresh(root, 'vm-04')
-  refresh(root, 'vm-05')
-  refresh(root, 'vm-gone')
+  for (const id of ['vm-04', 'vm-05', 'vm-06d', 'vm-06e', 'vm-06x', 'vm-gone']) {
+    refresh(root, id)
+  }
   await settle()
   assert.deepEqual(rec.calls, [])
   assert.deepEqual(rec.warnings, [], 'a skip is not a failure')

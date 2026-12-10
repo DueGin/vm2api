@@ -235,8 +235,8 @@ func (r *Refresher) ensureLocked(ctx context.Context, force bool) (Result, error
 		}
 		// From here the old token is spent upstream: losing the answer leaves the attempt unknown.
 		if ctx.Err() != nil {
-			attemptErr = ctx.Err()
-			return ctx.Err()
+			attemptErr = &RefreshError{Code: CodeOutcomeUnknown, Message: "context cancelled after upstream exchange"}
+			return attemptErr
 		}
 		refreshed.Generation = current.Generation
 		saved, saveErr := r.Store.Save(refreshed, document)

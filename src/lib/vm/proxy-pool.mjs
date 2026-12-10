@@ -1282,8 +1282,13 @@ export class ProxyPool extends EventEmitter {
     if (!vm) return { ok: false, error: 'vm_id_required' }
     let sameAsn = []
     if (!force && !boundVmIdsOf(p).includes(vm)) {
-      // Checked before the slot leaves its current row, so a refusal changes nothing.
+      // All rejections must happen before the slot leaves its current row,
+      // so a refusal never changes state.
       const limit = this.bindLimit()
+      const ids = boundVmIdsOf(p)
+      if (ids.length >= limit) {
+        return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
+      }
       const sharing = this.vmsOnExitIp(p, vm)
       if (sharing.length >= limit && proxyExitIp(p)) {
         return { ok: false, error: 'proxy_exit_ip_shared', max: limit, exit_ip: proxyExitIp(p), bound_vm_ids: sharing }
@@ -1306,10 +1311,6 @@ export class ProxyPool extends EventEmitter {
       this._indexProxy(p)
       this.save()
       return { ok: true, proxy: this.publicProxy(p), ...warning }
-    }
-    const limit = this.bindLimit()
-    if (!force && ids.length >= limit) {
-      return { ok: false, error: 'proxy_bind_limit', max: limit, bound_vm_ids: ids }
     }
     this._setBoundVmIds(p, [...ids, vm])
     this.save()

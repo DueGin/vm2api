@@ -225,3 +225,24 @@ test('update: 从库加载后改 scheme，重开仍是新协议（protocol 列�
   pool.load()
   assert.equal(pool.state.proxies[0].scheme, 'http')
 })
+
+test('bind: 目标行已满且无 geo_ip 时拒绝，不清除槽位在其他行的绑定', () => {
+  // 复现孤儿槽 bug：目标行没有探测到出口 IP（geo_ip 为空）→ 跳过 exit-IP 检查
+  // → 旧代码先从源行解绑，再发现目标行已满，槽位两头都没了
+  const pool = makePool()
+  pool.importLines('socks5://1.1.1.1:1080\nsocks5://2.2.2.2:1080')
+  const [src, dst] = pool.state.proxies
+  // 源行绑 vm-A，目标行绑满（bind_limit=1）另一个槽
+  pool.bind(src.id, 'vm-A', { force: true })
+  pool.bind(dst.id, 'vm-B', { force: true })
+  // dst 此时没有 geo_ip（从未探测），bind_limit=1，对 vm-A 执行 bind 应该拒绝
+  const r = pool.bind(dst.id, 'vm-A')
+  assert.equal(r.ok, false)
+  assert.equal(r.error, 'proxy_bind_limit')
+  // vm-A 必须仍绑在源行上，不能成为孤儿
+  const srcAfter = pool.state.proxies.find((p) => p.id === src.id)
+  assert.ok(
+    (srcAfter.bound_vm_ids ?? srcAfter.vms ?? []).includes('vm-A'),
+    'vm-A 仍应绑在源行上，不能被解除',
+  )
+})

@@ -23,9 +23,11 @@ export function profileOwnsHardware(vm) {
   return Boolean(mp?.os_family || vm?.fingerprint?.os_family)
 }
 
+const UNAVAILABLE = new Set(['stopped', 'dead', 'error', 'disabled'])
+
 function skipReason(vm) {
   if (!vm) return 'vm_gone'
-  if (vm.status === 'stopped' || vm.runtime?.stopped === true) return 'slot_stopped'
+  if (UNAVAILABLE.has(String(vm.status || '').toLowerCase()) || vm.runtime?.stopped === true) return 'slot_stopped'
   if (profileOwnsHardware(vm)) return 'profile_owns_hardware'
   return ''
 }

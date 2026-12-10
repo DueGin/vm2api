@@ -1186,7 +1186,7 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel,
     test_endpoints: testEndpoints,
     runtime_kind: runtimeKind(vm),
     // Usage / profile / refresh hops carry the version of the slot's own CLI binary.
-    cli_version: resolveSlotClaude(vm, resolvedRouting).version,
+    cli_version: resolveSlotClaude(vm, resolvedRouting, { projectRoot }).version,
   }
   if (onEgress || local) workerConfig.egress_mode = 'transparent'
   if (testEndpoints) {
