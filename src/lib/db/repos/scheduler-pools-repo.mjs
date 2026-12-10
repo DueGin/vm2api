@@ -165,6 +165,7 @@ function rowToPool(row, members = []) {
     system_prompt_text: row.system_prompt_text ?? '',
     client_system_policy: row.client_system_policy,
     jev_profile: row.jev_profile,
+    cache_inject_mode: row.cache_inject_mode ?? 'always',
     required_runtime_capabilities: parseJsonArray(row.required_runtime_capabilities_json),
     required_runtime_capabilities_json: row.required_runtime_capabilities_json ?? '[]',
     config_version: Number(row.config_version) || 1,
@@ -281,9 +282,9 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         queue_max, machine_sticky_enabled, machine_ttl_seconds, session_sticky_enabled,
         session_ttl_seconds, session_busy_wait_ms, session_overflow_policy, unbound_idle_first_window_seconds,
         system_prompt_mode, system_prompt_preset, system_prompt_text, client_system_policy,
-        jev_profile, required_runtime_capabilities_json, config_version, created_at, updated_at
+        jev_profile, cache_inject_mode, required_runtime_capabilities_json, config_version, created_at, updated_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `,
   _updatePool: `
@@ -316,6 +317,7 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
         system_prompt_text = ?,
         client_system_policy = ?,
         jev_profile = ?,
+        cache_inject_mode = ?,
         required_runtime_capabilities_json = ?,
         config_version = config_version + 1,
         updated_at = ?
@@ -502,6 +504,7 @@ export class SchedulerPoolsRepo {
         input.system_prompt_text ?? SCHEDULER_POOL_DEFAULTS.system_prompt_text,
         input.client_system_policy ?? SCHEDULER_POOL_DEFAULTS.client_system_policy,
         input.jev_profile ?? SCHEDULER_POOL_DEFAULTS.jev_profile,
+        input.cache_inject_mode ?? 'always',
         encodeJsonStringArray(input.required_runtime_capabilities, input.required_runtime_capabilities_json),
         Number(input.config_version ?? 1),
         input.created_at || now,
@@ -569,6 +572,7 @@ export class SchedulerPoolsRepo {
         patch.system_prompt_text !== undefined ? String(patch.system_prompt_text) : existing.system_prompt_text,
         patch.client_system_policy ?? existing.client_system_policy,
         patch.jev_profile ?? existing.jev_profile,
+        patch.cache_inject_mode ?? existing.cache_inject_mode ?? 'always',
         patch.required_runtime_capabilities !== undefined || patch.required_runtime_capabilities_json !== undefined
           ? encodeJsonStringArray(patch.required_runtime_capabilities, patch.required_runtime_capabilities_json)
           : existing.required_runtime_capabilities_json,

@@ -126,6 +126,36 @@ export function validatePoolPromptBytes(text, { nativeV3 = false, maxBytes = POO
  * Returns `{ mode, preset, cragPreset, cliPreset, apiBodyPolicy, text,
  * clientSystemPolicy, source, poolId, isZeroInject, applies }`.
  */
+export const POOL_CACHE_INJECT_MODES = Object.freeze(['always', 'passthrough'])
+
+/** Per-pool cache injection policy; 'always' (default) keeps the current behaviour. */
+export function resolvePoolCacheInjectMode(effectivePool = null) {
+  const raw = String(effectivePool?.cache_inject_mode ?? '')
+    .trim()
+    .toLowerCase()
+  return POOL_CACHE_INJECT_MODES.includes(raw) ? raw : 'always'
+}
+
+/** True when the request carries at least one cache_control field anywhere. */
+export function callerHasAnyCacheControl(body) {
+  if (!body || typeof body !== 'object') return false
+  if (Array.isArray(body.system)) {
+    if (body.system.some((block) => block?.cache_control != null)) return true
+  } else if (body.system?.cache_control != null) {
+    return true
+  }
+  if (Array.isArray(body.tools) && body.tools.some((tool) => tool?.cache_control != null)) return true
+  if (Array.isArray(body.messages)) {
+    for (const message of body.messages) {
+      if (message?.cache_control != null) return true
+      if (Array.isArray(message?.content)) {
+        if (message.content.some((block) => block?.cache_control != null)) return true
+      }
+    }
+  }
+  return false
+}
+
 export function resolvePoolSystemPromptPolicy(
   effectivePool = null,
   routing = {},

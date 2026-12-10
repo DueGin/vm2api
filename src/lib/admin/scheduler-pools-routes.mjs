@@ -56,6 +56,7 @@ const VALID_PROMPT_MODES = new Set(['official', 'zero_inject', 'override', 'appe
 const VALID_PROMPT_PRESETS = new Set(['official_full', 'official', 'official_303'])
 const VALID_CLIENT_SYSTEM_POLICIES = new Set(['prepend_pool', 'append_pool', 'replace_client'])
 const VALID_JEV_PROFILES = new Set(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
+const VALID_CACHE_INJECT_MODES = new Set(['always', 'passthrough'])
 const VALID_NODE_TYPES = new Set(['claude_vm', 'codex_vm', 'gemini_env', 'api_endpoint'])
 const VALID_MEMBER_ROLES = new Set(['active', 'standby'])
 
@@ -426,6 +427,14 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     throw badRequest('invalid_jev_profile', `不支持的 jev_profile: ${jev_profile}`)
   }
 
+  const cache_inject_mode =
+    raw.cache_inject_mode !== undefined
+      ? String(raw.cache_inject_mode).trim().toLowerCase()
+      : (existing?.cache_inject_mode ?? 'always')
+  if (!VALID_CACHE_INJECT_MODES.has(cache_inject_mode)) {
+    throw badRequest('invalid_cache_inject_mode', `不支持的 cache_inject_mode: ${cache_inject_mode}，允许值：always / passthrough`)
+  }
+
   const system_prompt_mode =
     raw.system_prompt_mode !== undefined
       ? String(raw.system_prompt_mode).trim().toLowerCase()
@@ -568,6 +577,7 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     system_prompt_text: isPromptLockedProvider(provider_scope) ? '' : system_prompt_text,
     client_system_policy,
     jev_profile,
+    cache_inject_mode,
     required_runtime_capabilities,
   }
 }

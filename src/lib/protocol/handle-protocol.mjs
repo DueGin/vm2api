@@ -122,8 +122,10 @@ import {
 } from '../admin/key-scope.mjs'
 import {
   applyPoolPromptToAnthropicBody,
+  callerHasAnyCacheControl,
   isPoolZeroInjectMode,
   requestedPoolIdFromHeaders,
+  resolvePoolCacheInjectMode,
   resolvePoolSystemPromptPolicy,
 } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
@@ -4736,6 +4738,9 @@ export function createHandleProtocol(deps) {
               repaired: thinkingRepaired,
               cacheTtl: requestedCacheTtl,
               requestContext,
+              skipCacheInject:
+                resolvePoolCacheInjectMode(effectivePool) === 'passthrough' &&
+                !callerHasAnyCacheControl(hopBody),
               preserveSystem: cliPoolPassthrough,
               preserveCacheTtl: effectiveOfficialPassthrough && !cacheControlRepaired,
               preserveThinkingBlocks: preserveCliHopThinkingBlocks,

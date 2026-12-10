@@ -347,6 +347,7 @@ export function prepareCliHopBody(
     personaPreset = null,
     officialTraffic = null,
     fixedOfficial = false,
+    skipCacheInject = false,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
@@ -439,7 +440,7 @@ export function prepareCliHopBody(
   const fixedReservedSystem = fixedDirectSpec ? (personaPreset === 'official_full' ? 2 : 0) : 0
   const fixedBudgetLimit = fixedDirectSpec ? Math.max(0, 4 - fixedReservedSystem) : 4
   if (!requestContext) {
-    if (!shaped && !preparedZero && !fixedDirectSpec) {
+    if (!shaped && !preparedZero && !fixedDirectSpec && !skipCacheInject) {
       body = { ...body, system: officialSystemTemplate(body.system, cacheTtl) }
       body.messages = officialMessageMarker(body.messages, cacheTtl)
     }
