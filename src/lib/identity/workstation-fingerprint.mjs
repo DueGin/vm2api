@@ -101,6 +101,9 @@ export function applyGeneratedFingerprint(prev = {}, generated = {}) {
     reset_at: generated.reset_at || generated.generated_at,
   }
   if (isValidSlotUsername(generated.username)) next.username = generated.username
+  // The seed the closed kin-computer builds the machine from: a rebuild from this
+  // record must land on the same computer, so it travels with the fingerprint.
+  if (generated.computer_seed) next.computer_seed = generated.computer_seed
   if (Number.isInteger(generated.guest_uid) && generated.guest_uid > 0) next.guest_uid = generated.guest_uid
   if (Number.isInteger(generated.guest_gid) && generated.guest_gid > 0) next.guest_gid = generated.guest_gid
   delete next.official_machine_id
@@ -125,12 +128,15 @@ export function writeGuestMachineIdFile(projectRoot, vmId, machineId) {
   return dest
 }
 
+/** The mount source for the guest /etc/machine-id; rewritten when it lags the slot record. */
 export function ensureGuestMachineIdFile(projectRoot, vm) {
   const id = String(vm?.fingerprint?.guest_machine_id || '').trim()
   if (!MACHINE_ID_RE.test(id) || !vm?.id || !projectRoot) return null
   const dest = guestMachineIdPath(projectRoot, vm.id)
   try {
-    if (fs.existsSync(dest) && fs.statSync(dest).isFile()) return dest
+    if (fs.statSync(dest).isFile() && fs.readFileSync(dest, 'utf8').trim().toLowerCase() === id.toLowerCase()) {
+      return dest
+    }
   } catch {}
   return writeGuestMachineIdFile(projectRoot, vm.id, id)
 }

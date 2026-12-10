@@ -155,6 +155,7 @@ function writeKvm(opts) {
   const { out } = opts
   fs.mkdirSync(out, { recursive: true })
   const ident = {
+    vm_id: opts.vmId,
     hostname: meta.hostname,
     machine_id: meta.machine_id,
     uuid: meta.uuid,
@@ -206,6 +207,7 @@ function writeDocker(opts) {
   fs.mkdirSync(hw, { recursive: true })
   fs.mkdirSync(dmi, { recursive: true })
   const ident = {
+    vm_id: opts.vmId,
     hostname: meta.hostname,
     machine_id: meta.machine_id,
     uuid: meta.uuid,

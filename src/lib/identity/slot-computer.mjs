@@ -157,6 +157,15 @@ function readIdentityMeta(dir) {
   return readComputerIdentityJson(dir)
 }
 
+/**
+ * The seed a slot's computer directory was built from, when it was built from
+ * one. The binary records it as `vm_id`; a directory written before seeds
+ * carries the slot id there, which reproduces the same machine just as well.
+ */
+export function publishedComputerSeed(dir) {
+  return usableSeed(readIdentityMeta(dir)?.vm_id)
+}
+
 function extractIdentityExtras(data) {
   if (!data || typeof data !== 'object') {
     return {
@@ -703,6 +712,66 @@ const VALID_COMPUTER_RUNTIMES = new Set(['docker', 'kvm'])
 const VALID_COMPUTER_OS = new Set(['linux', 'windows', 'macos'])
 
 /**
+ * A seed unique to one constructed computer; never the slot id. The closed
+ * binary derives the whole machine from its `--vm-id`, so every install running
+ * `vm-02` shared one hostname, machine-id, MAC, DMI serials, SMBIOS UUID and
+ * account name, and a deleted slot rebuilt under the same id came back as the
+ * same machine. A seed of the slot's own keeps only this deployment able to
+ * reproduce its computer.
+ */
+export function mintComputerSeed() {
+  return `slot:${crypto.randomBytes(16).toString('hex')}`
+}
+
+/**
+ * A seed is an argv value: one printable line, short enough for a `--vm-id`.
+ * Anything else falls back to the slot id so a damaged record cannot inject
+ * options or break the run.
+ */
+function usableSeed(value) {
+  const text = String(value ?? '').trim()
+  return text && text.length <= 128 && /^[\x20-\x7e]+$/.test(text) ? text : ''
+}
+
+/**
+ * The seed a slot's computer was built from. A slot that never recorded one was
+ * built from its id by v2.0.149 and older: keep that, or its next re-run would
+ * produce a different machine than the account already showed.
+ */
+export function computerSeed(vm, seed) {
+  return usableSeed(seed) || usableSeed(vm?.fingerprint?.computer_seed) || String(vm?.id ?? '').trim()
+}
+
+/**
+ * Remember the seed a slot's computer was built from. Rebuilds (traits recreate,
+ * a lost directory, a package import without files) then reproduce the same
+ * machine instead of falling back to the slot id.
+ */
+export function persistComputerSeed(projectRoot, vm, seed) {
+  const clean = String(seed ?? '').trim()
+  if (!projectRoot || !clean || !vm?.id) return false
+  const fp = vm.fingerprint && typeof vm.fingerprint === 'object' ? vm.fingerprint : {}
+  if (fp.computer_seed === clean) return false
+  vm.fingerprint = { ...fp, computer_seed: clean }
+  const vmPath = path.join(projectRoot, 'vms', `${vm.id}.json`)
+  if (!fs.existsSync(vmPath)) return true
+  let disk
+  try {
+    disk = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  } catch {
+    return true
+  }
+  if (!disk || typeof disk !== 'object') return true
+  disk.fingerprint = {
+    ...(disk.fingerprint && typeof disk.fingerprint === 'object' ? disk.fingerprint : {}),
+    computer_seed: clean,
+  }
+  disk.updated_at = new Date().toISOString()
+  atomicWriteJson(vmPath, disk, { mode: 0o600 })
+  return true
+}
+
+/**
  * Generic `kin-computer` directory primitive usable by any identity surface
  * (Claude/Codex slots, Gemini accounts, etc.). Reads an existing valid identity
  * when present unless `force` is set; otherwise invokes `bin/kin-computer`.
@@ -836,7 +905,7 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
   const kvm = isKvmRuntime(vm)
   return ensureComputerDir({
     projectRoot,
-    seedId: vm.id,
+    seedId: computerSeed(vm, opts.seed),
     outDir: fingerprintDir(projectRoot, vm.id),
     runtime: kvm ? 'kvm' : 'docker',
     os: 'linux',
@@ -851,8 +920,15 @@ export function ensureSlotComputer(projectRoot, vm, opts = {}) {
 }
 
 /** Control-plane device_id plus the computer hostname, machine-id, and random username. */
-export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVendor } = {}) {
-  const computer = ensureSlotComputer(projectRoot, vm, { taken, cpuVendor })
+export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVendor, seed } = {}) {
+  // A fresh slot, an import or a traits rebuild mints its own seed. A slot that
+  // already ran keeps the one it recorded, or its id when it predates seeds and
+  // its computer directory already exists (re-running the binary from the id
+  // reproduces that machine byte for byte).
+  const recorded = usableSeed(vm?.fingerprint?.computer_seed)
+  const existing = Boolean(projectRoot && vm?.id && fs.existsSync(fingerprintDir(projectRoot, vm.id)))
+  const usedSeed = usableSeed(seed) || recorded || (existing ? String(vm.id).trim() : mintComputerSeed())
+  const computer = ensureSlotComputer(projectRoot, vm, { taken, cpuVendor, seed: usedSeed })
   if (
     taken?.hostname?.has(computer.hostname) ||
     taken?.guest_machine_id?.has(computer.guest_machine_id) ||
@@ -863,6 +939,7 @@ export function assignComputerFingerprint(projectRoot, vm, { taken, now, cpuVend
   const generated = generateWorkstationFingerprint(vm, { taken, now })
   const out = {
     ...generated,
+    computer_seed: usedSeed,
     hostname: computer.hostname,
     guest_machine_id: computer.guest_machine_id,
   }
@@ -899,14 +976,25 @@ export function rememberComputer(projectRoot, vm, computer) {
       .trim()
       .toLowerCase() === computer.guest_machine_id &&
     !nextUsername
-  if (same) return false
+  // A slot that never recorded a seed pins the one its computer directory was
+  // built from, so a rebuilt directory reproduces the same machine.
+  const published = projectRoot && vm.id ? publishedComputerSeed(fingerprintDir(projectRoot, vm.id)) : ''
+  const pinnedSeed = !fp.computer_seed && published ? published : ''
+  if (same) {
+    if (!pinnedSeed) return false
+    persistComputerSeed(projectRoot, vm, pinnedSeed)
+    return true
+  }
   const buildPatch = (profilePresent) => ({
     ...(profilePresent ? { computer_hostname: computer.hostname } : { hostname: computer.hostname }),
     guest_machine_id: computer.guest_machine_id,
     ...(nextUsername ? { username: nextUsername } : {}),
     ...nextGuestIds,
   })
-  const patch = buildPatch(hasMachineProfile)
+  const patch = {
+    ...buildPatch(hasMachineProfile),
+    ...(pinnedSeed ? { computer_seed: pinnedSeed } : {}),
+  }
   vm.fingerprint = {
     ...fp,
     ...patch,
@@ -920,6 +1008,7 @@ export function rememberComputer(projectRoot, vm, computer) {
   disk.fingerprint = {
     ...(disk.fingerprint && typeof disk.fingerprint === 'object' ? disk.fingerprint : {}),
     ...buildPatch(diskHasMachineProfile),
+    ...(pinnedSeed ? { computer_seed: pinnedSeed } : {}),
   }
   disk.updated_at = new Date().toISOString()
   atomicWriteJson(vmPath, disk, { mode: 0o600 })

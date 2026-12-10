@@ -60,6 +60,8 @@ import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mj
 import {
   ensureDockerSlotPasswdFiles,
   ensureSlotComputer,
+  fingerprintDir,
+  publishedComputerSeed,
   rememberComputer,
   slotComputerRuntimeEtcDir,
   syncSlotIdentityTimezoneAndPreset,
@@ -2179,7 +2181,10 @@ async function startVmRuntimeAdmitted(
   }
   let computer
   try {
-    computer = ensureSlotComputer(projectRoot, vm)
+    // A directory that has to be re-created takes the seed its record (or the
+    // directory itself) was built from, never a fresh draw.
+    const seed = vm.fingerprint?.computer_seed || publishedComputerSeed(fingerprintDir(projectRoot, vm.id)) || undefined
+    computer = ensureSlotComputer(projectRoot, vm, { seed })
     rememberComputer(projectRoot, vm, computer)
     try {
       syncSlotIdentityTimezoneAndPreset(projectRoot, vm)
