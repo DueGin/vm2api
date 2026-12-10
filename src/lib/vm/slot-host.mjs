@@ -112,7 +112,7 @@ import {
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
 import { stopCodexKernel } from '../transport/codex-kernel-supervisor.mjs'
 import { triggerRustKernelCredentialsSync } from '../transport/rust-kernel-client.mjs'
-import { readLocalSlotSeedFiles } from './slot-seed.mjs'
+import { readLocalSlotSeedFiles, syncSlotClaudeProfileFile } from './slot-seed.mjs'
 
 const noop = async () => ({ skipped: true })
 const syncLocalCredentials = async (vm, slotDir) => {
@@ -453,6 +453,8 @@ function nodeHost(nodeId) {
     },
     syncClaudeProfile: async (vm, slotDir) => {
       try {
+        // Align the slot's own .claude.json with the record before publishing it.
+        syncSlotClaudeProfileFile(vm, slotDir)
         const result = await pushSlotFiles(vm, slotDir, ['seed_settings'])
         return { ok: true, pushed: result.pushed || [] }
       } catch (error) {
@@ -624,6 +626,7 @@ export function slotHost(vm) {
                 syncCredentials: (targetVm, slotDir) => pushCustomKvmSlotCredentials(targetVm || vm, slotDir),
                 syncClaudeProfile: (targetVm, slotDir, deps = {}) => {
                   const projectRoot = path.dirname(path.dirname(slotDir))
+                  syncSlotClaudeProfileFile(targetVm || vm, slotDir)
                   return pushCustomKvmClaudeProfile(projectRoot, targetVm || vm, {
                     homeDir: path.join(slotDir, 'cli-home'),
                     ...deps,

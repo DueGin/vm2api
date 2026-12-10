@@ -28,6 +28,7 @@ import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { isKvmRuntime, runtimeKind } from '../vm/runtime-kind.mjs'
 import { resolveKernelDataplane } from '../vm/slot-engine.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { syncSlotClaudeProfileFile } from '../vm/slot-seed.mjs'
 import { displayName, slotTimezoneUnknown, STANDARD_LOCALE, writeWorkerFiles } from '../vm/vm-runtime.mjs'
 import { describeNativePayload, ensureNativePayload, remoteNativePayloadDir } from './native-payload.mjs'
 import {
@@ -364,6 +365,7 @@ async function configureSlot(vm, projectRoot, routing) {
   const relays = await clusterManager().ensureSlotRelays(nodeId, vm.id)
   writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
   ensureGuestMachineIdFile(projectRoot, vm)
+  syncSlotClaudeProfileFile(vm, slotDir)
   await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
   await reconcileSlotCredentials(vm, slotDir, session)
   const plists = nativeServicePlists(vm, p)

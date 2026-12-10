@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,6 +13,9 @@ import {
 import { createImportCommit } from '../../src/lib/oauth/import-commit.mjs'
 import { syncSlotClaudeProfileJson, writeWorkerCredentialFile } from '../../src/lib/oauth/oauth-credentials.mjs'
 import { loadVmIdentity } from '../../src/lib/identity/vm-identity.mjs'
+import { syncSlotClaudeProfileFile } from '../../src/lib/vm/slot-seed.mjs'
+import { NODE_CLAUDE_SETUP_PY } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
+import { createCliNodeGuard } from '../../src/lib/vm/cli-node-guard.mjs'
 
 const A = 'aa'.repeat(32)
 const B = 'bb'.repeat(32)
@@ -64,6 +68,21 @@ test('a 3-OS profile stays the device source and defines machineID', (t) => {
   const cli = readJson(path.join(dir, '.claude', '.claude.json'))
   assert.equal(cli.userID, B)
   assert.equal(cli.machineID, C)
+})
+
+test('the pre-push profile sync aligns a slot with an id and leaves others alone', (t) => {
+  const root = tmpRoot(t)
+  const slotDir = path.join(root, 'vms', 'vm-01')
+  home(root)
+  assert.equal(syncSlotClaudeProfileFile({ id: 'vm-01', fingerprint: { device_id: A } }, slotDir).ok, true)
+  assert.equal(readJson(path.join(slotDir, 'cli-home', '.claude', '.claude.json')).userID, A)
+
+  const empty = path.join(root, 'vms', 'vm-02')
+  home(root, 'vm-02')
+  assert.equal(syncSlotClaudeProfileFile({ id: 'vm-02', fingerprint: {} }, empty).reason, 'no_device_id')
+  assert.equal(fs.existsSync(path.join(empty, 'cli-home', '.claude', '.claude.json')), false)
+  const codex = { id: 'vm-03', platform: 'openai', family: 'codex', fingerprint: { device_id: A } }
+  assert.equal(syncSlotClaudeProfileFile(codex, path.join(root, 'vms', 'vm-03')).skipped, true)
 })
 
 test('accounts compare by uuid, then email; unknown is not "different"', () => {
@@ -229,4 +248,56 @@ test('a refused credential import leaves the device id as it was', async (t) => 
   )
   assert.equal(result.error?.code, 'worker_credential_import_failed')
   assert.equal(readJson(vmPath).fingerprint.device_id, A)
+})
+
+test('node onboarding seeds the slot device id only into an empty CLI config', (t) => {
+  const root = tmpRoot(t)
+  const script = path.join(root, 'setup.py')
+  fs.writeFileSync(script, NODE_CLAUDE_SETUP_PY)
+  const run = (homeDir, ...args) => {
+    fs.mkdirSync(homeDir, { recursive: true })
+    return spawnSync('python3', ['-I', script, ...args], { env: { HOME: homeDir, PATH: process.env.PATH } })
+  }
+  const fresh = path.join(root, 'fresh')
+  const seeded = run(fresh, A)
+  if (seeded.error?.code === 'ENOENT') return t.skip('python3 not available')
+  assert.equal(seeded.status, 0, String(seeded.stderr))
+  assert.equal(readJson(path.join(fresh, '.claude', '.claude.json')).userID, A)
+  assert.equal(readJson(path.join(fresh, '.claude.json')).userID, undefined)
+
+  const kept = path.join(root, 'kept')
+  fs.mkdirSync(path.join(kept, '.claude'), { recursive: true })
+  fs.writeFileSync(path.join(kept, '.claude', '.claude.json'), JSON.stringify({ userID: C }))
+  assert.equal(run(kept, A).status, 0)
+  assert.equal(readJson(path.join(kept, '.claude', '.claude.json')).userID, C, 'a CLI id is never replaced')
+
+  const invalid = path.join(root, 'invalid')
+  assert.equal(run(invalid, 'not-a-device-id').status, 0)
+  assert.equal(readJson(path.join(invalid, '.claude', '.claude.json')).userID, undefined)
+  assert.deepEqual(
+    fs.readdirSync(path.join(fresh, '.claude')).filter((name) => name.startsWith('.kin-setup')),
+    [],
+  )
+})
+
+test('the node guard passes the slot device id to the onboarding setup', async () => {
+  const execed = []
+  const node = {
+    id: 'vm-node-01',
+    status: 'running',
+    node_id: 'node-test',
+    runtime: { container: 'kin-vm-node-01', user: '10001:987' },
+    fingerprint: { device_id: A },
+  }
+  const guard = createCliNodeGuard({
+    listTargets: () => [node],
+    exec: async (_connect, container, Cmd, opts) => execed.push({ container, Cmd, opts }),
+    logger: { warn() {} },
+    hostFor: () => ({ bakedKernel: true, native: false, dockerApi: () => ({}), execUser: (v) => v.runtime.user }),
+  })
+  await guard.tick()
+  const setup = execed.find((e) => e.Cmd[0] === 'python3')
+  assert.ok(setup, JSON.stringify(execed))
+  assert.equal(setup.Cmd.at(-2), NODE_CLAUDE_SETUP_PY)
+  assert.equal(setup.Cmd.at(-1), A)
 })

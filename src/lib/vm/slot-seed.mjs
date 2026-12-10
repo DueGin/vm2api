@@ -135,6 +135,28 @@ export function inferProjectRootFromCliHome(homeDir) {
   return path.dirname(vms)
 }
 
+/**
+ * Refresh the local `cli-home/.claude.json` from the slot record before it is pushed to a
+ * node or guest, so the CLI there installs the same device id the gateway sends. A slot
+ * without a device id is left alone; the file is never invented from nothing.
+ */
+export function syncSlotClaudeProfileFile(vm, slotDir) {
+  if (isCodexVm(vm) || !slotDir) return { ok: true, skipped: true, reason: 'not_anthropic' }
+  const deviceId = normalizeDeviceId(vm?.machine_profile?.device_id || vm?.fingerprint?.device_id)
+  if (!deviceId) return { ok: true, skipped: true, reason: 'no_device_id' }
+  try {
+    return {
+      ok: true,
+      wrote: syncSlotClaudeProfileJson(path.join(slotDir, 'cli-home'), vm, {
+        workDir: '/run/kin/work',
+        containerHome: slotHome(vm),
+      }).wrote,
+    }
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) }
+  }
+}
+
 export function writeSlotSeedFiles(
   projectRoot,
   vm,

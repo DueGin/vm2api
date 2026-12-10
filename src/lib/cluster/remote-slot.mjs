@@ -128,6 +128,7 @@ import {
 } from './placement.mjs'
 import { openSftp, readRemoteFileNoFollow, runRemote, shellQuote, writeRemoteFile } from './remote-fs.mjs'
 import { stripSlotCredentialEmailBytes } from '../oauth/oauth-credentials.mjs'
+import { syncSlotClaudeProfileFile } from '../vm/slot-seed.mjs'
 
 import {
   pushCragSlot,
@@ -2000,6 +2001,11 @@ export function clusterComputerPolicy(projectRoot, vm) {
 }
 
 /** Remote twin of startVmRuntime. Running + same image/network is left alone (Node restart must not bounce slots). */
+/**
+ * The `.claude.json` pushed to a node is what its CLI installs as its userID, so align the
+ * local copy with the slot record first: the CLI there then sends the same device id the
+ * gateway does. A Codex slot has no Claude install; a slot with no device id is left alone.
+ */
 export async function startRemoteSlot(vm, projectRoot, opts = {}) {
   const { recreate = false, pinnedImageId = null } = opts
   const routing = resolveSlotRouting(projectRoot, opts.routing)
@@ -2116,6 +2122,7 @@ async function startRemoteSlotAdmitted(vm, projectRoot, { recreate, routing, pin
     }
     writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
     ensureGuestMachineIdFile(projectRoot, vm)
+    syncSlotClaudeProfileFile(vm, slotDir)
     await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
     if (subscription) await publishClusterSubscription(projectRoot, vm, session, { force: true })
     const computer =
@@ -2262,6 +2269,7 @@ async function reloadRemoteSlotAdmitted(vm, projectRoot, { routing }) {
     await updateRemoteSlotRestartPolicy(session.docker, existing, remoteSlotRestartPolicy(vm, routing))
     const relays = await clusterManager().ensureSlotRelays(nodeId, vm.id)
     writeWorkerFiles(vm, projectRoot, { transparent: true, routing })
+    syncSlotClaudeProfileFile(vm, slotDir)
     await pushSlotFiles(vm, slotDir, ['run', 'seed'], session)
     if (subscription) await publishClusterSubscription(projectRoot, vm, session, { force: true })
     await reconcileSlotCredentials(vm, slotDir, session)

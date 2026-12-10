@@ -12,6 +12,7 @@
  */
 import { execDetached } from '../cluster/docker-remote.mjs'
 import { NODE_CLAUDE_SETUP_PY, slotContainerName } from '../transport/rust-kernel-supervisor.mjs'
+import { normalizeDeviceId } from '../identity/slot-device-identity.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
@@ -118,7 +119,8 @@ export function createCliNodeGuard({
             !isKvmRuntime(vm) &&
             Date.now() - (setupAt.get(vm.id) || 0) >= NODE_SETUP_INTERVAL_MS
           ) {
-            const setup = slotExecCmd(vm, ['python3', '-c', NODE_CLAUDE_SETUP_PY], {
+            const deviceId = normalizeDeviceId(vm.machine_profile?.device_id || vm.fingerprint?.device_id)
+            const setup = slotExecCmd(vm, ['python3', '-c', NODE_CLAUDE_SETUP_PY, ...(deviceId ? [deviceId] : [])], {
               detach: true,
               user: host.execUser(vm),
             })

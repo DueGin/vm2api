@@ -204,6 +204,7 @@ function fixture({
     },
     writeWorkerFiles: (_vm, _root, options) => calls.push(options?.writeKernel === false ? 'worker-only' : 'files'),
     ensureGuestMachineIdFile: () => {},
+    syncSlotClaudeProfileFile: () => {},
     pushSlotFiles: async (_vm, _dir, sets) => {
       // `sets` comes from the sandbox realm: compare by value, not by prototype.
       if (sets.includes('worker')) calls.push(sets.length === 1 ? 'push-worker' : `push:${sets.join(',')}`)

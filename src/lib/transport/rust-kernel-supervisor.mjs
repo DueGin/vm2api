@@ -22,6 +22,7 @@ import { cacheTtlFromRouting, normalizeCacheTtl } from '../protocol/cache-ttl.mj
 import { thinkingDisplayMode } from '../protocol/thinking.mjs'
 import { getModelPolicy } from '../protocol/model-policy.mjs'
 import { ccEntrypointFromRouting } from '../identity/crs-persona.mjs'
+import { normalizeDeviceId } from '../identity/slot-device-identity.mjs'
 import { setVmSchedulable, listVms, getVm } from '../vm/vm-registry.mjs'
 import {
   CUSTOM_OS_BRIDGE_TMPFS_DIR,
@@ -308,10 +309,13 @@ function admitKernelLaunch(exec, start, { bindSubscription = false } = {}) {
 // on this host). Without these flags the TUI sits on the onboarding page and
 // CRAG refuses every prompt with a 502. Merge them inside the container instead.
 export const NODE_CLAUDE_SETUP_PY = `
-import json, os
+import json, os, re, sys, tempfile
 home = os.environ.get("HOME") or "/home/kincli"
 want = ("/run/kin/work", home)
-for f in (home + "/.claude/.claude.json", home + "/.claude.json"):
+device_id = sys.argv[1] if len(sys.argv) > 1 else ""
+if not re.fullmatch(r"[0-9a-f]{64}", device_id):
+    device_id = ""
+for f, primary in ((home + "/.claude/.claude.json", True), (home + "/.claude.json", False)):
     changed = False
     try:
         doc = json.load(open(f))
@@ -321,6 +325,11 @@ for f in (home + "/.claude/.claude.json", home + "/.claude.json"):
         changed = True
     if not isinstance(doc, dict):
         continue
+    # The CLI feeds its own generated userID back on every request; only fill a
+    # missing one, and only in its own config, so one account never shows two ids.
+    if primary and device_id and not doc.get("userID"):
+        doc["userID"] = device_id
+        changed = True
     if doc.get("hasCompletedOnboarding") is not True:
         doc["hasCompletedOnboarding"] = True
         changed = True
@@ -341,11 +350,17 @@ for f in (home + "/.claude/.claude.json", home + "/.claude.json"):
         continue
     existed = os.path.exists(f)
     mode = os.stat(f).st_mode & 0o777 if existed else 0o600
-    tmp = f + ".kin-setup.tmp"
-    with open(tmp, "w") as fh:
-        fh.write(json.dumps(doc) + "\\n")
-    os.chmod(tmp, mode)
-    os.replace(tmp, f)
+    # A unique temp name: the 60s guard and the launch-time reconcile can patch
+    # the same file at once, and a fixed name would let them write over each other.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".kin-setup-")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(doc) + "\\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, f)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     print("patched", f)
 `
 const NODE_SETUP_RECHECK_MS = 10 * 60_000
@@ -359,8 +374,12 @@ async function acceptNodeClaudeSetup(exec, runDockerExec) {
   if (!vmId) return null
   const last = nodeSetupAcceptedAt.get(vmId) || 0
   if (Date.now() - last < NODE_SETUP_RECHECK_MS) return null
+  // Seed the slot's own device id when the guest config has none; a guest that
+  // already generated one is left alone (the record stays the source of truth
+  // for what the gateway sends, and a restart publishes it).
+  const deviceId = normalizeDeviceId(exec.vm?.machine_profile?.device_id || exec.vm?.fingerprint?.device_id)
   const result = await runDockerExec(
-    execArgv(exec, ['python3', '-c', NODE_CLAUDE_SETUP_PY], {
+    execArgv(exec, ['python3', '-c', NODE_CLAUDE_SETUP_PY, ...(deviceId ? [deviceId] : [])], {
       user: host.execUser(exec.vm),
       env: [`HOME=${slotHome(exec?.vm)}`],
     }),
