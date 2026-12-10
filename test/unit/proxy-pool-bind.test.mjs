@@ -165,8 +165,8 @@ test('two rows that resolve to one exit IP share its limit', () => {
   assert.equal(pool.bind(b, 'vm-01').ok, true)
   assert.equal(pool.getProxyForVm('vm-01')?.id, b)
 
-  assert.equal(pool.updateConfig({ bind_limit: 2 }).ok, true)
-  pool.stopScheduler()
+  // Written directly: updateConfig() restarts the probe scheduler.
+  pool.state.config.bind_limit = 2
   assert.equal(pool.bind(a, 'vm-04').ok, true)
 })
 
@@ -982,7 +982,7 @@ test('a same-ASN exit is reported as a warning, never refused', () => {
   assert.equal(pool.vmsOnSameAsn(rowC).length, 0)
 })
 
-test('geo_asn survives a reopen of the pool', (t) => {
+test('geo_asn survives a reopen of the pool', async (t) => {
   const dir = tmpDir()
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const pool = new ProxyPool({ dataDir: dir })
@@ -995,6 +995,7 @@ test('geo_asn survives a reopen of the pool', (t) => {
   })
   assert.equal(row.geo_asn, 'AS7029')
   pool.save()
+  await pool.flush()
   const reopened = new ProxyPool({ dataDir: dir })
   reopened.stopScheduler()
   const back = reopened.state.proxies[0]
