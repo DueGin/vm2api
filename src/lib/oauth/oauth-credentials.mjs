@@ -1649,7 +1649,9 @@ export function classifyCredentialRefresh(result) {
   if (result?.ok) return result.refreshed ? 'refreshed' : 'already_fresh'
   const code = String(result?.error?.code || result?.error_code || '')
   // The worker sent this token once without a usable answer; only re-authorization resolves it.
-  if (code === 'refresh_outcome_unknown') return 'failed'
+  // A body it could not decode leaves the same doubt as a lost answer: the request went out,
+  // so a retry could replay a refresh token the endpoint already consumed.
+  if (code === 'refresh_outcome_unknown' || code === 'unsupported_content_encoding') return 'failed'
   if (unguardedTransportFailure(result)) return 'failed'
   const message = String(result?.error?.message || result?.message || result?.error || '')
   const status = Number(result?.status) || 0
@@ -1678,6 +1680,9 @@ export function refreshErrorCodeOf(result) {
   const code = String(result?.error?.code || result?.error_code || '').trim()
   const message = String(result?.error?.message || result?.message || '')
   const blob = `${code} ${message}`
+  // A refresh body the worker could not decode is not a different failure: the grant may
+  // already be spent, so surface it exactly like a lost answer and park the slot.
+  if (/unsupported_content_encoding/i.test(blob)) return 'refresh_outcome_unknown'
   if (/invalid_grant/i.test(blob)) return 'invalid_grant'
   if (/invalid_refresh_token/i.test(blob)) return 'invalid_refresh_token'
   if (/refresh_token_missing|refresh token not found/i.test(blob)) return 'refresh_token_missing'

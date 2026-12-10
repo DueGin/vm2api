@@ -134,3 +134,21 @@ test('guard probe asks the node worker, never refreshes, and only an explicit ye
     false,
   )
 })
+
+test('an undecodable refresh answer is parked like a lost one, never retried', () => {
+  for (const encoding of ['compress', 'zstd']) {
+    const result = {
+      ok: false,
+      error: {
+        code: 'unsupported_content_encoding',
+        message: `upstream answered with an unsupported content encoding: ${encoding}`,
+      },
+      attempt_guard: true,
+    }
+    assert.equal(classifyCredentialRefresh(result), 'failed', encoding)
+    // The panel and availability rules read one code: the same doubt as a lost answer.
+    assert.equal(refreshErrorCodeOf(result), 'refresh_outcome_unknown', encoding)
+  }
+  const expired = { expires_at: Date.now() - 60_000 }
+  assert.equal(needsScheduledRefresh({ ...expired, claude: { refresh_error: 'refresh_outcome_unknown' } }), false)
+})

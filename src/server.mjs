@@ -1417,7 +1417,12 @@ function publicCredentialRefreshResult(vmId, result, { force = false } = {}) {
   }
   if (!result?.ok) {
     const derived = refreshErrorCodeOf(result)
-    const code = derived === 'worker_upgrade_required' ? derived : result?.error?.code || 'credential_refresh_failed'
+    // Keep the two codes the caller must not rewrite: an upgrade hint, and an answer lost
+    // after the token went out (an undecodable body is normalized onto the same code).
+    const code =
+      derived === 'worker_upgrade_required' || derived === 'refresh_outcome_unknown'
+        ? derived
+        : result?.error?.code || 'credential_refresh_failed'
     out.error = {
       code,
       message:
