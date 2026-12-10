@@ -63,7 +63,3 @@ func node24ClientHelloSpecWithALPN(alpn []string) utls.ClientHelloSpec {
 func node24ClientHelloSpecValue() utls.ClientHelloSpec {
 	return node24ClientHelloSpecWithALPN([]string{"h2", "http/1.1"})
 }
-
-func node24HTTP1ClientHelloSpecValue() utls.ClientHelloSpec {
-	return node24ClientHelloSpecWithALPN([]string{"http/1.1"})
-}

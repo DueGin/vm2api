@@ -133,7 +133,7 @@ func newAnthropicOAuthHTTPClient(dial func(context.Context, string, string) (net
 	client := req.C().
 		SetTimeout(timeout).
 		EnableForceHTTP1().
-		SetTLSFingerprintSpec(node24HTTP1ClientHelloSpecValue).
+		SetTLSFingerprintSpec(bunClientHelloSpec).
 		SetCookieJar(nil).
 		SetProxy(noProxy).
 		SetDial(dial)
@@ -146,9 +146,9 @@ func newAnthropicOAuthHTTPClient(dial func(context.Context, string, string) (net
 	return httpClient
 }
 
-// NewAnthropicOAuthHTTPClient uses the Node/CLI uTLS fingerprint restricted
-// to HTTP/1.1 ALPN so Anthropic OAuth endpoints do not observe a Chrome HTTP/2
-// TLS handshake under axios / claude-cli User-Agents.
+// NewAnthropicOAuthHTTPClient uses the slot CLI's own ClientHello (Bun /
+// BoringSSL, HTTP/1.1 ALPN only) so Anthropic OAuth endpoints see the handshake
+// the account's cli-node sends, not Chrome HTTP/2 or Node under an axios UA.
 func NewAnthropicOAuthHTTPClient(proxyURL string, proxyRequired bool, timeout time.Duration) (*http.Client, error) {
 	if strings.TrimSpace(proxyURL) == "" {
 		if proxyRequired {
@@ -169,8 +169,8 @@ func NewAnthropicOAuthHTTPClient(proxyURL string, proxyRequired bool, timeout ti
 	return newAnthropicOAuthHTTPClient(dialContext, timeout), nil
 }
 
-// NewTransparentAnthropicOAuthHTTPClient dials directly using the Node/CLI
-// HTTP/1.1 ALPN transport without Chrome HTTP/2 impersonation.
+// NewTransparentAnthropicOAuthHTTPClient dials directly with the same slot CLI
+// (Bun, HTTP/1.1) transport as NewAnthropicOAuthHTTPClient.
 func NewTransparentAnthropicOAuthHTTPClient(timeout time.Duration) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 60 * time.Second

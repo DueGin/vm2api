@@ -349,7 +349,7 @@ func TestSameOriginNormalizesHTTPSPortCaseInsensitively(t *testing.T) {
 }
 
 func TestAnthropicOAuthHTTPClientForcesHTTP1ALPN(t *testing.T) {
-	spec := node24HTTP1ClientHelloSpecValue()
+	spec := bunClientHelloSpec()
 	var alpn []string
 	for _, ext := range spec.Extensions {
 		if a, ok := ext.(*utls.ALPNExtension); ok {
@@ -357,7 +357,7 @@ func TestAnthropicOAuthHTTPClientForcesHTTP1ALPN(t *testing.T) {
 		}
 	}
 	if len(alpn) != 1 || alpn[0] != "http/1.1" {
-		t.Fatalf("node24HTTP1ClientHelloSpecValue ALPN = %v, want [http/1.1]", alpn)
+		t.Fatalf("bunClientHelloSpec ALPN = %v, want [http/1.1]", alpn)
 	}
 
 	var mu sync.Mutex
