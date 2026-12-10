@@ -9,10 +9,11 @@
 -- no default, no constraint). ProxiesRepo writes only listed columns, so a
 -- build that does not know this column simply ignores it.
 --
--- Numbered right after upstream's last migration. If upstream ever publishes
--- its own 031_*, an installation that already applied this one fails closed on a
--- checksum mismatch at boot (the runner keys versions by the numeric prefix and
--- never re-runs an applied version); renumber this file to the next free prefix
--- and drop the stale schema_migrations row, or move it into a fork-reserved
--- range like the SQLite-era 900_*.
+-- Fork-only migration, kept in the 900_ range so upstream's next number (031)
+-- can never collide with it: the runner keys versions by numeric prefix and
+-- refuses to boot when an applied version's checksum changed, so a fork file
+-- occupying 031 would break every upgraded install the day upstream publishes
+-- its own 031_*. Same convention as the SQLite-era 900_fork_proxy_geo_asn.sql.
+-- Order is unaffected: the runner applies anything not yet applied, and the
+-- column is additive.
 ALTER TABLE proxies ADD COLUMN IF NOT EXISTS geo_asn TEXT;
