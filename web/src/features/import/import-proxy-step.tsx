@@ -99,7 +99,7 @@ export function ImportProxyStep({
   const poolLimit = readPositive(
     tot,
     'bind_limit',
-    readPositive(cfg, 'bind_limit', 5)
+    readPositive(cfg, 'bind_limit', 1)
   )
   // 「马上能用的排前面」——健康 → 有余位 → 余位多 → 延迟低。原始顺序是后端
   // 的入库序，直接铺出来会把失效和绑满的混在中间，选起来要靠眼睛筛。

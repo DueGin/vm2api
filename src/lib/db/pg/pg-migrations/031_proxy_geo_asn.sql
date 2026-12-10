@@ -1,0 +1,18 @@
+-- AS number of each proxy's observed exit, for the "one slot per exit" policy.
+--
+-- `geo_asn` is `AS<number>` from the geo lookup (ip-api's `as`). Two bound exits
+-- on one AS are reported to the operator as a warning, never refused: only the
+-- exact exit IP is provably 1:1. `geo_isp` keeps its plain ISP text — it is
+-- mirrored into native telemetry and must not change shape.
+--
+-- Strictly additive and idempotent (blue/green guard: single-action ADD COLUMN,
+-- no default, no constraint). ProxiesRepo writes only listed columns, so a
+-- build that does not know this column simply ignores it.
+--
+-- Numbered right after upstream's last migration. If upstream ever publishes
+-- its own 031_*, an installation that already applied this one fails closed on a
+-- checksum mismatch at boot (the runner keys versions by the numeric prefix and
+-- never re-runs an applied version); renumber this file to the next free prefix
+-- and drop the stale schema_migrations row, or move it into a fork-reserved
+-- range like the SQLite-era 900_*.
+ALTER TABLE proxies ADD COLUMN IF NOT EXISTS geo_asn TEXT;

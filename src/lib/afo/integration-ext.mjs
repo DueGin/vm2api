@@ -8,6 +8,7 @@
 
 import path from 'node:path'
 import { attachSupplierFields, parseSupplierTagInput } from './supplier-tags.mjs'
+import { MAX_VMS_PER_PROXY } from '../vm/proxy-pool.mjs'
 import { canBindProxyToVm, normalizeOwnerId, assignOriginForOwner, VM_ORIGIN } from '../admin/resource-owner.mjs'
 import { isValidVmId, withVmLock } from '../vm/vm-file.mjs'
 import { getVm, listVms, patchVmRecord, persistVmOwner, summarizeVm } from '../vm/vm-registry.mjs'
@@ -210,7 +211,10 @@ export function validateAfoVmPatchFields({ body, currentVm, role, afoCfg, panelU
       const alreadyBound = boundIds.includes(currentVm.id)
       if (
         !alreadyBound &&
-        (!row.enabled || row.status === 'dead' || row.blocked_reason || boundIds.length >= (row.bind_limit || 5))
+        (!row.enabled ||
+          row.status === 'dead' ||
+          row.blocked_reason ||
+          boundIds.length >= (row.bind_limit || MAX_VMS_PER_PROXY))
       ) {
         return { ok: false, status: 409, code: 'proxy_unavailable', message: '所选出口已失效或已绑满' }
       }

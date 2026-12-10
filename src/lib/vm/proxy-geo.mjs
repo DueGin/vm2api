@@ -21,7 +21,7 @@ import net from 'node:net'
 import { validTimezone } from '../core/timezone.mjs'
 
 export const DEFAULT_GEO_ENDPOINT =
-  'http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,timezone,isp'
+  'http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,timezone,isp,as'
 /**
  * HTTPS fallback for the plain-HTTP default. Proxies that only allow CONNECT 443
  * reject port 80 (403 / reset). Same exit, so the answer still describes it.
@@ -31,11 +31,22 @@ export const DEFAULT_GEO_TIMEOUT_MS = 8000
 /** Hostname resolves to AAAA only; unreachable over an IPv4-only exit. */
 export const DEFAULT_GEO_V6_IP_ENDPOINT = 'https://ipv6.icanhazip.com'
 export const DEFAULT_GEO_V6_LOOKUP_ENDPOINT =
-  'http://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,regionName,city,timezone,isp'
+  'http://ip-api.com/json/{ip}?fields=status,message,query,country,countryCode,regionName,city,timezone,isp,as'
 
 function text(value) {
   const s = String(value ?? '').trim()
   return s || null
+}
+
+/**
+ * AS number of a geo payload: ip-api's `as` ("AS2914 NTT America, Inc."), an
+ * explicit `asn` (bare "2914" or "AS2914"), or ipinfo's `org` ("AS15169
+ * Google LLC"). An org string without an AS prefix is not an AS number.
+ */
+function asnOf(payload) {
+  const raw = text(payload.as) || text(payload.asn) || text(payload.org)
+  const m = /^(?:AS)?(\d{1,10})\b/i.exec(raw || '')
+  return m ? `AS${m[1]}` : null
 }
 
 /** Split an `ipapi.co` style `America/New_York` or ipinfo `loc` payload into our shape. */
@@ -53,6 +64,9 @@ export function normalizeGeoPayload(payload) {
     region: text(payload.regionName || payload.region || payload.region_name),
     city: text(payload.city),
     isp: text(payload.isp || payload.org || payload.asn),
+    // Two exits inside one AS are one operator's block, which is what the pool
+    // warns about; `isp` keeps its own plain text for native telemetry.
+    asn: asnOf(payload),
     timezone: timezone || null,
   }
   if (!geo.ip && !geo.country && !geo.timezone) return null

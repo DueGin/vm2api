@@ -110,9 +110,12 @@ function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, c
   return { handlePanel, response }
 }
 
-async function makePool(t) {
+async function makePool(t, { bindLimit = null } = {}) {
   const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_pool' })
   const pool = new ProxyPool({ db })
+  // One slot per exit is the default; a test that shares an exit says so. Set
+  // directly: updateConfig() also restarts the probe scheduler.
+  if (bindLimit != null) pool.state.config.bind_limit = bindLimit
   t.after(async () => {
     pool.stopScheduler()
     await close()
@@ -161,7 +164,7 @@ test('package export keeps a window whose stored fields are partly invalid', () 
 test('import creates the slot and rolls a colliding id forward', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   const doc = claudePackage('vm-pkg')
   const first = makeHandler(root, doc, { pool })
   await first.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
@@ -234,7 +237,7 @@ test('local egress imports as px-local and codex tokens stay out of vm.json', as
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   const local = claudePackage('vm-local')
   local.proxy = { kind: 'local' }
   const localRes = makeHandler(root, local, { pool })
@@ -466,7 +469,7 @@ test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, re
 test('commitVmPackage persists slot_code/slot_seq and migrates legacy default names while keeping custom names', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { commitVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
   const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_slot_reg' })
@@ -543,7 +546,7 @@ test('codex package supports host service mode by default, allows explicit docke
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
 
   // 1. Exported host codex slot keeps runtime_type=host and kernel=null
   const exportedHost = buildVmPackage({
@@ -735,7 +738,7 @@ test('codex package create and online PUT write-back use ABI 2 shared credential
 test('stateless v2 Docker/KVM Anthropic round-trip preserves email, subscription, HTTP proxy flags, fingerprint & sequential IDs', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-v2-round-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
 
   const srcId = 'vm-07'
   const fpDir = path.join(root, 'vms', srcId, 'kvm', 'fingerprint')
@@ -862,7 +865,7 @@ test('stateless v2 Docker/KVM Anthropic round-trip preserves email, subscription
   // Import into a brand-new host root + fresh proxy pool with sequential IDs vm-01, vm-02
   const destRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-v2-dest-'))
   t.after(() => fs.rmSync(destRoot, { recursive: true, force: true }))
-  const destPool = await makePool(t)
+  const destPool = await makePool(t, { bindLimit: 5 })
 
   const h1 = makeHandler(destRoot, pkg, { pool: destPool })
   await h1.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
@@ -958,7 +961,7 @@ test('cross-host machine_profile re-binds account_key to target pepper and still
 test('host Codex stateless v2 round-trip preserves installation_id & system_files without env_id/seed_id', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-codex-v2-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   const prevMock = process.env.KIN_CRS_MOCK
   process.env.KIN_CRS_MOCK = '1'
   t.after(() => {
@@ -1127,7 +1130,7 @@ test('PUT /api/panel/vms/:id/package rejects Gemini package with 409', async (t)
 test('external integration POST /vms/package forces stateless sequential IDs and stamps integration_token_id', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-int-seq-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
 
   const v1WithId = claudePackage('vm-99')
   const h1 = makeHandler(root, v1WithId, { pool })
@@ -1174,7 +1177,7 @@ test('POST /api/panel/vms/package rejects Gemini package for non-admin with 403'
 test('regression: apikey base_url, claudeAiOauth build, base64 vm_id strip, 32-hex machine-id, custom pepper, PUT swap/404, immutability & partial env', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-reg-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
 
   // 1. Custom Anthropic apikey base_url round-trips through readWorkerCredentialFile & exportVmPackage
   const keyHome = path.join(root, 'vms', 'vm-key', 'cli-home')
@@ -1394,6 +1397,8 @@ test('regression: POST /vms/package forwards Gemini via integration, handles fla
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_fwd' })
   const pool = new ProxyPool({ db })
+  // Several forwarded packages share this one exit on purpose.
+  pool.state.config.bind_limit = 5
   pool.detectGeo = async () => ({
     ok: true,
     geo: { ip: '198.51.100.40', timezone: 'America/Los_Angeles', country: 'US', country_code: 'US' },
@@ -1642,7 +1647,7 @@ test('regression: platform parity, /vms/import metadata account, umask 077 modes
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   pool.detectGeo = async () => ({
     ok: true,
     geo: { ip: '198.51.100.52', timezone: 'America/Los_Angeles', country: 'US', country_code: 'US' },
@@ -2192,7 +2197,7 @@ test('regression: codex cred alias, claude_profile oauthAccount strip, legacy/de
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const pool = await makePool(t)
+  const pool = await makePool(t, { bindLimit: 5 })
   pool.detectGeo = async (pid) => {
     const row = pool.getProxyByIdWithAuth(pid)
     return {

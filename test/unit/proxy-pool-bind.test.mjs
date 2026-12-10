@@ -86,7 +86,7 @@ test('DNS type suppression persists both toggle states and rejects non-booleans'
   assert.equal(disabled.snapshot().config.dns_disable_svcb_https, false)
 })
 
-test('clampBindLimit defaults to 5 and stays in 1..32', () => {
+test('clampBindLimit falls back to MAX_VMS_PER_PROXY and stays in 1..32', () => {
   assert.equal(clampBindLimit(undefined), MAX_VMS_PER_PROXY)
   assert.equal(clampBindLimit(5), 5)
   assert.equal(clampBindLimit(1), 1)
@@ -96,13 +96,24 @@ test('clampBindLimit defaults to 5 and stays in 1..32', () => {
   assert.equal(clampBindLimit('x'), MAX_VMS_PER_PROXY)
 })
 
-test('bind_limit defaults to 5 and is configurable', () => {
+test('bind_limit defaults to one slot per exit and is configurable', () => {
   const pool = makePool()
   pool.importLines('10.0.0.1:1080')
   const id = pool.snapshot().proxies[0].id
+  assert.equal(MAX_VMS_PER_PROXY, 1)
+  assert.equal(pool.bindLimit(), 1)
+  assert.equal(pool.snapshot().config.bind_limit, 1)
+  assert.equal(pool.snapshot().proxies[0].bind_limit, 1)
+  assert.equal(pool.bind(id, 'vm-01').ok, true)
+  const second = pool.bind(id, 'vm-02')
+  assert.equal(second.ok, false)
+  assert.equal(second.error, 'proxy_bind_limit')
+  assert.equal(second.max, 1)
+
+  assert.equal(pool.updateConfig({ bind_limit: 5 }).ok, true)
+  pool.stopScheduler()
   assert.equal(pool.bindLimit(), 5)
-  assert.equal(pool.snapshot().config.bind_limit, 5)
-  for (let i = 1; i <= 5; i++) {
+  for (let i = 2; i <= 5; i++) {
     const r = pool.bind(id, `vm-0${i}`)
     assert.equal(r.ok, true, `bind vm-0${i}`)
   }
@@ -112,7 +123,6 @@ test('bind_limit defaults to 5 and is configurable', () => {
   assert.equal(full.max, 5)
 
   const cfg = pool.updateConfig({ bind_limit: 2 })
-  pool.stopScheduler()
   assert.equal(cfg.ok, true)
   assert.equal(pool.bindLimit(), 2)
   assert.equal(pool.snapshot().proxies[0].bind_limit, 2)
@@ -126,6 +136,38 @@ test('bind_limit defaults to 5 and is configurable', () => {
   assert.equal(pool.bind(id, 'vm-02').ok, true)
   assert.equal(pool.bind(id, 'vm-03').ok, false)
   assert.equal(pool.bind(id, 'vm-03').max, 2)
+})
+
+test('two rows that resolve to one exit IP share its limit', () => {
+  const pool = makePool()
+  pool.importLines('10.0.0.11:1080\n10.0.0.12:1080\n10.0.0.13:1080')
+  const [a, b, c] = pool.snapshot().proxies.map((p) => p.id)
+  for (const p of pool.state.proxies) p.status = 'ok'
+  // One provider gateway behind two ports: one observed address.
+  pool.state.proxies.find((p) => p.id === a).geo_ip = '203.0.113.7'
+  pool.state.proxies.find((p) => p.id === b).geo_ip = '203.0.113.7'
+  pool.state.proxies.find((p) => p.id === c).geo_ip = '198.51.100.9'
+
+  assert.equal(pool.bind(a, 'vm-01').ok, true)
+  assert.equal(pool.bind(c, 'vm-02').ok, true)
+  const shared = pool.bind(b, 'vm-02')
+  assert.equal(shared.ok, false)
+  assert.equal(shared.error, 'proxy_exit_ip_shared')
+  assert.equal(shared.exit_ip, '203.0.113.7')
+  assert.deepEqual(shared.bound_vm_ids, ['vm-01'])
+  // A refused move leaves the slot where it was.
+  assert.equal(pool.getProxyForVm('vm-02')?.id, c)
+
+  // Auto-assignment skips the row whose address is already taken.
+  assert.equal(pool.allocateForVm('vm-03'), null)
+
+  // Rebinding the same slot onto a sibling row of its own address is not "sharing".
+  assert.equal(pool.bind(b, 'vm-01').ok, true)
+  assert.equal(pool.getProxyForVm('vm-01')?.id, b)
+
+  assert.equal(pool.updateConfig({ bind_limit: 2 }).ok, true)
+  pool.stopScheduler()
+  assert.equal(pool.bind(a, 'vm-04').ok, true)
 })
 
 test('remove deletes a proxy and updateConfig rejects bad bind_limit', () => {
@@ -428,6 +470,11 @@ test('a failed host helper only restricts its local consumers and healthy probes
     onEnableVm: (id, _reason, proxyId) => reconcileProxyScheduleHold(root, id, proxyId),
   })
   const tracked = ['vm-local', 'vm-remote', 'vm-codex', 'vm-off', 'vm-maintenance', 'vm-healthy']
+  // Several slots must share one row here; the one-slot-per-exit default would
+  // refuse every bind after the first, which is not what this test is about.
+  // Written directly: updateConfig() restarts the probe scheduler, whose
+  // immediate tick would still be running when probeAll() is called below.
+  pool.state.config.bind_limit = 8
   const [broken, healthy] = pool.importLines(`${a.host}:${a.port}\n${b.host}:${b.port}`).items.map((p) => p.id)
   const save = (id, record) => fs.writeFileSync(path.join(vms, `${id}.json`), JSON.stringify(record))
   const get = (id) => JSON.parse(fs.readFileSync(path.join(vms, `${id}.json`), 'utf8'))
@@ -900,4 +947,60 @@ test('bindVmProxy and persistVmTimezone preserve 0600 file permissions (A3)', (t
   if (process.platform !== 'win32') {
     assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'persistVmTimezone must write vm.json with 0600 mode')
   }
+})
+
+test('a same-ASN exit is reported as a warning, never refused', () => {
+  const pool = makePool()
+  pool.importLines('10.0.0.21:1080\n10.0.0.22:1080\n10.0.0.23:1080')
+  const [a, b, c] = pool.snapshot().proxies.map((p) => p.id)
+  for (const p of pool.state.proxies) p.status = 'ok'
+  const rowA = pool.state.proxies.find((p) => p.id === a)
+  const rowB = pool.state.proxies.find((p) => p.id === b)
+  const rowC = pool.state.proxies.find((p) => p.id === c)
+  // One provider, two addresses in different /24s: the exit-IP check cannot see it.
+  Object.assign(rowA, { geo_ip: '216.151.254.119', geo_asn: 'AS2914' })
+  Object.assign(rowB, { geo_ip: '128.241.18.56', geo_asn: 'AS2914' })
+  Object.assign(rowC, { geo_ip: '198.51.100.9', geo_asn: 'AS7029' })
+
+  const first = pool.bind(a, 'vm-01')
+  assert.equal(first.ok, true)
+  assert.equal(first.same_asn_vm_ids, undefined)
+
+  const second = pool.bind(b, 'vm-02')
+  assert.equal(second.ok, true, 'the bind still succeeds')
+  assert.deepEqual(second.same_asn_vm_ids, ['vm-01'])
+  assert.equal(second.asn, 'AS2914')
+  assert.equal(pool.getProxyForVm('vm-02')?.id, b)
+
+  const third = pool.bind(c, 'vm-03')
+  assert.equal(third.ok, true)
+  assert.equal(third.same_asn_vm_ids, undefined)
+
+  // No ASN yet: nothing to compare, and no false warning.
+  rowC.geo_asn = null
+  pool.stopScheduler()
+  assert.equal(pool.vmsOnSameAsn(rowC).length, 0)
+})
+
+test('geo_asn survives a reopen of the pool', (t) => {
+  const dir = tmpDir()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const pool = new ProxyPool({ dataDir: dir })
+  pool.stopScheduler()
+  pool.importLines('10.0.0.31:1080')
+  const row = pool.state.proxies[0]
+  pool._applyGeoResult(row, {
+    ok: true,
+    geo: { ip: '212.111.221.6', isp: 'URAN', asn: 'AS7029', timezone: 'America/New_York' },
+  })
+  assert.equal(row.geo_asn, 'AS7029')
+  pool.save()
+  const reopened = new ProxyPool({ dataDir: dir })
+  reopened.stopScheduler()
+  const back = reopened.state.proxies[0]
+  assert.equal(back.geo_asn, 'AS7029')
+  // ISP text is mirrored into native telemetry; it keeps its own plain value.
+  assert.equal(back.geo_isp, 'URAN')
+  assert.equal(reopened.snapshot().proxies[0].geo.asn, 'AS7029')
+  assert.equal(reopened.snapshot().proxies[0].geo.isp, 'URAN')
 })

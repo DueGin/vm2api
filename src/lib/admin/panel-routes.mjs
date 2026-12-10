@@ -277,7 +277,7 @@ import {
 import { createEmptyLifecycleSummary } from '../db/repos/credential-lifecycles-repo.mjs'
 import { buildAutoStopCancelled, sanitizeAutoStop, summarizeAutoStop } from '../vm/dead-slot-reaper.mjs'
 import { fillVmTimezoneFromExit, syncVmTimezoneFromProxy } from '../vm/proxy-timezone.mjs'
-import { proxyScheme } from '../vm/proxy-pool.mjs'
+import { MAX_VMS_PER_PROXY, proxyScheme } from '../vm/proxy-pool.mjs'
 import { validTimezone } from '../core/timezone.mjs'
 import { stampVmKind, isCodexVm } from '../vm/vm-kind.mjs'
 import { parseAllowedModelsPatch } from '../pool/slot-model-gate.mjs'
@@ -8982,7 +8982,12 @@ export function createPanelHandler(ctx) {
             })
           }
           const used = Array.isArray(row.bound_vm_ids) ? row.bound_vm_ids.length : 0
-          if (!row.enabled || row.status === 'dead' || row.blocked_reason || used >= (row.bind_limit || 5)) {
+          if (
+            !row.enabled ||
+            row.status === 'dead' ||
+            row.blocked_reason ||
+            used >= (row.bind_limit || MAX_VMS_PER_PROXY)
+          ) {
             return json(res, 409, {
               ok: false,
               error: { code: 'proxy_unavailable', message: '所选出口已失效或已绑满' },
@@ -9220,6 +9225,9 @@ export function createPanelHandler(ctx) {
         } catch {}
         let allocated = null
         let proxyError = null
+        // Another exit in the same AS is a warning, not a refusal: carry it out so
+        // the operator can tell two slots are linked by their provider's block.
+        let sameAsnVms = null
         const wantProxy = body.auto_allocate_proxy === true || startNow || !!pickedProxyId
         // px-local 没有 SOCKS URL，但它是合法出口；不要把它当成"未绑定"。
         const hasExit = (v) => !!(v?.proxy?.url || isLocalEgressProxy(v?.proxy))
@@ -9230,6 +9238,7 @@ export function createPanelHandler(ctx) {
               const bound = proxyPool.bind(pickedProxyId, id)
               if (bound.ok) {
                 allocated = bound.proxy
+                sameAsnVms = bound.same_asn_vm_ids || null
                 preboundProxy = proxyPool.getProxyForVm(id)
               } else {
                 proxyError = bound.error || 'proxy_bind_failed'
@@ -9319,8 +9328,10 @@ export function createPanelHandler(ctx) {
           if (wantProxy && !hasExit(vm)) {
             if (pickedProxyId) {
               const bound = proxyPool.bind(pickedProxyId, id)
-              if (bound.ok) allocated = bound.proxy
-              else proxyError = bound.error || 'proxy_bind_failed'
+              if (bound.ok) {
+                allocated = bound.proxy
+                sameAsnVms = bound.same_asn_vm_ids || null
+              } else proxyError = bound.error || 'proxy_bind_failed'
             } else {
               try {
                 allocated = proxyPool.allocateForVm(id, {
@@ -9488,6 +9499,7 @@ export function createPanelHandler(ctx) {
             ...(placement ? { placement } : {}),
             ...(startError ? { start_error: startError } : {}),
             ...(proxyError ? { proxy_error: proxyError } : {}),
+            ...(sameAsnVms ? { proxy_same_asn_vm_ids: sameAsnVms } : {}),
           }),
         )
       }
@@ -11962,10 +11974,12 @@ export function createPanelHandler(ctx) {
         if (!result.ok) {
           const message =
             result.error === 'proxy_bind_limit'
-              ? `SOCKS5 最多绑定 ${result.max || 5} 台虚拟机`
-              : result.error === 'local_proxy_node_mismatch'
-                ? LOCAL_PROXY_MISMATCH_MESSAGE
-                : result.error
+              ? `SOCKS5 最多绑定 ${result.max || MAX_VMS_PER_PROXY} 台虚拟机`
+              : result.error === 'proxy_exit_ip_shared'
+                ? `出口 IP ${result.exit_ip} 已被 ${result.bound_vm_ids.join('、')} 使用（另一条 SOCKS5 解析到同一出口），每个出口最多 ${result.max} 台虚拟机`
+                : result.error === 'local_proxy_node_mismatch'
+                  ? LOCAL_PROXY_MISMATCH_MESSAGE
+                  : result.error
           return json(res, 400, {
             ok: false,
             error: { type: 'invalid_request_error', code: result.error, message, details: result },
@@ -11997,7 +12011,18 @@ export function createPanelHandler(ctx) {
           })
           if (worker.ok) restoreSchedulableIfReady(vmId, { by: 'proxy_rebind' })
         }
-        return json(res, 200, panel.ok({ proxy: result.proxy, worker, timezone }))
+        return json(
+          res,
+          200,
+          panel.ok({
+            proxy: result.proxy,
+            worker,
+            timezone,
+            ...(result.same_asn_vm_ids
+              ? { warning: { same_asn_vm_ids: result.same_asn_vm_ids, asn: result.asn || null } }
+              : {}),
+          }),
+        )
       }
       if (req.method === 'POST' && /^\/api\/panel\/proxies\/[^/]+\/unbind$/.test(p)) {
         const id = p.split('/')[4]
