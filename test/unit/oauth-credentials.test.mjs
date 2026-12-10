@@ -476,6 +476,20 @@ test('ensureSlotSubscriptionType fills an old credential and keeps an existing p
   fs.rmSync(home, { recursive: true, force: true })
 })
 
+test('ensureSlotSubscriptionType keeps the slot credential sealed read-only', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-migrate-seal-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const file = path.join(home, '.claude', 'credentials.json')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'sk-ant-oat01-OLD' } }), { mode: 0o600 })
+  assert.equal(ensureSlotSubscriptionType(home, 'max').wrote, true)
+  assert.equal(fs.statSync(file).mode & 0o777, 0o444)
+  // Already filled: the early return still restores the seal on a file left writable.
+  fs.chmodSync(file, 0o600)
+  assert.equal(ensureSlotSubscriptionType(home, 'max').wrote, false)
+  assert.equal(fs.statSync(file).mode & 0o777, 0o444)
+})
+
 for (const subscriptionType of [undefined, 'pro']) {
   test(`startup preserves an identified Max plan when the credential contains ${subscriptionType || 'no plan'}`, (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-startup-plan-'))

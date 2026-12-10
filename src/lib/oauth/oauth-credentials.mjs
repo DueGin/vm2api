@@ -1189,6 +1189,9 @@ export function ensureSlotSubscriptionType(homeDir, accountTier = null, { source
     !(authoritative && identified && present !== identified)
   ) {
     chownSlotCredentialFile(homeDir, file)
+    // A slot file must stay sealed between panel writes: an unsealed one lets the
+    // in-slot CLI refresh the shared grant and drop kinGeneration.
+    sealSlotCredentialFile(file)
     return { wrote: false, reason: 'present' }
   }
 
@@ -1200,6 +1203,7 @@ export function ensureSlotSubscriptionType(homeDir, accountTier = null, { source
   } catch {}
   atomicWriteJson(file, doc, { mode: 0o600 })
   chownSlotCredentialFile(homeDir, file)
+  sealSlotCredentialFile(file)
   return { wrote: true, subscriptionType: tier }
 }
 
