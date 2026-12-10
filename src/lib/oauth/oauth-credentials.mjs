@@ -912,12 +912,17 @@ export function syncSlotClaudeProfileJson(
     } catch {}
   }
   const mp = vm?.machine_profile && typeof vm.machine_profile === 'object' ? vm.machine_profile : null
+  // One device id per slot account: the 3-OS profile is the source when it exists, and a
+  // pre-3-OS slot's own fingerprint is the source without one. The CLI's install userID is
+  // written from that value (never read back), so its requests and `metadata.user_id` agree
+  // even on slots that never got a machine_profile.
   const deviceId = isHexDeviceId(mp?.device_id)
     ? mp.device_id
-    : isHexDeviceId(vm?.fingerprint?.device_id) && mp
+    : isHexDeviceId(vm?.fingerprint?.device_id)
       ? vm.fingerprint.device_id
       : ''
-  const machineId = isHexDeviceId(mp?.machine_id) ? mp.machine_id : deviceId
+  // A legacy slot's machineID belongs to its guest install; only a 3-OS profile defines one.
+  const machineId = isHexDeviceId(mp?.machine_id) ? mp.machine_id : mp ? deviceId : ''
   const accountUuid = String(vm?.claude?.account_uuid || vm?.account_uuid || '').trim()
   const orgUuid = String(vm?.claude?.org_uuid || vm?.org_uuid || '').trim()
 

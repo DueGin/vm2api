@@ -49,6 +49,12 @@ import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identit
 import { persistOauthToVm, syncSlotClaudeProfileJson, wipeSlotSessionAndTelemetryState } from './oauth-credentials.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import {
+  normalizeDeviceId,
+  previousSlotAccount,
+  rotatedFingerprint,
+  sameAccount,
+} from '../identity/slot-device-identity.mjs'
+import {
   fingerprintDir,
   pushLiveSlotTimezoneSync,
   syncSlotIdentityTimezoneAndPreset,
@@ -276,12 +282,17 @@ export function createImportCommit(ctx) {
       String(importedCredential.email || '')
         .trim()
         .toLowerCase() || null
+    // The slot record names the last account (a credential clear leaves it in
+    // fingerprint.departed_account). An unidentified grant is never "different".
+    const accountChanged =
+      !isCodexVm(existing) && sameAccount(importedCredential, previousSlotAccount(existing)) === false
     let accountSwapped =
       !isCodexVm(existing) &&
-      Boolean(
+      (Boolean(
         (prevUuid && nextUuid && prevUuid !== nextUuid) ||
           (!prevUuid && prevEmail && nextEmail && prevEmail !== nextEmail),
-      )
+      ) ||
+        accountChanged)
     if (!isCodexVm(existing) && (nextUuid || nextEmail || existing.machine_profile)) {
       const profileEnsured = ensureVmSlotMachineProfile(existing, {
         accountUuid: nextUuid,
@@ -312,7 +323,10 @@ export function createImportCommit(ctx) {
       }
       wipeSlotSessionAndTelemetryState(slotDir)
     }
-    if (!isCodexVm(existing) && existing.machine_profile?.device_id) {
+    if (
+      !isCodexVm(existing) &&
+      (existing.machine_profile?.device_id || normalizeDeviceId(existing.fingerprint?.device_id))
+    ) {
       try {
         syncSlotClaudeProfileJson(workerExec.homeDir, existing, {
           workDir: '/run/kin/work',
@@ -408,8 +422,18 @@ export function createImportCommit(ctx) {
         },
       }
     }
+    // A 3-OS slot re-derives its account-bound machine_profile above. A slot without one
+    // keeps its device id, so a different account would inherit the previous user's:
+    // rotate the slot's own id and session (the computer itself is unchanged). Only once
+    // the grant is accepted, so a refused import leaves the record as it was.
+    const deviceRotated = accountChanged && !isCodexVm(existing)
     let warmupStarted = false
     await withVmLock(vmPath, () => {
+      if (deviceRotated && !existing.machine_profile?.device_id) {
+        const rotated = rotatedFingerprint(existing.fingerprint)
+        const written = patchVmRecord(ctx.cfg.paths.project, vmId, { fingerprint: rotated })
+        Object.assign(existing, written || { fingerprint: rotated })
+      }
       const mode = importedCredential.mode || credentialModeFromOauth(oauth)
       const setupRegistration =
         isOfficialSetupTokenMode(mode) ||
@@ -695,7 +719,13 @@ export function createImportCommit(ctx) {
       if (!officialCc?.scheduled && canOfficialUsage(mode) && typeof ctx.probeUsageOne === 'function') {
         Promise.resolve(ctx.probeUsageOne(vmId)).catch(() => {})
       }
-      return { ok: true, existing, client_sync: clientSync, official_cc_bootstrap: officialCc }
+      return {
+        ok: true,
+        existing,
+        client_sync: clientSync,
+        official_cc_bootstrap: officialCc,
+        device_identity: { rotated: deviceRotated },
+      }
     }
     if (warmupStarted) {
       try {

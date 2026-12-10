@@ -45,7 +45,12 @@ import {
   resolveSlotClaude,
   resolveSlotPersonaPreset,
 } from './slot-engine.mjs'
-import { ensureSlotClaudeOwnership, chownSlotRuntimeFile, replaceSlotOwnedFile } from '../oauth/oauth-credentials.mjs'
+import {
+  ensureSlotClaudeOwnership,
+  chownSlotRuntimeFile,
+  replaceSlotOwnedFile,
+  syncSlotClaudeProfileJson,
+} from '../oauth/oauth-credentials.mjs'
 import {
   cragSlotArch,
   cragV2KernelWrapperScript,
@@ -2079,6 +2084,15 @@ async function startVmRuntimeAdmitted(
     ensureSlotClaudeOwnership(home, runtimeUidNum(vm), Number(GID))
   } catch (error) {
     if (!kvm) throw error
+  }
+  if (!isCodexVm(vm)) {
+    // The CLI keeps whatever install userID its .claude.json has and sends it on every
+    // request. Write the slot's own id first so a slot that predates machine_profile does not
+    // keep an id of its own (the account would then show two). Only a value already in the
+    // record is used; nothing is invented here.
+    try {
+      syncSlotClaudeProfileJson(home, vm, { workDir: '/run/kin/work', containerHome: slotHome(vm) })
+    } catch {}
   }
 
   const proxy = ensureOuterSocks(vm)

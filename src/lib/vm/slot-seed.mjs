@@ -20,6 +20,7 @@ import { telemetryDisableNonessentialTraffic } from './native-telemetry.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import { slotHome } from './slot-identity.mjs'
 import { isCodexVm } from './vm-kind.mjs'
+import { normalizeDeviceId } from '../identity/slot-device-identity.mjs'
 import { withVmLock } from './vm-file.mjs'
 
 function resolveDisableNonessential(projectRoot, routing, override) {
@@ -198,7 +199,9 @@ export function writeSlotSeedFiles(
     },
     vm,
   )
-  if (!isCodexVm(vm) && vm?.machine_profile?.device_id) {
+  // The CLI's install userID is written from the slot's device id (3-OS profile first, then a
+  // pre-3-OS fingerprint), so its requests and the gateway's metadata carry one id.
+  if (!isCodexVm(vm) && (vm?.machine_profile?.device_id || normalizeDeviceId(vm?.fingerprint?.device_id))) {
     try {
       syncSlotClaudeProfileJson(homeDir, vm, {
         workDir: '/run/kin/work',

@@ -105,6 +105,7 @@ import {
   writeWorkerCredentialFile,
 } from '../oauth/oauth-credentials.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { departedAccountPatch } from '../identity/slot-device-identity.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { notifyRustKernelSlotReset, triggerRustKernelSlotReset } from '../transport/rust-kernel-client.mjs'
 import {
@@ -7666,6 +7667,15 @@ export function createPanelHandler(ctx) {
           }
           const vm =
             patchVmRecord(cfg.paths.project, id, (record) => {
+              // A legacy slot keeps its device id here; remember whose it was so the
+              // next import can tell a returning account from a new user.
+              const departed = departedAccountPatch(record)
+              if (departed && !record.machine_profile) {
+                record.fingerprint = {
+                  ...(record.fingerprint && typeof record.fingerprint === 'object' ? record.fingerprint : {}),
+                  departed_account: departed,
+                }
+              }
               record.email = null
               record.account_uuid = null
               record.org_uuid = null

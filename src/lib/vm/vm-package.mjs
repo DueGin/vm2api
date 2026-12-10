@@ -22,6 +22,7 @@ import {
   restoreSlotMachineProfile,
   toPublicSlotMachineProfile,
 } from '../identity/slot-machine-profile.mjs'
+import { normalizeDeviceId, rotatedFingerprint } from '../identity/slot-device-identity.mjs'
 import { slotHome } from './slot-identity.mjs'
 import { oauthToSub2apiExport, resolveCredObject, sub2apiAccountToOauth } from '../oauth/sub2api-account.mjs'
 import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
@@ -1992,6 +1993,14 @@ async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
     }
   }
   const accountSwapped = opts.accountSwapped === true
+  // A 3-OS slot re-derives its account-bound machine_profile above. A slot without one keeps
+  // its device id, so a different account must not inherit the previous user's: rotate the
+  // slot's own id and session (the computer and its exit stay).
+  if (vmRecord && !isCodexVm(vmRecord) && accountSwapped && !vmRecord.machine_profile?.device_id) {
+    vmRecord.fingerprint = rotatedFingerprint(vmRecord.fingerprint)
+    vmRecord.updated_at = new Date().toISOString()
+    atomicWriteJson(vmPath, vmRecord, { mode: 0o600 })
+  }
   const file = writeWorkerCredentialFile(home, oauthToWrite, {
     ...(includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false }),
     inheritSubscriptionType: !accountSwapped,
@@ -2004,7 +2013,11 @@ async function writeCredential(projectRoot, id, vm, spec, opts = {}) {
   })
   try {
     const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
-    if (saved && !isCodexVm(saved) && (saved.machine_profile?.device_id || accountSwapped)) {
+    if (
+      saved &&
+      !isCodexVm(saved) &&
+      (saved.machine_profile?.device_id || accountSwapped || normalizeDeviceId(saved.fingerprint?.device_id))
+    ) {
       syncSlotClaudeProfileJson(home, saved, {
         workDir: '/run/kin/work',
         containerHome: slotHome(saved),
