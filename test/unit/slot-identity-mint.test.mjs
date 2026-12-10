@@ -107,11 +107,12 @@ test('a deleted and rebuilt slot keeps the machine it recorded', (t) => {
   assert.equal(again.guest_machine_id, generated.guest_machine_id)
 })
 
-test('assignComputerFingerprint replaces a traits-rebuilt computer with a new one', (t) => {
+test('a slot with neither a recorded seed nor a computer directory gets a new machine', (t) => {
   const root = tempRoot(t)
   const vm = { id: 'vm-11', kernel: 'ubuntu-24.04', runtime: { type: 'docker' } }
   const before = assignComputerFingerprint(root, vm, { taken: {} })
-  // A traits recreate wipes vms/<id> (computer directory included) and starts over.
+  // Same slot id, nothing recorded, directory gone: the id alone must not rebuild
+  // the old machine. (vm-recreate traits passes a fresh seed explicitly.)
   fs.rmSync(path.join(root, 'vms', vm.id), { recursive: true, force: true })
   const after = assignComputerFingerprint(root, { ...vm }, { taken: {} })
   assert.match(after.computer_seed, SEED_RE)
@@ -179,7 +180,7 @@ test('a control-plane fingerprint reset cannot drop the seed the directory was b
   const record = { ...vm, fingerprint: applyGeneratedFingerprint({}, first) }
   writeRecord(root, record)
   // reset-fingerprint rebuilds the record from a generated pack and keeps the
-  // computer; applyGeneratedFingerprint alone drops the seed, the route restores it.
+  // computer: the recorded seed wins over a fresh draw.
   const rotated = assignComputerFingerprint(root, record, { taken: {} })
   assert.equal(rotated.computer_seed, first.computer_seed)
   assert.equal(rotated.hostname, first.hostname)

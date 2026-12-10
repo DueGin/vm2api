@@ -37,7 +37,7 @@ import {
   takenFingerprintKeys,
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
-import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
+import { assignComputerFingerprint, mintComputerSeed } from '../identity/slot-computer.mjs'
 import { deriveSlotMachineProfile, projectProfileToVmFingerprint } from '../identity/slot-machine-profile.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
@@ -346,11 +346,14 @@ export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtime
   const keep = mode === 'keep'
   const hostRuntime = isHostRuntime(prev)
   wipeSlotHome(projectRoot, prev.id, { keepData: keep })
+  // Traits draws a new machine: a fresh computer seed, not the one the old
+  // record carries (that would rebuild the same hostname, machine-id and MAC).
   const generated =
     keep || hostRuntime
       ? null
       : assignComputerFingerprint(projectRoot, prev, {
           taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
+          seed: mintComputerSeed(),
         })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
   if (!keep) {

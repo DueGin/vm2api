@@ -12,6 +12,7 @@ import {
 } from '../../src/lib/vm/vm-recreate.mjs'
 import { destroyVmRuntime } from '../../src/lib/vm/vm-runtime.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { ensureSlotComputer } from '../../src/lib/identity/slot-computer.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 test('fresh KVM home requires CRAG preinstallation and keeps the free kernel selected', (t) => {
@@ -531,6 +532,40 @@ test('traits mode recreate rotates machine_profile, persists profile_generation/
       're-binding same account after traits rebuild must produce a distinct device_id',
     )
     assert.notEqual(rebound.profile.tool_id_seed, initialProfile.tool_id_seed)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('traits recreate draws a new computer while keep recreate rebuilds the recorded one', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-recreate-seed-'))
+  try {
+    const id = 'vm-seed-rotate'
+    fs.mkdirSync(path.join(root, 'vms', id, 'cli-home', '.claude'), { recursive: true })
+    const base = { id, name: 'seed', kernel: 'ubuntu-24.04', runtime: { type: 'docker' } }
+    fs.writeFileSync(path.join(root, 'vms', `${id}.json`), JSON.stringify(base))
+    const first = recreateVmFiles(root, base).vm
+    assert.match(first.fingerprint.computer_seed, /^slot:[0-9a-f]{32}$/)
+
+    // Keep wipes the computer directory but records the seed, so the next start
+    // rebuilds the same machine.
+    const kept = recreateVmFiles(root, first, { mode: 'keep' }).vm
+    assert.equal(kept.fingerprint.computer_seed, first.fingerprint.computer_seed)
+    assert.equal(kept.fingerprint.guest_machine_id, first.fingerprint.guest_machine_id)
+    const rebuilt = ensureSlotComputer(root, kept)
+    assert.equal(rebuilt.hostname, first.fingerprint.hostname)
+    assert.equal(rebuilt.guest_machine_id, first.fingerprint.guest_machine_id)
+
+    // Traits must not reuse the recorded seed: that would rebuild the same machine.
+    const traits = recreateVmFiles(root, kept, { mode: 'traits' }).vm
+    assert.match(traits.fingerprint.computer_seed, /^slot:[0-9a-f]{32}$/)
+    assert.notEqual(traits.fingerprint.computer_seed, first.fingerprint.computer_seed)
+    assert.notEqual(traits.fingerprint.hostname, first.fingerprint.hostname)
+    assert.notEqual(traits.fingerprint.guest_machine_id, first.fingerprint.guest_machine_id)
+    assert.equal(
+      fs.readFileSync(path.join(root, 'vms', id, 'machine-id'), 'utf8').trim(),
+      traits.fingerprint.guest_machine_id,
+    )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
