@@ -89,6 +89,9 @@ const DEFAULT_CONFIG = {
   // Bind a proxy -> the slot adopts that exit node's timezone unless the
   // operator pinned one by hand (vm.timezone_source === 'manual').
   follow_proxy_timezone: true,
+  // Re-read the exit location of bound rows this often (minutes, 0 = off).
+  // A rotating exit that moves keeps its first location forever otherwise.
+  geo_refresh_min: 60,
   bind_limit: MAX_VMS_PER_PROXY,
   // Gemini environments per row. Their use is counted from the Gemini host's own environment
   // list and never stored on the row, so `bind_limit` and `bound_vm_ids` stay Claude-only.
@@ -210,6 +213,11 @@ export function boundVmIdsOf(proxy) {
 export function proxyHasVm(proxy, vmId) {
   if (!proxy || !vmId) return false
   return boundVmIdsOf(proxy).includes(String(vmId))
+}
+
+/** Exit address as last read. Used to tell a moved exit from a transient miss. */
+export function proxyExitIp(proxy) {
+  return String(proxy?.geo_ip || '').trim()
 }
 
 /**
@@ -523,6 +531,7 @@ export class ProxyPool extends EventEmitter {
     this._anthropicSweeping = false
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
+    this._geoRefreshing = false
     this._byId = new Map()
     this._byVmId = new Map()
     this._persistedRows = new Map()
@@ -1561,6 +1570,13 @@ export class ProxyPool extends EventEmitter {
     if (patch.geo_timeout_ms != null) {
       this.state.config.geo_timeout_ms = Math.max(1000, Number(patch.geo_timeout_ms) || 8000)
     }
+    if (patch.geo_refresh_min != null) {
+      const n = Number(patch.geo_refresh_min)
+      if (!Number.isInteger(n) || n < 0 || n > 1440) {
+        return { ok: false, error: 'invalid_geo_refresh_min', min: 0, max: 1440 }
+      }
+      this.state.config.geo_refresh_min = n
+    }
     if (patch.follow_proxy_timezone != null) {
       this.state.config.follow_proxy_timezone = !!patch.follow_proxy_timezone
     }
@@ -2369,6 +2385,11 @@ export class ProxyPool extends EventEmitter {
     return p ? validTimezone(p.geo_timezone) : ''
   }
 
+  /** Last read location of one proxy row (ip / zone / error), null when never read. */
+  proxyLocation(proxyId) {
+    return proxyGeoOf(this._rawById(proxyId))
+  }
+
   _applyProbeResultInner(p, result, { cascade = true } = {}) {
     // Disabled by policy is not a failed probe and must not damage health/history.
     if (result.scope === 'policy' || proxyBlockedReason(p, this.state.config.ipv6_enabled)) return
@@ -2446,15 +2467,65 @@ export class ProxyPool extends EventEmitter {
     if (!this.state.config.enabled) return
     const min = this.state.config.probe_interval_min || 10
     const ms = min * 60 * 1000
-    // Health first; the informational Anthropic refresh follows it, never overlapping it.
+    // Health first; a bound exit that moved follows, then the informational
+    // Anthropic refresh, never overlapping the probe.
     const tick = () =>
       this.probeAll({ onlyEnabled: true })
+        .catch(() => {})
+        .then(() => this.refreshBoundGeo())
         .catch(() => {})
         .then(() => this.probeAnthropicStale())
         .catch(() => {})
     void tick()
     this._timer = setInterval(tick, ms)
     this._timer.unref?.()
+  }
+
+  /**
+   * Re-read the exit location of every bound, healthy row whose last check is
+   * older than `geo_refresh_min`. A changed IP or zone emits `geo-change` so the
+   * bound slots can follow (slot-timezone-follow.mjs); a failed lookup emits
+   * `geo-error` and keeps the last known location: a transient miss is not a move.
+   */
+  async refreshBoundGeo({ now = Date.now() } = {}) {
+    const minutes = Number(this.state.config?.geo_refresh_min ?? 60)
+    if (!Number.isFinite(minutes) || minutes <= 0) return { ok: true, refreshed: 0, changes: [] }
+    if (this._geoRefreshing) return { ok: false, error: 'geo_refresh_in_progress' }
+    this._geoRefreshing = true
+    const changes = []
+    let refreshed = 0
+    try {
+      const due = this.state.proxies.filter((p) => {
+        if (!p.enabled || p.status === 'dead' || p.status === 'fail') return false
+        if (proxyBlockedReason(p, this.state.config.ipv6_enabled)) return false
+        if (!boundVmIdsOf(p).length) return false
+        const checked = Date.parse(p.geo_checked_at || '')
+        return !Number.isFinite(checked) || now - checked >= minutes * 60_000
+      })
+      for (const p of due) {
+        const before = { ip: proxyExitIp(p), timezone: validTimezone(p.geo_timezone) }
+        const hadError = !!p.geo_error
+        const result = await this.detectGeo(p.id, { force: true })
+        refreshed += 1
+        const after = { ip: proxyExitIp(p), timezone: validTimezone(p.geo_timezone) }
+        const change = { proxy_id: p.id, from: before, to: after, bound_vm_ids: boundVmIdsOf(p) }
+        if (!result?.ok) {
+          this.emit('geo-error', { ...change, error: result?.error || 'geo_lookup_failed' })
+          continue
+        }
+        if (before.ip === after.ip && before.timezone === after.timezone) {
+          // The location did not move; a row that just recovered still needs its
+          // slots re-synced out of the unknown hold.
+          if (hadError) this.emit('geo-change', change)
+          continue
+        }
+        changes.push(change)
+        this.emit('geo-change', change)
+      }
+      return { ok: true, refreshed, changes }
+    } finally {
+      this._geoRefreshing = false
+    }
   }
 
   stopScheduler() {

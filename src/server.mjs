@@ -185,6 +185,7 @@ import { installedCragV2Root } from './lib/vm/wrap-cli-runtime.mjs'
 import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
 import * as panel from './lib/admin/panel-api.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
+import { followExitGeoChanges } from './lib/vm/slot-timezone-follow.mjs'
 import { ensureProxyEgress, proxyEgressReadyAsync } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
@@ -964,6 +965,13 @@ function refreshGuestBin() {
 }
 if (!STANDBY) refreshGuestBin()
 runAtActivation('proxy-pool', () => proxyPool.startScheduler())
+// A bound exit that moved (new IP / zone) carries its slots' zone with it.
+followExitGeoChanges({
+  projectRoot: cfg.paths.project,
+  proxyPool,
+  getRouting: () => routingConfig,
+  log: console,
+})
 
 // 首次安装的出口池是空的，槽没有可绑出口就起不来。本机出口永远成立，先补上。
 try {

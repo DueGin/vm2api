@@ -11688,7 +11688,23 @@ export function createPanelHandler(ctx) {
           onlyEnabled: body?.only_enabled !== false,
           force: body?.force === true,
         })
-        return json(res, 200, panel.ok(result))
+        // Same as the single-row lookup: every bound slot adopts (or is cleared
+        // to) the zone the fresh location gives it, and a changed zone is written
+        // into the slot's kernel config so its own environment stops accusing it.
+        const timezones = []
+        const boundByProxy = new Map(proxyPool.snapshot().proxies.map((row) => [row.id, row.bound_vm_ids || []]))
+        for (const row of result.results || []) {
+          if (!row.ok) continue
+          for (const vmId of boundByProxy.get(row.id) || []) {
+            const synced = await syncVmTimezoneFromProxy(cfg.paths.project, proxyPool, vmId, {
+              proxyId: row.id,
+              detect: false,
+            })
+            if (synced.applied) projectSlotKernelConfig(getVm(cfg.paths.project, vmId) || { id: vmId })
+            timezones.push({ vm_id: vmId, applied: synced.applied, timezone: synced.timezone, reason: synced.reason })
+          }
+        }
+        return json(res, 200, panel.ok({ ...result, timezones }))
       }
       if (req.method === 'POST' && p === '/api/panel/proxies/probe') {
         const result = await proxyPool.probeAll({ onlyEnabled: true })
@@ -11925,6 +11941,7 @@ export function createPanelHandler(ctx) {
             proxyId: id,
             detect: false,
           })
+          if (synced.applied) projectSlotKernelConfig(getVm(cfg.paths.project, vmId) || { id: vmId })
           await syncCodexProxyIdentityAndKernel({
             cfg,
             routingConfig: ctx.routingConfig,
