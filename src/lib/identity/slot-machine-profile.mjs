@@ -8,7 +8,7 @@
  * cryptographic seeds so accounts share zero cross-account correlation.
  */
 import crypto from 'node:crypto'
-import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
+import { validTimezone } from '../core/timezone.mjs'
 import { getDb, isDbOpen } from '../db/database.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 
@@ -1205,7 +1205,10 @@ export function deriveSlotMachineProfile(input = {}) {
   const session_id_seed = hmacHex(rootKey, 'session-id-seed-v1')
   const feistel_seed = hmacHex(rootKey, 'git-commit-feistel-seed-v1')
 
-  const timezone = validTimezone(input.timezoneHint ?? input.timezone) || pickFromBuffer(envBuf, 0, US_TIMEZONES)
+  // The zone comes from the slot's exit or the operator (the hint), never from the
+  // seed: a hashed US pick would be copied onto the slot (import-commit) and sent
+  // from an exit elsewhere. Empty stays empty until the exit is read.
+  const timezone = validTimezone(input.timezoneHint ?? input.timezone)
   const locale = toPosixLocale(input.locale) || STANDARD_LOCALE
   const hardware_uuid = formatDeterministicUuidV4(uuidBuf)
   const observed_at = String(input.observedAt || input.now || '2026-11-09T15:53:28.000Z')
@@ -1827,7 +1830,8 @@ export function restoreSlotMachineProfile(imported, accountHints = {}, options =
     cloned.git_persona && typeof cloned.git_persona === 'object' && !Array.isArray(cloned.git_persona)
       ? cloned.git_persona
       : {}
-  const tz = validTimezone(cloned.timezone) || validTimezone(hints.timezoneHint ?? hints.timezone) || 'America/New_York'
+  // An imported profile without a zone stays without one; the exit fills it.
+  const tz = validTimezone(cloned.timezone) || validTimezone(hints.timezoneHint ?? hints.timezone)
   const platform = cloned.platform || (osFamily === 'darwin' ? 'macos' : osFamily === 'win32' ? 'windows' : 'linux')
   const deploymentEnv =
     cloned.deployment_environment ||

@@ -12,6 +12,11 @@ import { isCodexSlotReady } from '../../src/lib/pool/codex-slot-pool.mjs'
 import { stateOfReason } from '../../src/lib/pool/schedule-state.mjs'
 import { getVm, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
 import { slotTimezoneUnknown } from '../../src/lib/vm/vm-runtime.mjs'
+import {
+  deriveSlotMachineProfile,
+  restoreSlotMachineProfile,
+  toPublicSlotMachineProfile,
+} from '../../src/lib/identity/slot-machine-profile.mjs'
 
 // v2 keeps the proxy pool in PostgreSQL: each test gets its own schema.
 async function setup(t, { geo = [] } = {}) {
@@ -244,4 +249,22 @@ test('GPT slots follow the same rule', () => {
   assert.equal(isCodexSlotReady(gpt), true)
   assert.equal(isCodexSlotReady({ ...gpt, exit_timezone: { status: 'unknown' } }), false)
   assert.equal(isCodexSlotReady({ ...gpt, exit_timezone: { status: 'aligned' } }), true)
+})
+
+test('a machine profile without a known zone does not invent one', () => {
+  const derived = deriveSlotMachineProfile({ accountUuid: 'tz-none-1', email: 'none@example.com', osFamily: 'linux' })
+  assert.equal(derived.timezone, '')
+  const hinted = deriveSlotMachineProfile({
+    accountUuid: 'tz-none-1',
+    email: 'none@example.com',
+    osFamily: 'linux',
+    timezoneHint: 'Asia/Tokyo',
+  })
+  assert.equal(hinted.timezone, 'Asia/Tokyo')
+  assert.equal(hinted.device_id, derived.device_id, 'the zone does not move the device identity')
+
+  const imported = toPublicSlotMachineProfile(derived)
+  delete imported.timezone
+  assert.equal(restoreSlotMachineProfile(imported, {}).timezone, '')
+  assert.equal(restoreSlotMachineProfile(imported, { timezoneHint: 'Europe/Berlin' }).timezone, 'Europe/Berlin')
 })
