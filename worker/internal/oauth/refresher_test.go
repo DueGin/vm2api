@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -340,5 +341,47 @@ func TestEnsureForcedCallerJoiningUnforcedCachedFlightForcesRefresh(t *testing.T
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("upstream refresh calls = %d, want 1", calls.Load())
+	}
+}
+
+// The refresher sends the slot CLI's own token exchange, not a hand-built one.
+func TestRefreshSendsCLIWireShape(t *testing.T) {
+	raw, host := captureWire(t, func(client *http.Client, base string) error {
+		store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+		if _, err := store.Save(credential.Credential{
+			AccessToken:  "access-old",
+			RefreshToken: "sk-ant-ort01-fixture",
+			ExpiresAt:    time.Now().Add(-time.Minute).UnixMilli(),
+			Scopes:       []string{"user:inference"},
+		}, nil); err != nil {
+			return err
+		}
+		refresher := &Refresher{
+			Store:    store,
+			Client:   client,
+			TokenURL: base + "/v1/oauth/token",
+			MaxTries: 1,
+		}
+		// The capture server answers "{}": the exchange happened without a token,
+		// which the refresher must report as an unknown outcome.
+		_, err := refresher.Ensure(context.Background(), false)
+		var refreshErr *RefreshError
+		if !errors.As(err, &refreshErr) || refreshErr.Code != CodeOutcomeUnknown {
+			t.Fatalf("err = %v, want %s", err, CodeOutcomeUnknown)
+		}
+		return nil
+	})
+	want := wireHead(
+		"POST /v1/oauth/token HTTP/1.1",
+		"Accept: application/json, text/plain, */*",
+		"Content-Type: application/json",
+		"User-Agent: axios/1.15.2",
+		"Content-Length: 231",
+		"Accept-Encoding: gzip, compress, deflate, br",
+		"Host: "+host,
+		"Connection: keep-alive",
+	) + `{"grant_type":"refresh_token","refresh_token":"sk-ant-ort01-fixture","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"}`
+	if raw != want {
+		t.Fatalf("refresh wire:\n%s\nwant:\n%s", raw, want)
 	}
 }

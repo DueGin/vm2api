@@ -311,22 +311,22 @@ func (r *Refresher) requestWithRetry(ctx context.Context, current credential.Cre
 }
 
 func (r *Refresher) request(ctx context.Context, current credential.Credential) (credential.Credential, error) {
-	payload := map[string]string{
-		"grant_type":    "refresh_token",
-		"refresh_token": current.RefreshToken,
-		"client_id":     r.clientID(),
-	}
-	body, err := json.Marshal(payload)
+	// The CLI's own token exchange: fixed key order, subscriber scope widening and
+	// the axios shim's headers. The token endpoint sees what the slot's client sends.
+	body, err := marshalCLIJSON(refreshRequestBody{
+		GrantType:    "refresh_token",
+		RefreshToken: current.RefreshToken,
+		ClientID:     r.clientID(),
+		Scope:        refreshScope(current.Scopes),
+	})
 	if err != nil {
 		return credential.Credential{}, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, r.TokenURL, bytes.NewReader(body))
+	request, err := NewCLIRequest(ctx, http.MethodPost, r.TokenURL, body)
 	if err != nil {
 		return credential.Credential{}, fmt.Errorf("build OAuth refresh request: %w", err)
 	}
-	request.Header.Set("Accept", "application/json, text/plain, */*")
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("User-Agent", "axios/1.15.2")
+	ApplyCLIWireHeaders(request, OrderRefresh, CLIHeader{"User-Agent", CLIAxiosUserAgent})
 	// Once the request is written the token endpoint may have rotated the token, answer or not.
 	var wrote atomic.Bool
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
@@ -373,9 +373,14 @@ func (r *Refresher) request(ctx context.Context, current credential.Credential) 
 			Retryable: retryable,
 		}
 	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		// A 2xx with no body still means the exchange was accepted; callers need a
+		// cause ("empty body", not "missing token") and must treat it as spent.
+		return credential.Credential{}, unknown("refresh succeeded upstream but the response body is empty")
+	}
 	if decodeErr != nil || strings.TrimSpace(decoded.AccessToken) == "" {
 		// A 2xx means the exchange happened; without a token in hand its result is lost.
-		return credential.Credential{}, unknown("refresh response has no usable access_token")
+		return credential.Credential{}, unknown("refresh succeeded upstream but the response has no access_token")
 	}
 	refreshToken := strings.TrimSpace(decoded.RefreshToken)
 	if refreshToken == "" {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	kinoauth "github.com/dofastted/kin-gateway/worker/internal/oauth"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -193,8 +194,8 @@ func TestResetStatusRequestsCedarEmber(t *testing.T) {
 	if code := Run([]string{"reset-status", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
 		t.Fatalf("exit code = %d, output = %s", code, output.String())
 	}
-	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "cli" {
-		t.Fatalf("path=%q beta=%q app=%q", gotPath, gotBeta, gotApp)
+	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "" {
+		t.Fatalf("path=%q beta=%q app=%q (the CLI's own reset read sends no x-app)", gotPath, gotBeta, gotApp)
 	}
 	if gotUA != "claude-cli/2.1.337 (external, cli)" {
 		t.Fatalf("user-agent=%q", gotUA)
@@ -491,5 +492,92 @@ func TestGuardProbeWorksWithoutConfigFlagAndFirstBytesPreservesUTF8Runes(t *test
 	}
 	if got := firstBytes(emoji, 6); got != "ok🙂" {
 		t.Fatalf("firstBytes(emoji, 6) = %q, want %q", got, "ok🙂")
+	}
+}
+
+func TestUsageSendsCapturedCLIHeaders(t *testing.T) {
+	var got http.Header
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		got, gotPath = request.Header.Clone(), request.URL.Path
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"five_hour":{"utilization":0}}`))
+	}))
+	defer server.Close()
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{AccessToken: "access-live", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
+	var output bytes.Buffer
+	if code := Run([]string{"usage", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, output.String())
+	}
+	if gotPath != "/api/oauth/usage" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if got.Get("User-Agent") != "claude-cli/2.1.337 (external, cli)" {
+		t.Fatalf("user-agent = %q", got.Get("User-Agent"))
+	}
+	if got.Get("anthropic-beta") != "oauth-2025-04-20" {
+		t.Fatalf("anthropic-beta = %q", got.Get("anthropic-beta"))
+	}
+	if got.Get("Authorization") != "Bearer access-live" {
+		t.Fatalf("authorization = %q", got.Get("Authorization"))
+	}
+	if got.Get("X-App") != "" || got.Get("Anthropic-Version") != "" {
+		t.Fatalf("usage must not send x-app or anthropic-version: %v", got)
+	}
+}
+
+func TestProfileSendsCapturedCLIHeaders(t *testing.T) {
+	var got http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		got = request.Header.Clone()
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"email":"user@example.com"}`))
+	}))
+	defer server.Close()
+	// An operator override must not leak into the profile read: the CLI uses the
+	// claude-code UA there and sends no OAuth beta.
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", map[string]string{"User-Agent": "claude-cli/2.1.293 (external, cli)"})
+	saveCredential(t, credPath, credential.Credential{AccessToken: "access-live", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
+	var output bytes.Buffer
+	if code := Run([]string{"profile", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, output.String())
+	}
+	if got.Get("User-Agent") != "claude-code/2.1.337" {
+		t.Fatalf("user-agent = %q", got.Get("User-Agent"))
+	}
+	if got.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("cache-control = %q", got.Get("Cache-Control"))
+	}
+	if got.Get("anthropic-beta") != "" || got.Get("X-App") != "" || got.Get("Anthropic-Version") != "" {
+		t.Fatalf("profile must send no beta, x-app or anthropic-version: %v", got)
+	}
+}
+
+func TestResetRedeemKeepsCLIKeyOrder(t *testing.T) {
+	const org = "11111111-1111-4111-8111-111111111111"
+	var rawBody string
+	var gotHeader http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotHeader = request.Header.Clone()
+		body, _ := io.ReadAll(request.Body)
+		rawBody = string(body)
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"result":"reset"}`))
+	}))
+	defer server.Close()
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{AccessToken: "access-live", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
+	var output bytes.Buffer
+	input := `{"organization_uuid":"` + org + `","grant_id":"grant_next","request_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	if code := Run([]string{"reset-redeem", "--config", configPath}, strings.NewReader(input), &output); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, output.String())
+	}
+	want := `{"program":"cedar_ember","grant_id":"grant_next","request_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	if rawBody != want {
+		t.Fatalf("body = %s, want %s", rawBody, want)
+	}
+	if gotHeader.Get("X-App") != "" {
+		t.Fatalf("reset redeem must not send x-app: %v", gotHeader)
 	}
 }

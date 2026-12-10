@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -524,4 +526,95 @@ func uint16String(value uint16) string {
 		number /= 10
 	}
 	return string(buffer[index:])
+}
+
+func cliTestClient(t *testing.T, httpClient *http.Client, base string) *Client {
+	t.Helper()
+	store := credential.NewStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := store.Save(credential.Credential{
+		AccessToken: "access-fixture",
+		ExpiresAt:   time.Now().Add(time.Hour).UnixMilli(),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Client{HTTP: httpClient, Store: store, AnthropicBase: target}
+}
+
+// The worker's OAuth reads go out with the slot CLI's header order, its
+// Accept-Encoding and its bearer, and without the messages-only Anthropic-Version.
+func TestCLIRequestSendsCapturedShape(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	raw := make(chan string, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		reader := bufio.NewReader(conn)
+		var captured strings.Builder
+		for {
+			line, readErr := reader.ReadString('\n')
+			if readErr != nil {
+				return
+			}
+			captured.WriteString(line)
+			if line == "\r\n" {
+				break
+			}
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+		raw <- captured.String()
+	}()
+	client := cliTestClient(t, req.C().GetClient(), "http://"+listener.Addr().String())
+	response, err := client.CLIRequest(context.Background(), http.MethodGet, "/api/oauth/usage", nil, kinoauth.OrderRead,
+		kinoauth.CLIHeader{Name: "User-Agent", Value: "claude-cli/2.1.337 (external, cli)"},
+		kinoauth.CLIHeader{Name: "anthropic-beta", Value: kinoauth.CLIOAuthBeta},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	want := strings.Join([]string{
+		"GET /api/oauth/usage HTTP/1.1",
+		"Accept: application/json, text/plain, */*",
+		"Content-Type: application/json",
+		"User-Agent: claude-cli/2.1.337 (external, cli)",
+		"Authorization: Bearer access-fixture",
+		"anthropic-beta: oauth-2025-04-20",
+		"Accept-Encoding: gzip, compress, deflate, br",
+		"Host: " + listener.Addr().String(),
+		"Connection: keep-alive",
+	}, "\r\n") + "\r\n\r\n"
+	if got := <-raw; got != want {
+		t.Fatalf("wire:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestCountTokensUsesCLIBetaQuery(t *testing.T) {
+	var gotURI string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotURI = request.URL.RequestURI()
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"input_tokens":1}`))
+	}))
+	defer server.Close()
+	client := cliTestClient(t, server.Client(), server.URL)
+	response, err := client.CountTokens(context.Background(), json.RawMessage(`{"model":"claude-test","messages":[]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if gotURI != "/v1/messages/count_tokens?beta=true" {
+		t.Fatalf("count_tokens URI = %q", gotURI)
+	}
 }

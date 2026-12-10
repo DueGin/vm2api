@@ -107,7 +107,8 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		}
 		result, err := refresher.Ensure(ctx, force)
 		if err != nil {
-			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), classifyError(err), errorMessage(classifyError(err))), 0)
+			code := classifyError(err)
+			return writeAndReturn(stdout, errorEnvelope(refreshErrorStatus(err), code, refreshErrorMessage(err, code)), 0)
 		}
 		return writeAndReturn(stdout, responseEnvelope{
 			OK:     true,
@@ -134,30 +135,34 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		Refresher:     nil,
 		AnthropicBase: baseURL,
 	}
-	headers := requestHeaders(cfg, op)
+	headers := map[string]string{}
 	var response *upstream.Response
 	switch op {
 	case "usage":
-		response, err = client.Get(ctx, "/api/oauth/usage", headers)
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/api/oauth/usage", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg))...)
 	case "profile":
-		response, err = client.Get(ctx, "/api/oauth/profile", headers)
+		// The CLI reads the profile with the claude-code UA and a no-cache read;
+		// it sends no OAuth beta here.
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/api/oauth/profile", nil, kinoauth.OrderRead,
+			kinoauth.CLIHeader{Name: "User-Agent", Value: claudeCodeUserAgent(cfg)},
+			kinoauth.CLIHeader{Name: "Cache-Control", Value: "no-cache"},
+		)
 	case "models":
-		response, err = client.Get(ctx, "/v1/models?limit=1000", headers)
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/v1/models?limit=1000", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg))...)
 	case "count-tokens":
 		var input countTokensInput
 		if err = decodeCountTokens(stdin, &input); err == nil {
 			headers = mergeHeaders(headers, input.Headers)
-			headers["user-agent"] = userAgent(cfg)
+			headers["user-agent"] = cliUserAgent(cfg)
 			response, err = client.CountTokens(ctx, input.Body, headers)
 		} else {
 			return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", "invalid count-tokens input"), 2)
 		}
 	case "reset-status":
 		// cedar_ember hides grants unless the caller is the external CLI surface.
-		// The slot telemetry UA is claude-code/<ver>, which upstream answers as ineligible_reason=surface.
-		headers["user-agent"] = claudeResetUserAgent(cfg)
-		headers["x-app"] = "cli"
-		response, err = client.Get(ctx, claudeResetUsagePath, headers)
+		// The CLI's usage read for reset eligibility carries the claude-cli UA and
+		// the OAuth beta; it sends no x-app.
+		response, err = client.CLIRequest(ctx, http.MethodGet, claudeResetUsagePath, nil, kinoauth.OrderRead, cliReadHeaders(claudeCliUserAgent(cfg))...)
 	case "reset-redeem":
 		var redeemInput resetRedeemInput
 		if err = decodeResetRedeem(stdin, &redeemInput); err != nil {
@@ -167,17 +172,17 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		if pathErr != nil {
 			return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", "invalid reset redeem request"), 2)
 		}
-		payload, marshalErr := json.Marshal(map[string]string{
-			"program":    "cedar_ember",
-			"grant_id":   redeemInput.GrantID,
-			"request_id": redeemInput.RequestID,
+		// JSON.stringify keeps the CLI's key order; the CLI's own client adds the
+		// OAuth beta and Authorization.
+		payload, marshalErr := json.Marshal(cliResetRedeemBody{
+			Program:   "cedar_ember",
+			GrantID:   redeemInput.GrantID,
+			RequestID: redeemInput.RequestID,
 		})
 		if marshalErr != nil {
 			return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", "invalid reset redeem request"), 2)
 		}
-		headers["user-agent"] = claudeResetUserAgent(cfg)
-		headers["x-app"] = "cli"
-		response, err = client.Post(ctx, target, payload, headers)
+		response, err = client.CLIRequest(ctx, http.MethodPost, target, payload, kinoauth.OrderWrite, cliReadHeaders(claudeCliUserAgent(cfg))...)
 	}
 	if err != nil {
 		code := classifyError(err)
@@ -230,31 +235,53 @@ func oauthHTTPClient(cfg config.Config) (*http.Client, error) {
 	return upstream.NewAnthropicOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
 }
 
-func requestHeaders(cfg config.Config, op string) map[string]string {
-	headers := map[string]string{"user-agent": userAgent(cfg)}
-	switch op {
-	case "usage", "profile", "models", "reset-status", "reset-redeem":
-		headers["anthropic-beta"] = "oauth-2025-04-20"
+// defaultCLIVersion is the claude-code build the slot payload runs. The control
+// plane writes cli_version into the worker config; this is the fallback.
+const defaultCLIVersion = "2.1.337"
+
+// cliVersion is the version the slot's account presents upstream.
+func cliVersion(cfg config.Config) string {
+	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
+		return version
 	}
-	return headers
+	return defaultCLIVersion
 }
 
-func userAgent(cfg config.Config) string {
+// cliUserAgent is the UA the CLI's own OAuth client sends on probe reads
+// (usage, models). The panel may still override it with oauth_user_agent.
+func cliUserAgent(cfg config.Config) string {
 	if value := strings.TrimSpace(cfg.OAuthUserAgent); value != "" {
 		return value
 	}
-	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
-		return "claude-cli/" + version + " (external, cli)"
-	}
-	return "claude-cli/2.1.337 (external, cli)"
+	return claudeCliUserAgent(cfg)
 }
 
-func claudeResetUserAgent(cfg config.Config) string {
-	version := strings.TrimSpace(cfg.CLIVersion)
-	if version == "" {
-		version = "2.1.337"
+// claudeCliUserAgent always presents the slot CLI. The reset surface answers
+// grant eligibility only to the external CLI, so no operator override may leak
+// into those reads.
+func claudeCliUserAgent(cfg config.Config) string {
+	return "claude-cli/" + cliVersion(cfg) + " (external, cli)"
+}
+
+// claudeCodeUserAgent is the UA the CLI sends on the OAuth profile read.
+func claudeCodeUserAgent(cfg config.Config) string {
+	return "claude-code/" + cliVersion(cfg)
+}
+
+// cliReadHeaders is every header the CLI's OAuth client adds to a read beyond
+// Accept/Content-Type/Authorization: its UA and the OAuth beta.
+func cliReadHeaders(userAgent string) []kinoauth.CLIHeader {
+	return []kinoauth.CLIHeader{
+		{Name: "User-Agent", Value: userAgent},
+		{Name: "anthropic-beta", Value: kinoauth.CLIOAuthBeta},
 	}
-	return "claude-cli/" + version + " (external, cli)"
+}
+
+// cliResetRedeemBody keeps the CLI's JSON key order (program, grant_id, request_id).
+type cliResetRedeemBody struct {
+	Program   string `json:"program"`
+	GrantID   string `json:"grant_id"`
+	RequestID string `json:"request_id"`
 }
 
 func mergeHeaders(base, extra map[string]string) map[string]string {
@@ -449,6 +476,20 @@ func refreshErrorStatus(err error) int {
 		return refreshErr.Status
 	}
 	return 0
+}
+
+// refreshErrorMessage keeps the cause of a lost or undecodable refresh visible:
+// an empty body, a missing access_token and an unsupported coding all mean
+// "re-authorize", but operators need to tell them apart in the panel log.
+func refreshErrorMessage(err error, code string) string {
+	var refreshErr *kinoauth.RefreshError
+	if errors.As(err, &refreshErr) && strings.TrimSpace(refreshErr.Message) != "" {
+		switch code {
+		case kinoauth.CodeOutcomeUnknown, "unsupported_content_encoding":
+			return refreshErr.Message
+		}
+	}
+	return errorMessage(code)
 }
 
 func errorMessage(code string) string {

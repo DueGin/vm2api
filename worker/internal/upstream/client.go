@@ -255,7 +255,7 @@ func (c *Client) CountTokens(ctx context.Context, payload json.RawMessage, heade
 	if err != nil {
 		return nil, err
 	}
-	return c.do(ctx, http.MethodPost, "/v1/messages/count_tokens", payload, headers, credentialValue)
+	return c.do(ctx, http.MethodPost, "/v1/messages/count_tokens?beta=true", payload, headers, credentialValue)
 }
 
 func (c *Client) Get(ctx context.Context, path string, headers map[string]string) (*Response, error) {
@@ -264,6 +264,50 @@ func (c *Client) Get(ctx context.Context, path string, headers map[string]string
 		return nil, err
 	}
 	return c.do(ctx, http.MethodGet, path, nil, headers, credentialValue)
+}
+
+// CLIRequest sends one OAuth-surface request shaped like the slot account's own
+// Claude Code client: the captured header order, its Accept/Content-Type and
+// keep-alive, and no Anthropic-Version (the CLI sends none on OAuth paths).
+func (c *Client) CLIRequest(
+	ctx context.Context,
+	method string,
+	path string,
+	body []byte,
+	order kinoauth.HeaderOrder,
+	headers ...kinoauth.CLIHeader,
+) (*Response, error) {
+	credentialValue, err := c.ensureCredential(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	if c.HTTP == nil {
+		return nil, errors.New("upstream HTTP client is not configured")
+	}
+	target, err := c.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	request, err := kinoauth.NewCLIRequest(ctx, method, target, body)
+	if err != nil {
+		return nil, fmt.Errorf("build upstream request: %w", err)
+	}
+	kinoauth.ApplyCLIWireHeaders(request, order, headers...)
+	applyCredentialAuth(request, credentialValue)
+	response, err := c.HTTP.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("upstream transport: %w", err)
+	}
+	if !kinoauth.IsIdentityEncoding(response.Header) {
+		encoding := kinoauth.ResponseEncoding(response.Header)
+		_ = response.Body.Close()
+		return nil, &kinoauth.EncodingError{Status: response.StatusCode, Encoding: encoding}
+	}
+	return &Response{
+		Status: response.StatusCode,
+		Header: response.Header.Clone(),
+		Body:   response.Body,
+	}, nil
 }
 
 func (c *Client) Post(ctx context.Context, path string, payload []byte, headers map[string]string) (*Response, error) {
