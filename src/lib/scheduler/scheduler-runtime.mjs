@@ -126,7 +126,7 @@ import {
   normalizePoolStrategy,
   quotaGuardConfigOf,
 } from '../pool/pool-scheduler.mjs'
-import { claudeNodeGate } from './node-gates.mjs'
+import { claudeNodeGate, exitTimezoneGate } from './node-gates.mjs'
 
 export { SchedulerApiError, SchedulerUnavailableError }
 
@@ -3681,6 +3681,13 @@ export class SchedulerRuntime {
         unschedReason = tempPark.reason || 'temp_unschedulable'
       }
 
+      // GPT slots skip claudeNodeGate below; the exit-zone hold applies to them too.
+      const codexZoneGate = codex && schedulable ? exitTimezoneGate(vm) : null
+      if (codexZoneGate) {
+        schedulable = false
+        unschedReason = codexZoneGate
+      }
+
       // Hard-fault node gate only (account disabled, proxy unbound/mismatch, kernel fault, offline, auth dead).
       if (schedulable && !codex && gateCtx.projectRoot) {
         const resolved = this.#resolveClaudeGateInputs(vm, gateCtx)
@@ -4328,6 +4335,11 @@ export class SchedulerRuntime {
     if (schedulable && tempPark.active && !isSoftQuotaTempParkReason(tempPark.reason)) {
       schedulable = false
       unschedReason = tempPark.reason || 'temp_unschedulable'
+    }
+    const zoneGate = schedulable ? exitTimezoneGate(vm) : null
+    if (zoneGate) {
+      schedulable = false
+      unschedReason = zoneGate
     }
     const activeHoursRes = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
     const activeHoursWindow = buildActiveHoursWindow(vm, now)

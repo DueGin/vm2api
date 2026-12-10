@@ -98,6 +98,14 @@ export function claudeLargeColdQuotaGate({
 }
 
 /**
+ * A slot whose exit location could not be read takes no traffic, Claude and GPT
+ * alike: the zone it would report may contradict the exit IP (proxy-timezone.mjs).
+ */
+export function exitTimezoneGate(vm) {
+  return vm?.exit_timezone?.status === 'unknown' ? 'exit_timezone_unknown' : null
+}
+
+/**
  * @param {object} p
  * @param {object} p.vm raw vm.json record
  * @param {object|null} p.account accounts row (status, unified)
@@ -127,6 +135,10 @@ export function claudeNodeGate({
   if (account && account.status && account.status !== 'active') return 'account_disabled'
   // schedule-eligibility evaluateSlotGate: SOCKS is mandatory.
   if (!slotHasBoundProxy(vm)) return 'proxy_required'
+  // Rust admission drops the node on `schedulable=false`; the same zone rule
+  // evaluateSlotGate applies to the Node picker has to reach it from here.
+  const zone = exitTimezoneGate(vm)
+  if (zone) return zone
   const sync = evaluateProxySync({ vm, workerProxyEndpoint, egressMode })
   if (!sync.ok) return sync.reason
   if (kernelFaulted) return 'kernel_faulted'

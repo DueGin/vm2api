@@ -125,6 +125,8 @@ function parkUntil(vm, now) {
 export function isCodexSlotReady(vm, now = Date.now()) {
   if (!vm || !isCodexVm(vm)) return false
   if (proxyBlockedReason(vm.proxy)) return false
+  // Same rule as Claude slots: no traffic while the exit's zone is unread.
+  if (vm.exit_timezone?.status === 'unknown') return false
   if (vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)) return false
   if (!vm.has_token) return false
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)

@@ -207,3 +207,30 @@ test('buildTelemetryBatch: exhaustion_guard stop removes the slot, the new-sessi
   assert.equal(offByKey.get('claude_vm:vm-band').new_sessions_blocked, false)
   assert.equal(offByKey.get('claude_vm:vm-stop').schedulable, true)
 })
+
+test('buildTelemetryBatch: an unread exit zone stops Claude and GPT slots before Rust admission', (t) => {
+  const unknown = { status: 'unknown', reason: 'geo_timeout' }
+  const gpt = (overrides = {}) => ({
+    id: 'gpt-ok',
+    platform: 'openai',
+    status: 'running',
+    has_token: true,
+    proxy: { host: '10.0.0.8', port: 1080 },
+    ...overrides,
+  })
+  const vms = [
+    slot({ id: 'vm-aligned', exit_timezone: { status: 'aligned', timezone: 'Asia/Tokyo' } }),
+    slot({ id: 'vm-unknown', exit_timezone: unknown }),
+    gpt(),
+    gpt({ id: 'gpt-unknown', exit_timezone: unknown }),
+  ]
+  assert.equal(claudeNodeGate({ vm: vms[1], now: NOW }), 'exit_timezone_unknown')
+  const rt = telemetryFixture(t, vms)
+  const byKey = new Map(rt.buildTelemetryBatch({ now: Date.now() }).map((u) => [u.node_key, u]))
+  assert.equal(byKey.get('claude_vm:vm-aligned').schedulable, true)
+  assert.equal(byKey.get('claude_vm:vm-unknown').schedulable, false)
+  assert.equal(byKey.get('claude_vm:vm-unknown').unschedulable_reason, 'exit_timezone_unknown')
+  assert.equal(byKey.get('codex_vm:gpt-ok').schedulable, true)
+  assert.equal(byKey.get('codex_vm:gpt-unknown').schedulable, false)
+  assert.equal(byKey.get('codex_vm:gpt-unknown').unschedulable_reason, 'exit_timezone_unknown')
+})

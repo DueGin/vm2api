@@ -297,6 +297,7 @@ export function summarizeVm(rawVm, projectRoot = null, routing = null) {
     active_hours: activeHoursOf(vm),
     timezone: vm.timezone || null,
     timezone_source: vm.timezone_source || 'auto',
+    exit_timezone: vm.exit_timezone && typeof vm.exit_timezone === 'object' ? { ...vm.exit_timezone } : null,
     locale: vm.locale || null,
     proxy: vm.proxy ? { ...vm.proxy, password: vm.proxy.password ? '***' : (vm.proxy.password ?? null) } : null,
     claude_code_version: vm.claude_code_version || null,
@@ -1375,6 +1376,10 @@ export function persistVmTimezone(projectRoot, id, timezone, { source = 'manual'
   const vm = patchVmRecord(projectRoot, id, (rec) => {
     rec.timezone = zone
     rec.timezone_source = source
+    // A hand-set zone is the operator's call: it lifts a traffic hold and is
+    // never overwritten by the exit follow. proxy_geo writes record their own
+    // verdict (aligned / unknown) in proxy-timezone.mjs.
+    if (source === 'manual') rec.exit_timezone = { status: 'pinned', timezone: zone }
     if (cleanLocale) rec.locale = cleanLocale
     if (rec.fingerprint && typeof rec.fingerprint === 'object') {
       rec.fingerprint.timezone = zone
