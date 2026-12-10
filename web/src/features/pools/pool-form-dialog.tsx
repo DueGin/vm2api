@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type {
+  CacheInjectMode,
   IntraTierStrategy,
   JevProfile,
   PoolRole,
@@ -39,6 +40,7 @@ import {
 } from '@/features/system/zero-inject-warning'
 import {
   buildPoolPayload,
+  CACHE_INJECT_MODE_LABELS,
   CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
   INTRA_TIER_STRATEGY_LABELS,
@@ -91,6 +93,7 @@ const JEV_PROFILES: JevProfile[] = [
   'downgrade_only',
   'bypass_trusted',
 ]
+const CACHE_INJECT_MODES: CacheInjectMode[] = ['always', 'passthrough']
 
 export function PoolFormDialog({
   mode,
@@ -322,6 +325,31 @@ export function PoolFormDialog({
                     {JEV_PROFILES.map((profile) => (
                       <SelectItem key={profile} value={profile}>
                         {JEV_PROFILE_LABELS[profile]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-cache-inject'>缓存注入策略</Label>
+                <Select
+                  value={draft.cache_inject_mode}
+                  disabled={pending}
+                  onValueChange={(v) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      cache_inject_mode: v as CacheInjectMode,
+                    }))
+                  }
+                >
+                  <SelectTrigger id='pool-form-cache-inject'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CACHE_INJECT_MODES.map((mode) => (
+                      <SelectItem key={mode} value={mode}>
+                        {CACHE_INJECT_MODE_LABELS[mode]}
                       </SelectItem>
                     ))}
                   </SelectContent>

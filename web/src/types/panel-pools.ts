@@ -69,6 +69,9 @@ export type ClientSystemPolicy =
 export type JevProfile =
   'inherit_global' | 'enforce' | 'downgrade_only' | 'bypass_trusted'
 
+export type CacheInjectMode =
+  'always' | 'passthrough'
+
 export type PoolNodeType =
   'claude_vm' | 'codex_vm' | 'gemini_env' | 'api_endpoint'
 
@@ -190,6 +193,7 @@ export type SchedulerPool = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  cache_inject_mode: CacheInjectMode
   required_runtime_capabilities?: string[]
   config_version?: number
   created_at?: string
@@ -237,6 +241,7 @@ export type SchedulerPoolDraft = {
   system_prompt_text: string
   client_system_policy: ClientSystemPolicy
   jev_profile: JevProfile
+  cache_inject_mode: CacheInjectMode
   required_runtime_capabilities?: string[]
 }
 

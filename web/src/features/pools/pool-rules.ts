@@ -1,4 +1,5 @@
 import type {
+  CacheInjectMode,
   ClientSystemPolicy,
   IntraTierStrategy,
   JevProfile,
@@ -40,6 +41,7 @@ export const POOL_LOCKED_DEFAULTS = {
   system_prompt_text: '',
   client_system_policy: 'prepend_pool' as ClientSystemPolicy,
   jev_profile: 'inherit_global' as JevProfile,
+  cache_inject_mode: 'always' as CacheInjectMode,
 } as const
 
 export const SYSTEM_PROMPT_MAX_BYTES = 64 * 1024 // 64 KiB 非 v3 CRAG 预检上限
@@ -173,6 +175,11 @@ export const JEV_PROFILE_LABELS: Record<JevProfile, string> = {
   bypass_trusted: '信任池豁免',
 }
 
+export const CACHE_INJECT_MODE_LABELS: Record<CacheInjectMode, string> = {
+  always: '始终注入（默认）',
+  passthrough: '下游不传则不注入',
+}
+
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {
   claude_vm: 'Claude VM',
   codex_vm: 'Codex VM',
@@ -250,6 +257,7 @@ export function createDefaultPoolDraft(
     system_prompt_text: '',
     client_system_policy: POOL_LOCKED_DEFAULTS.client_system_policy,
     jev_profile: POOL_LOCKED_DEFAULTS.jev_profile,
+    cache_inject_mode: POOL_LOCKED_DEFAULTS.cache_inject_mode,
   }
   const merged: SchedulerPoolDraft = {
     ...base,
@@ -317,6 +325,7 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     system_prompt_text: locked ? '' : pool.system_prompt_text || '',
     client_system_policy: pool.client_system_policy || 'prepend_pool',
     jev_profile: pool.jev_profile || 'inherit_global',
+    cache_inject_mode: (pool.cache_inject_mode as CacheInjectMode) || 'always',
   }
 }
 
@@ -480,6 +489,7 @@ export function buildPoolPayload(
     system_prompt_text: text,
     client_system_policy: draft.client_system_policy,
     jev_profile: draft.jev_profile,
+    cache_inject_mode: draft.cache_inject_mode,
   }
 }
 
