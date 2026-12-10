@@ -492,7 +492,7 @@ export async function keepOfficialCcResidentAfterHello({
   idleMemory,
   vm,
 }) {
-  restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { keepCli: true, vm })
+  const restored = restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { keepCli: true, vm })
   persistSlotRuntimeMemory(projectRoot, vmId, idleMemory)
   const started = startOfficialCcResidentProcess({
     vmId,
@@ -507,6 +507,7 @@ export async function keepOfficialCcResidentAfterHello({
   const live = inspectOfficialCcResident(vmId, vm)
   return {
     ok: live.running === true,
+    memory_restored: restored.ok !== false,
     host_pid: started.host_pid,
     guest_pid: live.pid,
     error: live.running ? null : 'resident claude failed to stay running',
@@ -1291,6 +1292,7 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
   stopOfficialCcResident(vmId, projectRoot)
   applyContainerMemory(vmId, memory, vm)
   let helloOk = false
+  let residentInfo = null
   try {
     writeOfficialCcStatus(homeDir, {
       status: 'running',
@@ -1546,11 +1548,9 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       }
     }
     const fingerprint = reconcileFingerprint !== false ? persistOfficialCcFingerprint(vmPath, homeDir) : null
-    if (typeof collectIdentity === 'function') {
-      try {
-        await collectIdentity(projectRoot, JSON.parse(fs.readFileSync(vmPath, 'utf8')))
-      } catch {}
-    }
+    // Guest identity is collected in the finally block, after the bootstrap's
+    // temporary memory cap has been restored: the probe reads the cgroup limit
+    // as `memory_bytes`, so collecting here would record this turn's cap.
     writeOfficialCcStatus(homeDir, {
       status: 'running',
       vm_id: vmId,
@@ -1631,7 +1631,6 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
               statsTurn.error ||
               `official claude hello=${hello.code} usage=${usageOk ? 'ok' : 'fail'}`,
     })
-    let residentInfo = null
     if (keepResident && hello.ok) {
       writeOfficialCcStatus(homeDir, { ...status, step: 'resident', resident: true })
       residentInfo = await keepOfficialCcResidentAfterHello({
@@ -1651,7 +1650,7 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
         resident_ok: residentInfo.ok === true,
         resident_pid: residentInfo.guest_pid,
         bridge_port: residentInfo.bridge_port,
-        memory_restored: true,
+        memory_restored: residentInfo.memory_restored !== false,
         error: status.error,
       })
     }
@@ -1663,21 +1662,43 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       resident: residentInfo,
     }
   } finally {
-    if (!(keepResident && helloOk)) {
-      const restored = restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { vm })
+    const resident = keepResident && helloOk
+    const restored = resident ? null : restoreSlotMemoryAfterOfficialCc(vmId, idleMemory, { vm })
+    const memoryRestored = shouldCollectGuestIdentity({ keepResident, helloOk, residentInfo, restoreResult: restored })
+    if (!resident) {
       try {
         const prev = readOfficialCcStatus(homeDir) || {}
         writeOfficialCcStatus(homeDir, {
           ...prev,
           memory_init: memory,
           memory_idle: idleMemory,
-          memory_restored: restored.ok !== false,
+          memory_restored: memoryRestored,
           resident: false,
           resident_ok: false,
         })
       } catch {}
     }
+    // The probe reads `memory_bytes` from the cgroup. It runs only once the idle
+    // quota is back: collected under this bootstrap's temporary cap, a 1g slot
+    // would report the cap forever.
+    if (memoryRestored && typeof collectIdentity === 'function') {
+      try {
+        await collectIdentity(projectRoot, JSON.parse(fs.readFileSync(vmPath, 'utf8')))
+      } catch {}
+    }
   }
+}
+
+/**
+ * The guest identity probe reads the cgroup memory limit, so it may only run
+ * after the bootstrap's temporary cap is gone: on the resident path that is
+ * `keepOfficialCcResidentAfterHello`'s restore, otherwise the finally restore.
+ * A restore that failed (or never reported) leaves the cap in place; collecting
+ * then would persist it.
+ */
+export function shouldCollectGuestIdentity({ keepResident, helloOk, residentInfo, restoreResult } = {}) {
+  if (keepResident && helloOk) return residentInfo?.memory_restored === true
+  return restoreResult?.ok !== false
 }
 
 export function scheduleOfficialCcBootstrap(opts = {}) {

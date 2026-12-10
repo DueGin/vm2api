@@ -39,6 +39,7 @@ import {
   runOfficialCcBootstrap,
   summarizeOfficialCcStderr,
   wrapOfficialCcNoCoreCmd,
+  shouldCollectGuestIdentity,
 } from '../../src/lib/oauth/official-cc-bootstrap.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
@@ -1074,4 +1075,115 @@ if (args.includes('--version')) {
     'utf8',
   )
   assert.match(src, /runTurn\(\{[\s\S]*?projectRoot,[\s\S]*?homeDir,[\s\S]*?\}\)/)
+})
+
+test('guest identity is collected only after the temporary bootstrap memory cap is gone', () => {
+  // Resident: the restore happens in keepOfficialCcResidentAfterHello before the CLI starts.
+  // No report (a throw before the restore) is not proof the cap is gone, so it does not collect.
+  assert.equal(shouldCollectGuestIdentity({ keepResident: true, helloOk: true, residentInfo: {} }), false)
+  assert.equal(shouldCollectGuestIdentity({ keepResident: true, helloOk: true, residentInfo: null }), false)
+  assert.equal(
+    shouldCollectGuestIdentity({ keepResident: true, helloOk: true, residentInfo: { memory_restored: true } }),
+    true,
+  )
+  assert.equal(
+    shouldCollectGuestIdentity({ keepResident: true, helloOk: true, residentInfo: { memory_restored: false } }),
+    false,
+  )
+  // Non-resident (or a resident turn that failed): the finally restore decides.
+  assert.equal(shouldCollectGuestIdentity({ keepResident: false, helloOk: true, restoreResult: { ok: true } }), true)
+  assert.equal(shouldCollectGuestIdentity({ keepResident: false, helloOk: false, restoreResult: { ok: true } }), true)
+  assert.equal(shouldCollectGuestIdentity({ keepResident: false, helloOk: true, restoreResult: { ok: false } }), false)
+  assert.equal(shouldCollectGuestIdentity({ keepResident: true, helloOk: false, restoreResult: { ok: false } }), false)
+})
+
+test('a non-resident bootstrap probes the guest after restoring idle memory, never under the turn cap', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-bootstrap-mem-'))
+  const prevPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = prevPath
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+  seedEncryptedPackage(root, {
+    arch,
+    revision: '6.0.6',
+    softwareVersion: '6.0.6',
+    claudeVersion: '2.1.337',
+  })
+  const vmId = 'vm-mem'
+  const vm = { id: vmId, dataplane: 'crag', runtime: { arch } }
+  const homeDir = path.join(root, 'vms', vmId, 'cli-home')
+  fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+  fs.writeFileSync(path.join(root, 'vms', `${vmId}.json`), JSON.stringify(vm))
+  fs.writeFileSync(
+    path.join(homeDir, '.claude', 'credentials.json'),
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: 'at-mem',
+        refreshToken: 'rt-mem',
+        expiresAt: Date.now() + 3_600_000,
+        scopes: ['user:profile', 'user:inference'],
+      },
+    }),
+  )
+
+  const fakeBin = path.join(root, 'fake-bin')
+  const events = path.join(root, 'events.jsonl')
+  fs.mkdirSync(fakeBin, { recursive: true })
+  fs.writeFileSync(
+    path.join(fakeBin, 'docker'),
+    `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+const log = (entry) => fs.appendFileSync(${JSON.stringify(events)}, JSON.stringify(entry) + '\\n')
+if (args[0] === 'update') log({ kind: 'update', memory: args[args.indexOf('--memory') + 1] })
+else if (args.includes('--version')) console.log('2.1.337 (Claude Code)')
+else console.log(JSON.stringify({ type: 'result', is_error: false }))
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${fakeBin}:${prevPath}`
+
+  const idleMemory = '512m'
+  const res = await runOfficialCcBootstrap({
+    vmId,
+    projectRoot: root,
+    memory: '500m',
+    config: {
+      enabled: true,
+      wipe: false,
+      apply_seed: false,
+      reconcile_fingerprint: false,
+      sync_telemetry: false,
+      resident: false,
+    },
+    arch,
+    collectIdentity: async () => {
+      fs.appendFileSync(events, `${JSON.stringify({ kind: 'collect' })}\n`)
+    },
+    slotOauth: async () => ({
+      ok: true,
+      body: {
+        five_hour: { utilization: 5 },
+        seven_day: { utilization: 10 },
+        seven_day_sonnet: null,
+        extra_usage: null,
+      },
+    }),
+  })
+  assert.equal(res.ok, true, res.error || '')
+  const entries = fs.readFileSync(events, 'utf8').trim().split('\n').map(JSON.parse)
+  const collectAt = entries.findIndex((entry) => entry.kind === 'collect')
+  assert.ok(collectAt > 0, 'guest identity was never collected')
+  const updates = entries.filter((entry) => entry.kind === 'update')
+  assert.equal(updates.at(-1).memory, idleMemory, 'idle memory must be restored before the probe')
+  assert.equal(
+    updates.some((entry) => entry.memory === '500m'),
+    true,
+  )
+  assert.ok(
+    entries.findLastIndex((entry) => entry.kind === 'update') < collectAt,
+    'the probe ran under the bootstrap cap',
+  )
 })
