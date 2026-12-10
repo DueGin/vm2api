@@ -36,6 +36,23 @@ import {
 // Legacy tables (accounts_legacy, account_runtime_states_legacy, panel_users_legacy) are intentionally skipped.
 export const REQUIRED_SQLITE_MIGRATION_VERSION = '084'
 export const REQUIRED_SQLITE_MIGRATION_COUNT = 80
+/**
+ * Upstream's SQLite sequence ends at 084; fork builds numbered their own
+ * migrations out of that range (900_* onwards) so an upstream number could never
+ * collide with them. Those rows describe fork-only columns, not upstream schema
+ * progress: they must not raise `lastVersion` past the 084 gate on their own, and
+ * they must not pad `count` towards 80.
+ */
+export const FORK_SQLITE_MIGRATION_MIN_VERSION = 900
+/**
+ * SQLite columns that only exist in fork builds, keyed by table. A fork database
+ * reaching v2 carries them, so their absence in PostgreSQL is expected and the
+ * migrator drops them instead of aborting with "Schema mismatch". Anything else
+ * still fails closed unless `--allow-partial-schema` is passed.
+ */
+export const FORK_ONLY_SQLITE_COLUMNS = Object.freeze({
+  proxies: Object.freeze(['geo_asn']), // 900_fork_proxy_geo_asn.sql
+})
 export const SQLITE_SCHEMA_OUTDATED_PREFIX = 'SQLITE_SCHEMA_OUTDATED:'
 
 export const MIGRATION_TABLES = [
@@ -197,6 +214,13 @@ function compareMigrationVersion(a, b) {
   return sa.localeCompare(sb)
 }
 
+/** True for a fork build's own SQLite migration (`900_*` and above). */
+export function isForkSqliteMigrationVersion(version) {
+  const v = String(version ?? '').trim()
+  if (!/^\d+$/.test(v)) return false
+  return Number.parseInt(v, 10) >= FORK_SQLITE_MIGRATION_MIN_VERSION
+}
+
 export function inspectSqliteSchemaStatus(sqlite, existingSrc) {
   if (!existingSrc.has('schema_migrations')) {
     return {
@@ -207,6 +231,9 @@ export function inspectSqliteSchemaStatus(sqlite, existingSrc) {
         lastVersion: null,
         lastAppliedAt: null,
         hasMisnumberedCragShop: false,
+        upstreamCount: 0,
+        upstreamLastVersion: null,
+        forkVersions: [],
       },
       needsSchemaCatchup: true,
       schemaCatchupReason: `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite database is missing schema_migrations table (requires version ${REQUIRED_SQLITE_MIGRATION_VERSION} / ${REQUIRED_SQLITE_MIGRATION_COUNT} migrations). Run SQLITE_LAST_TAG offline catch-up before migrating.`,
@@ -221,8 +248,12 @@ export function inspectSqliteSchemaStatus(sqlite, existingSrc) {
   const hasMisnumberedCragShop = rows.some(
     (r) => String(r?.version || '') === '055' && String(r?.name || '') === '055_crag_shop_orders.sql',
   )
-  const first = rows[0] || null
-  const last = rows.at(-1) || null
+  // Upstream progress only: a fork row must neither raise the version gate nor
+  // pad the count towards it (see FORK_SQLITE_MIGRATION_MIN_VERSION).
+  const upstreamRows = rows.filter((r) => !isForkSqliteMigrationVersion(r?.version))
+  const forkVersions = rows.filter((r) => isForkSqliteMigrationVersion(r?.version)).map((r) => String(r.version))
+  const first = upstreamRows[0] || null
+  const last = upstreamRows.at(-1) || null
   const lastVersion = last?.version != null ? String(last.version) : null
   const migrations = {
     count: rows.length,
@@ -231,15 +262,19 @@ export function inspectSqliteSchemaStatus(sqlite, existingSrc) {
     lastVersion,
     lastAppliedAt: last?.applied_at ?? null,
     hasMisnumberedCragShop,
+    upstreamCount: upstreamRows.length,
+    upstreamLastVersion: lastVersion,
+    forkVersions,
   }
   let schemaCatchupReason = null
   if (hasMisnumberedCragShop) {
     schemaCatchupReason = `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite schema_migrations still contains legacy misnumbered 055_crag_shop_orders.sql; run SQLITE_LAST_TAG offline catch-up before migrating.`
   } else if (
     compareMigrationVersion(lastVersion, REQUIRED_SQLITE_MIGRATION_VERSION) < 0 ||
-    rows.length < REQUIRED_SQLITE_MIGRATION_COUNT
+    upstreamRows.length < REQUIRED_SQLITE_MIGRATION_COUNT
   ) {
-    schemaCatchupReason = `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite schema is at version ${lastVersion || 'none'} (${rows.length} migrations), requires >= ${REQUIRED_SQLITE_MIGRATION_VERSION} (${REQUIRED_SQLITE_MIGRATION_COUNT} migrations). Run SQLITE_LAST_TAG offline catch-up before migrating.`
+    const forkNote = forkVersions.length ? `, ignoring fork-only migration(s) ${forkVersions.join(', ')}` : ''
+    schemaCatchupReason = `${SQLITE_SCHEMA_OUTDATED_PREFIX} SQLite schema is at version ${lastVersion || 'none'} (${upstreamRows.length} migrations), requires >= ${REQUIRED_SQLITE_MIGRATION_VERSION} (${REQUIRED_SQLITE_MIGRATION_COUNT} migrations). Run SQLITE_LAST_TAG offline catch-up before migrating${forkNote}.`
   }
   return {
     migrations,
@@ -313,9 +348,21 @@ async function migrateTable(sqlite, pool, table, { batchSize = 500, allowPartial
   const dstColSet = new Set(await pgColumns(pool, table))
   const missingDstCols = srcCols.filter((c) => !dstColSet.has(c))
   if (missingDstCols.length && !allowPartialSchema) {
-    throw new Error(
-      `Schema mismatch on table "${table}": SQLite column(s) missing in PostgreSQL (${missingDstCols.join(', ')}). Update PostgreSQL migrations before migrating.`,
-    )
+    // A fork build stores columns v2 never reads (900_* migrations). Dropping
+    // those is the migration, not a partial schema: the v2 control plane writes
+    // this data itself (proxies.geo_asn is re-detected by the geo loop).
+    const forkOnly = FORK_ONLY_SQLITE_COLUMNS[table] || []
+    const unknown = missingDstCols.filter((c) => !forkOnly.includes(c))
+    if (unknown.length) {
+      const droppedNote =
+        missingDstCols.length > unknown.length
+          ? ` (fork-only ${missingDstCols.length - unknown.length} would be dropped)`
+          : ''
+      throw new Error(
+        `Schema mismatch on table "${table}": SQLite column(s) missing in PostgreSQL (${unknown.join(', ')}). Update PostgreSQL migrations before migrating${droppedNote}.`,
+      )
+    }
+    log(`  [skip] ${table}: dropping fork-only column(s) ${missingDstCols.join(', ')} (not in PostgreSQL)`)
   }
   const cols = srcCols.filter((c) => dstColSet.has(c))
   if (!cols.length) {

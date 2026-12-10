@@ -522,3 +522,120 @@ test('SQLite schema version gate matches frozen SQLITE_LAST_TAG schema and block
   assert.equal(fixedReport.needsSchemaCatchup, false)
   assert.equal(fixedReport.schemaCatchupReason, null)
 })
+
+// A fork build (v1.4.x) numbers its own SQLite migration 900_* so an upstream
+// number can never collide with it. The gate measures upstream progress only:
+// the extra row must neither raise the version nor pad the count.
+function forkSqliteDatabase(filePath, { dropUpstreamVersion = null } = {}) {
+  const db = createFrozenSqliteDatabase(filePath)
+  const now = new Date().toISOString()
+  db.exec('ALTER TABLE proxies ADD COLUMN geo_asn TEXT')
+  db.prepare(
+    `INSERT INTO proxies (id, protocol, host, port, status, enabled, created_at, updated_at, geo_asn)
+     VALUES ('px_fork', 'socks5', '198.51.100.7', 1080, 'ok', 1, ?, ?, 'AS7029')`,
+  ).run(now, now)
+  if (dropUpstreamVersion) {
+    db.prepare('DELETE FROM schema_migrations WHERE version = ?').run(dropUpstreamVersion)
+  }
+  db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+    '900',
+    '900_fork_proxy_geo_asn.sql',
+    new Date().toISOString(),
+  )
+  return db
+}
+
+test('a fork-only 900_* SQLite migration does not move the schema gate', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-fork-gate-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+  // Fully caught-up upstream schema plus the fork row: still migratable.
+  const forkPath = path.join(tmpDir, 'fork.db')
+  forkSqliteDatabase(forkPath).close()
+  const forkReport = await preflightSqliteToPostgres({ sqlitePath: forkPath })
+  assert.equal(forkReport.ok, true)
+  assert.equal(forkReport.needsSchemaCatchup, false)
+  assert.equal(forkReport.migrations.count, REQUIRED_SQLITE_MIGRATION_COUNT + 1)
+  assert.equal(forkReport.migrations.upstreamCount, REQUIRED_SQLITE_MIGRATION_COUNT)
+  assert.equal(forkReport.migrations.lastVersion, REQUIRED_SQLITE_MIGRATION_VERSION)
+  assert.deepEqual(forkReport.migrations.forkVersions, ['900'])
+
+  // A fork DB that stopped one upstream migration early cannot reach the gate
+  // through its 900 row, and the error must name the real upstream version.
+  const shortPath = path.join(tmpDir, 'fork-short.db')
+  forkSqliteDatabase(shortPath, { dropUpstreamVersion: REQUIRED_SQLITE_MIGRATION_VERSION }).close()
+  const shortReport = await preflightSqliteToPostgres({ sqlitePath: shortPath })
+  assert.equal(shortReport.ok, false)
+  assert.equal(shortReport.needsSchemaCatchup, true)
+  assert.match(shortReport.schemaCatchupReason, /at version 083 \(79 migrations\)/)
+  assert.match(shortReport.schemaCatchupReason, /ignoring fork-only migration\(s\) 900/)
+  assert.doesNotMatch(shortReport.schemaCatchupReason, /at version 900/)
+})
+
+async function withFreshSchema(t, fn) {
+  const schema = `vm2api_mig_fork_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
+  const admin = new pg.Client({ connectionString: PG_URL })
+  await admin.connect()
+  await admin.query(`CREATE SCHEMA "${schema}"`)
+  await admin.end()
+  const u = new URL(PG_URL)
+  u.searchParams.set('options', `-c search_path=${schema}`)
+  t.after(async () => {
+    const cleanup = new pg.Client({ connectionString: PG_URL })
+    await cleanup.connect()
+    await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await cleanup.end()
+  })
+  return fn(u.toString())
+}
+
+test('a fork SQLite DB with proxies.geo_asn migrates straight into the v2 PostgreSQL schema', {
+  skip: !PG_URL,
+}, async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-fork-mig-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const sqlitePath = path.join(tmpDir, 'fork.db')
+  forkSqliteDatabase(sqlitePath).close()
+
+  await withFreshSchema(t, async (schemaUrl) => {
+    const pf = await preflightSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl })
+    assert.equal(pf.ok, true)
+
+    const report = await migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl, verify: true })
+    assert.equal(report.ok, true, 'the fork-only column must not abort the migration')
+    assert.equal(report.verification.ok, true)
+
+    const syncDb = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
+    try {
+      // v2 PostgreSQL has proxies.geo_asn (031_proxy_geo_asn.sql), so the fork
+      // value is carried over rather than dropped.
+      const rows = syncDb.prepare('SELECT geo_asn FROM proxies WHERE geo_asn IS NOT NULL').all()
+      assert.deepEqual(rows, [{ geo_asn: 'AS7029' }])
+    } finally {
+      syncDb.close()
+    }
+  })
+})
+
+test('an unknown SQLite column still fails closed, and allowPartialSchema is the explicit opt-in', {
+  skip: !PG_URL,
+}, async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-unknown-col-'))
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  const sqlitePath = path.join(tmpDir, 'unknown.db')
+  const db = createFrozenSqliteDatabase(sqlitePath)
+  db.exec('ALTER TABLE proxies ADD COLUMN future_only_column TEXT')
+  db.close()
+
+  await withFreshSchema(t, async (schemaUrl) => {
+    const pf = await preflightSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl })
+    assert.equal(pf.ok, true, 'preflight does not compare columns')
+
+    await assert.rejects(
+      () => migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl }),
+      /Schema mismatch on table "proxies".*future_only_column/,
+    )
+    const report = await migrateSqliteToPostgres({ sqlitePath, pgUrl: schemaUrl, allowPartialSchema: true })
+    assert.equal(report.ok, true)
+  })
+})
