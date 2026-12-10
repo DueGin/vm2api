@@ -1,11 +1,32 @@
-import test from 'node:test'
+import test, { after, before, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
-import { ProxyPool, MAX_VMS_PER_PROXY, clampBindLimit } from '../../src/lib/vm/proxy-pool.mjs'
+import { ProxyPool as StoreProxyPool, MAX_VMS_PER_PROXY, clampBindLimit } from '../../src/lib/vm/proxy-pool.mjs'
 import { reconcileProxyScheduleHold, bindVmProxy, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+// The pool has no SQLite store since v2.0.0: every pool in this file shares one
+// PG test schema, emptied before each test, so a "reopen" reads what the
+// previous pool in the same test wrote.
+let testDb = null
+before(async () => {
+  testDb = await openTestDatabase({ prefix: 'proxy_bind' })
+})
+after(async () => {
+  await testDb?.close()
+})
+beforeEach(() => {
+  testDb.db.exec("DELETE FROM proxies; DELETE FROM settings WHERE key = 'proxy_pool_config'")
+})
+
+class ProxyPool extends StoreProxyPool {
+  constructor(opts = {}) {
+    super({ ...opts, db: opts.db || testDb.db })
+  }
+}
 
 function tmpDir(prefix = 'kin-px-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
