@@ -161,6 +161,10 @@ test('two rows that resolve to one exit IP share its limit', () => {
   // Auto-assignment skips the row whose address is already taken.
   assert.equal(pool.allocateForVm('vm-03'), null)
 
+  // The panel precheck counts the exit, not the row.
+  assert.deepEqual(pool.exitIpBindings(b), ['vm-01'])
+  assert.deepEqual(pool.exitIpBindings(c), ['vm-02'])
+
   // Rebinding the same slot onto a sibling row of its own address is not "sharing".
   assert.equal(pool.bind(b, 'vm-01').ok, true)
   assert.equal(pool.getProxyForVm('vm-01')?.id, b)

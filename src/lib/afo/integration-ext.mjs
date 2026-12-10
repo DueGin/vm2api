@@ -209,12 +209,13 @@ export function validateAfoVmPatchFields({ body, currentVm, role, afoCfg, panelU
       }
       const boundIds = Array.isArray(row.bound_vm_ids) ? row.bound_vm_ids : []
       const alreadyBound = boundIds.includes(currentVm.id)
+      // Counted per observed exit: two rows may share one address, which the
+      // bind itself refuses.
+      const sharing = proxyPool?.exitIpBindings?.(proxyId, currentVm.id)
+      const used = Array.isArray(sharing) ? sharing.length : boundIds.length
       if (
         !alreadyBound &&
-        (!row.enabled ||
-          row.status === 'dead' ||
-          row.blocked_reason ||
-          boundIds.length >= (row.bind_limit || MAX_VMS_PER_PROXY))
+        (!row.enabled || row.status === 'dead' || row.blocked_reason || used >= (row.bind_limit || MAX_VMS_PER_PROXY))
       ) {
         return { ok: false, status: 409, code: 'proxy_unavailable', message: '所选出口已失效或已绑满' }
       }

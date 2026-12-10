@@ -839,6 +839,17 @@ export class ProxyPool extends EventEmitter {
   }
 
   /**
+   * VMs already bound to the same observed exit as `proxyId` (excluding
+   * `vmId`). Panel prechecks use this instead of one row's own list so two
+   * SOCKS rows on one address count as one exit; without a known exit IP it
+   * degrades to that row's bindings, like the bind itself.
+   */
+  exitIpBindings(proxyId, vmId = null) {
+    const p = this._rawById(proxyId)
+    return p ? this.vmsOnExitIp(p, vmId) : []
+  }
+
+  /**
    * Bound slots whose exit sits in the same AS as this row. Two residential
    * exits from one provider are still one operator's block; the panel reports
    * it as a warning and the bind still goes through, because only the exact

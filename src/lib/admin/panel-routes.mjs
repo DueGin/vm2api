@@ -8981,7 +8981,9 @@ export function createPanelHandler(ctx) {
               error: { code: 'proxy_not_found', message: '所选出口不存在或不能绑到此槽位' },
             })
           }
-          const used = Array.isArray(row.bound_vm_ids) ? row.bound_vm_ids.length : 0
+          // Counted per observed exit, not per row: two SOCKS rows can resolve
+          // to one address, and the bind would refuse the second slot anyway.
+          const used = proxyPool.exitIpBindings(pickedProxyId).length
           if (
             !row.enabled ||
             row.status === 'dead' ||
