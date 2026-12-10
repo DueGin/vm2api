@@ -25,6 +25,7 @@ import {
 import { buildVmTestInbound } from '../../src/lib/admin/vm-test-chat.mjs'
 import { classifyClient } from '../../src/lib/protocol/client-fingerprint.mjs'
 import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
+import { WRAP_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
 
 test('CLI hop normalizes markers added after a caller 5m marker', () => {
   const out = prepareCliHopBody(
@@ -46,7 +47,7 @@ test('CLI hop normalizes markers added after a caller 5m marker', () => {
 test('saved entrypoint overrides stale slot and caller UAs on both outbound boundaries', () => {
   const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
   const routing = { compatibility: { cc_entrypoint: 'cli' } }
-  const identity = { userAgent: 'claude-cli/2.1.321 (external, sdk-cli)' }
+  const identity = { userAgent: `claude-cli/${WRAP_CLAUDE_VERSION} (external, sdk-cli)` }
   const reqHeaders = { 'user-agent': 'claude-cli/9.9.9 (external, vscode)' }
   for (const slotIdentity of [identity, {}]) {
     for (const entrypoint of ['cli', 'sdk-cli', 'cli']) {
@@ -54,12 +55,12 @@ test('saved entrypoint overrides stale slot and caller UAs on both outbound boun
       const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
       const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
       for (const outbound of [envelope, worker]) {
-        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.321 (external, ${entrypoint})`)
+        assert.equal(outbound.headers['user-agent'], `claude-cli/${WRAP_CLAUDE_VERSION} (external, ${entrypoint})`)
         assert.equal(outbound.headers['x-stainless-lang'], 'js')
       }
     }
   }
-  assert.equal(identity.userAgent, 'claude-cli/2.1.321 (external, sdk-cli)')
+  assert.equal(identity.userAgent, `claude-cli/${WRAP_CLAUDE_VERSION} (external, sdk-cli)`)
 })
 
 test('entrypoint selection leaves inference-only credential headers unchanged', () => {

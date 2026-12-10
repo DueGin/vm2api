@@ -16,7 +16,6 @@ import {
 } from './rust-kernel-client.mjs'
 import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../core/config.mjs'
 import { vmNodeId } from '../cluster/placement.mjs'
-import { profileForPreset } from '../identity/official-profiles.mjs'
 import { resolveWorkstationProfile } from '../identity/workstation-profile.mjs'
 import { buildTelemetryIdentityFromProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import { cacheTtlFromRouting, normalizeCacheTtl } from '../protocol/cache-ttl.mjs'
@@ -1636,8 +1635,9 @@ export function writeKernelConfig(
     slots_per_worker: wrapSlotCount(vm, routing || {}, capacityOptions),
     persona_preset: resolveSlotPersonaPreset(vm, routing || {}),
     system_layout: resolveCliSystemLayout(vm, routing || {}),
-    // cli-node hot-reads this per job: UA, billing cc_version and CCH input follow the slot's profile.
-    cli_version: profileForPreset(resolveSlotPersonaPreset(vm, routing || {})).cliVersion,
+    // cli-node hot-reads this per job: UA, billing cc_version and CCH input follow the shipped binary,
+    // never the persona preset that only picks the prompt shape.
+    cli_version: resolvedClaude.version,
     default_cache_ttl: defaultCacheTtl,
     thinking_display: thinkingDisplay,
     cc_entrypoint:

@@ -131,6 +131,7 @@ import {
   isHeadlessBridgeCaps,
   resolveInferenceEngine,
   resolveOfficialCcInference,
+  resolveSlotClaude,
   resolveSlotPersonaPreset,
   slotPersonaModeOverride,
 } from '../vm/slot-engine.mjs'
@@ -183,7 +184,6 @@ import {
   trackCallerSystemBlock,
 } from './crag-print-prompt.mjs'
 import { repairAnthropicRequest } from '../pool/upstream-error-policy.mjs'
-import { profileForPreset } from '../identity/official-profiles.mjs'
 import { loadVmIdentity, OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
 import {
   applyCrsIdentityReplace,
@@ -4179,7 +4179,10 @@ export function createHandleProtocol(deps) {
                   sessionPurified: slotSwitched || stickyPurifiedGen,
                   epoch: attemptEpoch,
                 })
-          const identity = loadVmIdentity(selected.exec)
+          // One version for this attempt: the slot binary's, shared by the UA, the
+          // `cc_version` in the billing header and every persona render below.
+          const slotCliVersion = resolveSlotClaude(selected.vm, routingNow).version
+          const identity = loadVmIdentity(selected.exec, { cliVersion: slotCliVersion })
           if (identity && attemptSessionId) identity.callerSessionId = attemptSessionId
           const hasSlotToolMapping = Boolean(!isStrictIngressAttempt && slotProfile?.tool_id_seed)
           const targetToolKeySource =
@@ -4559,7 +4562,7 @@ export function createHandleProtocol(deps) {
                     mode: cragPersona,
                     officialClient: cragOfficialPassthrough,
                     identity,
-                    cliVersion: profileForPreset(cragPersona)?.cliVersion || OFFICIAL_CLI_VERSION,
+                    cliVersion: slotCliVersion,
                     sessionId: attemptSessionId,
                     model: hopBody?.model || personaIn?.model || '',
                     entrypoint: entrypointNow,
@@ -4651,7 +4654,6 @@ export function createHandleProtocol(deps) {
               cliFixedOfficial || (attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official')
                 ? false
                 : officialPassthrough
-            const outboundProfile = profileForPreset(effectiveCliPersona)
             // Render once from caller input with the selected slot's identity, not the pre-selection environment.
             if (!requestContext && !effectiveOfficialPassthrough) {
               // Re-apply this account's thinking ownership before persona assembly so empty
@@ -4683,7 +4685,7 @@ export function createHandleProtocol(deps) {
                   mode: 'zero',
                   sessionId: attemptSessionId,
                   model: hopBody?.model,
-                  cliVersion: outboundProfile.cliVersion,
+                  cliVersion: slotCliVersion,
                   identity,
                   entrypoint: entrypointNow,
                 })
@@ -4719,7 +4721,7 @@ export function createHandleProtocol(deps) {
                   mode: effectiveCliPersona,
                   sessionId: attemptSessionId,
                   model: hopBody?.model,
-                  cliVersion: outboundProfile.cliVersion,
+                  cliVersion: slotCliVersion,
                   identity,
                   entrypoint: entrypointNow,
                 })
@@ -4771,7 +4773,7 @@ export function createHandleProtocol(deps) {
               hopBody = ensureBillingAttribution(hopBody, {
                 firstUserText: extractFirstUserText(hopBody?.messages) || firstUserText,
                 sessionId: attemptSessionId,
-                cliVersion: outboundProfile.cliVersion,
+                cliVersion: slotCliVersion,
                 indexes: billingIndexesFromMessages(hopBody.messages),
                 entrypoint: entrypointNow,
                 passthrough: effectiveOfficialPassthrough,
@@ -4807,7 +4809,7 @@ export function createHandleProtocol(deps) {
 
             logBag.inference_engine = resolveInferenceEngine(selected.vm, routingNow)
             logBag.persona_preset = effectiveCliPersona
-            logBag.outbound_profile = { cli_version: outboundProfile.cliVersion }
+            logBag.outbound_profile = { cli_version: slotCliVersion }
             logBag.official_cc_inference = 'cli-hop'
             logBag.provider = 'local_cli'
             hopBody = noteCachePrefix(selected, attemptSessionId, hopBody)
@@ -4860,7 +4862,7 @@ export function createHandleProtocol(deps) {
                   mode: effectiveCliPersona,
                   officialClient: effectiveOfficialPassthrough,
                   identity,
-                  cliVersion: outboundProfile.cliVersion,
+                  cliVersion: slotCliVersion,
                   sessionId: attemptSessionId,
                   model: hopBody?.model || attemptPersonaIn?.model || '',
                   entrypoint: entrypointNow,

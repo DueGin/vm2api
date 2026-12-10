@@ -3,7 +3,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveActiveCragClaude, resolveSlotClaude } from '../../src/lib/vm/slot-engine.mjs'
+import {
+  CRAG_CLAUDE_VERSION,
+  WRAP_CLAUDE_VERSION,
+  resolveActiveCragClaude,
+  resolveSlotClaude,
+} from '../../src/lib/vm/slot-engine.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 
 test('slot CLI follows VM kernel pins, inherited routing and placement without fallback', () => {
@@ -11,21 +16,38 @@ test('slot CLI follows VM kernel pins, inherited routing and placement without f
   const remote = { bakedKernel: true, bins: { cli: '/opt/kin/cli-node', cc: '/opt/kin/cc-node' } }
   const routing = { inference: { dataplane: 'crag', crag_kernel_version: 'v2' } }
   assert.deepEqual(resolveSlotClaude({}, routing, local), {
-    bin: '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude',
+    bin: `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`,
     native: true,
-    version: '2.1.321',
+    version: CRAG_CLAUDE_VERSION,
   })
-  assert.equal(resolveSlotClaude({}, routing, remote).bin, '/opt/kin-live/crag-v2/claude-code-2.1.321/claude')
+  assert.equal(
+    resolveSlotClaude({}, routing, remote).bin,
+    `/opt/kin-live/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`,
+  )
   // The locked version comes with the entrypoint, so no caller has to read it off the CLI.
-  assert.equal(resolveSlotClaude({}, routing, remote).version, '2.1.321')
+  assert.equal(resolveSlotClaude({}, routing, remote).version, CRAG_CLAUDE_VERSION)
+  // wrap / cc read the manifest version too, so UA and billing never fall back to a persona pin.
   assert.deepEqual(resolveSlotClaude({ dataplane: 'wrap' }, routing, remote), {
     bin: '/opt/kin/cli-node',
     native: false,
+    version: WRAP_CLAUDE_VERSION,
   })
-  assert.equal(resolveSlotClaude({ dataplane: 'cc' }, routing, local).bin, local.bins.cc)
+  assert.deepEqual(resolveSlotClaude({ dataplane: 'cc' }, routing, local), {
+    bin: local.bins.cc,
+    native: false,
+    version: WRAP_CLAUDE_VERSION,
+  })
   assert.equal(
     resolveSlotClaude({ crag_kernel_version: 'legacy' }, routing, local).bin,
-    '/home/kincli/.kin/crag-v2/claude-code-2.1.321/claude',
+    `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`,
+  )
+  // A manifest that still ships an older Claude keeps reporting that version.
+  assert.equal(
+    resolveSlotClaude({}, routing, {
+      ...local,
+      manifest: { officialClaude: { path: 'claude-code-2.1.321/claude', version: '2.1.321' } },
+    }).version,
+    '2.1.321',
   )
 })
 

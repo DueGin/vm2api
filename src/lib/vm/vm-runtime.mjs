@@ -42,9 +42,9 @@ import {
   resolveKernelDataplane,
   resolveCragKernelVersion,
   resolveOfficialCcInference,
+  resolveSlotClaude,
   resolveSlotPersonaPreset,
 } from './slot-engine.mjs'
-import { profileForPreset } from '../identity/official-profiles.mjs'
 import { ensureSlotClaudeOwnership, chownSlotRuntimeFile, replaceSlotOwnedFile } from '../oauth/oauth-credentials.mjs'
 import {
   cragSlotArch,
@@ -1165,7 +1165,8 @@ export function writeWorkerFiles(vm, projectRoot, { transparent, routing, accel 
     max_event_bytes: 64 * 1024 * 1024,
     test_endpoints: testEndpoints,
     runtime_kind: runtimeKind(vm),
-    cli_version: profileForPreset(resolveSlotPersonaPreset(vm, resolvedRouting)).cliVersion,
+    // Usage / profile / refresh hops carry the version of the slot's own CLI binary.
+    cli_version: resolveSlotClaude(vm, resolvedRouting).version,
   }
   if (onEgress || local) workerConfig.egress_mode = 'transparent'
   if (testEndpoints) {

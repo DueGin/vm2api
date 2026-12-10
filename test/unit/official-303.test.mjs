@@ -4,7 +4,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { applyCrsUnofficialPersona, stripSubagentBilling } from '../../src/lib/identity/crs-persona.mjs'
+import { prepareOutboundHeaders } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { writeKernelConfig } from '../../src/lib/transport/rust-kernel-supervisor.mjs'
+import { loadVmIdentity } from '../../src/lib/identity/vm-identity.mjs'
+import { CRAG_CLAUDE_VERSION, WRAP_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
+import { writeWorkerFiles } from '../../src/lib/vm/vm-runtime.mjs'
 
 test('a literal after the billing header line keeps cc_is_subagent', () => {
   const note = '\nDocument the field cc_is_subagent=true; do not send it.'
@@ -80,21 +84,44 @@ test('official_full Environment adds only the editable extra for the current mod
   }
 })
 
-test('kernel.json cli_version follows the slot profile', () => {
+test('slot kernel, worker and outbound UA use the shipped CLI version independently of persona', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-303-cfg-'))
   const read = (vm, routing) =>
     JSON.parse(fs.readFileSync(writeKernelConfig(root, vm, { token: 't', routing }).configPath, 'utf8'))
   try {
-    assert.equal(read({ id: 'vm-01' }, { compatibility: { persona_preset: 'official_303' } }).cli_version, '2.1.321')
-    assert.equal(read({ id: 'vm-02' }, { compatibility: { persona_preset: 'official_full' } }).cli_version, '2.1.321')
-    assert.equal(read({ id: 'vm-03' }, {}).cli_version, '2.1.321')
+    // The persona preset only picks the prompt shape; it never picks the wire version.
+    for (const routing of [
+      { compatibility: { persona_preset: 'official_303' } },
+      { compatibility: { persona_preset: 'official_full' } },
+      { compatibility: { persona_preset: 'custom' } },
+      {},
+    ]) {
+      assert.equal(read({ id: 'vm-01' }, routing).cli_version, WRAP_CLAUDE_VERSION, JSON.stringify(routing))
+    }
     assert.equal(
-      read({ id: 'vm-04', persona_preset: 'official_303' }, { compatibility: { persona_preset: 'zero' } }).cli_version,
-      '2.1.321',
+      read({ id: 'vm-02', persona_preset: 'official_303' }, { compatibility: { persona_preset: 'zero' } }).cli_version,
+      WRAP_CLAUDE_VERSION,
     )
     const slot = read({ id: 'vm-05', persona_preset: 'official_303' }, {})
     assert.equal(slot.persona_preset, 'official_full')
     assert.equal(slot.system_layout, 'official_full')
+    for (const dataplane of ['wrap', 'cc', 'crag']) {
+      const vm = { id: `vm-06-${dataplane}`, dataplane, persona_preset: 'custom' }
+      const routing = { compatibility: { cc_entrypoint: 'sdk-cli' } }
+      const kernel = read(vm, routing)
+      const worker = JSON.parse(
+        fs.readFileSync(writeWorkerFiles(vm, root, { routing, transparent: true }).config, 'utf8'),
+      )
+      const identity = loadVmIdentity({ vm, homeDir: path.join(root, `test-home-${dataplane}`) })
+      const headers = prepareOutboundHeaders({}, '', identity, 'claude-opus-5-5', { routing })
+      const version = dataplane === 'crag' ? CRAG_CLAUDE_VERSION : WRAP_CLAUDE_VERSION
+      assert.equal(worker.cli_version, version)
+      assert.equal(identity.cliVersion, version)
+      assert.equal(headers['user-agent'], `claude-cli/${version} (external, sdk-cli)`)
+      // CRAG renders its own billing header and UA inside the kernel; an empty pin keeps
+      // cli-node from overriding the manifest version the kernel reports.
+      assert.equal(kernel.cli_version, dataplane === 'crag' ? '' : version)
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

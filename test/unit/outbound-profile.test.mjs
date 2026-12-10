@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { buildOutboundProfile } from '../../src/lib/admin/outbound-profile.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import { personaPreviewVars, personaTemplateVars } from '../../src/lib/identity/crs-persona.mjs'
+import { WRAP_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
 
 test('outbound reference follows 303 official presets and legacy presets', () => {
   for (const routing of [
@@ -13,14 +14,26 @@ test('outbound reference follows 303 official presets and legacy presets', () =>
     {},
   ]) {
     const profile = buildOutboundProfile(routing)
-    assert.equal(profile.cli_version, '2.1.321', JSON.stringify(routing))
-    assert.match(profile.user_agent, /^claude-cli\/2\.1\.321 \(external, cli\)$/)
+    assert.equal(profile.cli_version, WRAP_CLAUDE_VERSION, JSON.stringify(routing))
+    assert.match(
+      profile.user_agent,
+      new RegExp(`^claude-cli/${WRAP_CLAUDE_VERSION.replaceAll('.', '\\.')} \\(external, cli\\)$`),
+    )
   }
   const legacy = buildOutboundProfile({
     compatibility: { persona_preset: 'zero' },
   })
-  assert.equal(legacy.cli_version, '2.1.321')
-  assert.match(legacy.user_agent, /^claude-cli\/2\.1\.321 \(external, cli\)$/)
+  assert.equal(legacy.cli_version, WRAP_CLAUDE_VERSION)
+  assert.match(
+    legacy.user_agent,
+    new RegExp(`^claude-cli/${WRAP_CLAUDE_VERSION.replaceAll('.', '\\.')} \\(external, cli\\)$`),
+  )
+  // The panel shows the version the slot binary reports, whatever the persona preset.
+  for (const preset of ['custom', 'zero', 'official_full']) {
+    const profile = buildOutboundProfile({ compatibility: { persona_preset: preset } })
+    assert.equal(profile.cli_version, WRAP_CLAUDE_VERSION, preset)
+    assert.equal(profile.user_agent, `claude-cli/${WRAP_CLAUDE_VERSION} (external, cli)`, preset)
+  }
   assert.match(
     buildOutboundProfile({ compatibility: { persona_preset: 'official_303' } }).anthropic_beta,
     /oauth-2025-04-20/,

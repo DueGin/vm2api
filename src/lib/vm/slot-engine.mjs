@@ -52,6 +52,10 @@ export const CRAG_CLAUDE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/
 export const CRAG_CLAUDE_DIR_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)$/
 export const CRAG_CLAUDE_PATH_RE = /^claude-code-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\/claude$/
 export const CRAG_CLAUDE_VERSION = CLAUDE_CODE_SPEC_VERSION || '2.1.337'
+// The wrap / cc slot binaries (cli-node, cc-node) are built from the same pinned
+// Claude Code as the spec, so their wire version is the spec version. A persona
+// preset never picks the version: it only picks the prompt shape.
+export const WRAP_CLAUDE_VERSION = CLAUDE_CODE_SPEC_VERSION || '2.1.337'
 export const REMOTE_CRAG_CLAUDE = `${REMOTE_LIVE_DIR}/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const LOCAL_CRAG_CLAUDE = `/home/kincli/.kin/crag-v2/claude-code-${CRAG_CLAUDE_VERSION}/claude`
 export const CONTAINER_CRAG_V2_CLAUDE = LOCAL_CRAG_CLAUDE
@@ -693,6 +697,7 @@ export function resolveSlotClaude(vm, routing = {}, host = {}) {
   return {
     bin: dataplane === 'wrap' ? host.bins?.cli || slotCliNodeBin(vm) : host.bins?.cc || slotCcNodeBin(vm),
     native: false,
+    version: WRAP_CLAUDE_VERSION,
   }
 }
 

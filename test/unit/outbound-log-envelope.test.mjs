@@ -8,6 +8,7 @@ import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs
 import { ThinkingOwnerStore } from '../../src/lib/pool/thinking-owner.mjs'
 import { activateFixture, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { WRAP_CLAUDE_VERSION } from '../../src/lib/vm/slot-engine.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 let sharedThinkingTestDb = null
@@ -339,6 +340,36 @@ unixTest('debug log uses final CLI headers, hides internal events and never subs
     else process.env.KIN_KERNEL_BIN = prevKernelBin
     await kernel.close()
   }
+})
+
+unixTest('slot CLI version drives the outbound UA and the Node billing header together', async (t) => {
+  // `custom` is not a fixed-official preset, so this hop renders the billing header
+  // itself, and it is the persona whose profile still pins 2.1.296 — the UA used to
+  // say the slot binary's 2.1.337 while the billing header billed 2.1.296.
+  const fixture = await protocolKernelFixture(t, {
+    health: ordinaryHealth,
+    staleHealth: ordinaryHealth,
+    preset: 'custom',
+  })
+  const { envelope } = await fixture.send({
+    model: 'claude-haiku-4-5',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const sent = /** @type {Record<string, string>} */ (envelope.headers || {})
+  const version = String(sent['user-agent'] || '')
+    .replace(/^claude-cli\//, '')
+    .split(' ')[0]
+  assert.equal(version, WRAP_CLAUDE_VERSION, JSON.stringify(envelope.headers))
+  const billing = (Array.isArray(envelope.body.system) ? envelope.body.system : [])
+    .map((block) => String(block?.text || ''))
+    .find((text) => text.startsWith('x-anthropic-billing-header:'))
+  assert.ok(billing, JSON.stringify(envelope.body))
+  assert.match(
+    billing,
+    new RegExp(`^x-anthropic-billing-header: cc_version=${WRAP_CLAUDE_VERSION.replaceAll('.', '\\.')}\\.`),
+  )
+  assert.match(billing, /cc_entrypoint=cli;/)
 })
 
 const printCapabilities = ['prompt_append', 'prompt_replace', 'model_directive', 'caller_cwd']
