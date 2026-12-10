@@ -344,6 +344,20 @@ func (r *Refresher) request(ctx context.Context, current credential.Credential) 
 	}
 	defer response.Body.Close()
 	success := response.StatusCode >= 200 && response.StatusCode < 300
+	// The CLI asks for br as well as gzip and deflate; a coding we cannot read
+	// must be named, never parsed as JSON. On a 2xx the grant may already be spent.
+	if !IsIdentityEncoding(response.Header) {
+		encoding := ResponseEncoding(response.Header)
+		if success {
+			return credential.Credential{}, unknown(fmt.Sprintf("refresh response used unsupported content encoding %q", encoding))
+		}
+		return credential.Credential{}, &RefreshError{
+			Status:    response.StatusCode,
+			Code:      "unsupported_content_encoding",
+			Message:   fmt.Sprintf("refresh response used unsupported content encoding %q", encoding),
+			Retryable: response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500,
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
 		if success {

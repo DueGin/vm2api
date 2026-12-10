@@ -138,6 +138,9 @@ func newAnthropicOAuthHTTPClient(dial func(context.Context, string, string) (net
 		SetProxy(noProxy).
 		SetDial(dial)
 	client.GetTLSClientConfig().NextProtos = []string{"http/1.1"}
+	// These requests ask for br as the slot CLI does; decode it here, before any
+	// caller reads a body or a header.
+	kinoauth.EnableResponseDecoding(client)
 	httpClient := client.GetClient()
 	httpClient.Timeout = timeout
 	httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
@@ -383,6 +386,11 @@ func (c *Client) do(
 	response, err := c.HTTP.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("upstream transport: %w", err)
+	}
+	if !kinoauth.IsIdentityEncoding(response.Header) {
+		encoding := kinoauth.ResponseEncoding(response.Header)
+		_ = response.Body.Close()
+		return nil, &kinoauth.EncodingError{Status: response.StatusCode, Encoding: encoding}
 	}
 	return &Response{
 		Status: response.StatusCode,

@@ -441,13 +441,17 @@ func classifyError(err error) string {
 	if err == nil {
 		return ""
 	}
+	var encodingErr *kinoauth.EncodingError
+	if errors.As(err, &encodingErr) {
+		return "unsupported_content_encoding"
+	}
 	var refreshErr *kinoauth.RefreshError
 	if errors.As(err, &refreshErr) {
 		switch refreshErr.Code {
 		case "api_key_missing":
 			return "credential_required"
-		case kinoauth.CodeOutcomeUnknown:
-			return kinoauth.CodeOutcomeUnknown
+		case kinoauth.CodeOutcomeUnknown, "unsupported_content_encoding":
+			return refreshErr.Code
 		}
 		return "refresh_failed"
 	}
@@ -502,6 +506,8 @@ func errorMessage(code string) string {
 		return "OAuth refresh failed"
 	case kinoauth.CodeOutcomeUnknown:
 		return "an earlier OAuth refresh has no recorded result; re-authorize the slot"
+	case "unsupported_content_encoding":
+		return "upstream response uses unsupported content encoding"
 	case "credential_required":
 		return "credential is required"
 	case "upstream_transport_error":
