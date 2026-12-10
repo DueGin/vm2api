@@ -242,11 +242,6 @@ export function proxyGeoOf(proxy) {
   }
 }
 
-/** Observed exit IP of a row, '' when it has not been geo-checked yet. */
-export function proxyExitIp(proxy) {
-  return String(proxy?.geo_ip || '').trim()
-}
-
 export function proxyGeoV6Of(proxy) {
   if (!proxy) return null
   if (!proxy.geo_v6_checked_at && !proxy.geo_v6_ip && !proxy.geo_v6_error) return null
