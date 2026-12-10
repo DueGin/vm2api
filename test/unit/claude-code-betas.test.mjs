@@ -15,8 +15,10 @@ import {
   setupTokenBetaHeader,
   ensureMimicryBetas,
   ensureOauthBeta,
+  filterBetasForSlotCli,
   withRequestProtocolBetas,
 } from '../../src/lib/protocol/claude-code-betas.mjs'
+import { CLAUDE_CODE_SPEC_VERSION } from '../../src/lib/protocol/claude-code-spec.mjs'
 
 test('defaultOfficialBetaHeader keeps the short header on legacy haiku only', () => {
   assert.equal(defaultOfficialBetaHeader('claude-haiku-4-5'), HAIKU_BETA_HEADER)
@@ -266,5 +268,100 @@ test('the advisor tool and a replayed advisor result both append advisor-tool', 
     { messages: [{ role: 'user', content: 'advisor' }] },
   ]) {
     assert.ok(!withRequestProtocolBetas(['caller-beta'], body).includes(beta))
+  }
+})
+
+test('filterBetasForSlotCli keeps only what the pinned CLI can send', () => {
+  const caller = [
+    BETA_CLAUDE_CODE,
+    BETA_OAUTH,
+    BETA_INTERLEAVED,
+    BETA_CONTEXT_MANAGEMENT,
+    'inline-tools-2026-09-15',
+    'advisor-tool-2026-03-01',
+    'cli-internal-2026-02-09',
+    'bedrock-2023-05-31',
+    'vertex-2023-10-16',
+    'inline-tools-2027-01-01',
+  ].join(',')
+  const kept = filterBetasForSlotCli(caller, CLAUDE_CODE_SPEC_VERSION).split(',')
+  assert.deepEqual(kept, [
+    BETA_CLAUDE_CODE,
+    BETA_OAUTH,
+    BETA_INTERLEAVED,
+    BETA_CONTEXT_MANAGEMENT,
+    'inline-tools-2026-09-15',
+    'advisor-tool-2026-03-01',
+  ])
+  // A `2.1.337.946`-style build suffix resolves to the same pinned set.
+  assert.equal(filterBetasForSlotCli(caller, `${CLAUDE_CODE_SPEC_VERSION}.946`), kept.join(','))
+  assert.equal(filterBetasForSlotCli(''), '')
+  assert.equal(filterBetasForSlotCli(undefined), '')
+  // Order and duplicates stay the caller's; the filter only removes.
+  assert.equal(
+    filterBetasForSlotCli(`${BETA_OAUTH},${BETA_OAUTH}`, CLAUDE_CODE_SPEC_VERSION),
+    `${BETA_OAUTH},${BETA_OAUTH}`,
+  )
+  // No captured set for this version: pass the tokens through untouched.
+  assert.equal(filterBetasForSlotCli(caller, '2.1.296'), caller)
+  assert.equal(filterBetasForSlotCli(caller, ''), caller)
+})
+
+test('the pinned beta set cannot strand a token the body requires', () => {
+  // One body per gate: every token `withRequestProtocolBetas` appends must also be
+  // a token the pinned CLI sends, or the filter would strip a declaration the body needs.
+  const bodies = [
+    { model: 'claude-opus-5-5' },
+    { model: 'claude-sonnet-5-5', thread: { type: 'continue' } },
+    { model: 'claude-opus-5-5', output_config: { effort: 'high' } },
+    { model: 'claude-opus-5-5', thinking: { type: 'adaptive', display: 'updates', block_binding: 'x' } },
+    { model: 'claude-opus-5-5', safeguards: [{ type: 'harmful_content' }] },
+    { model: 'claude-opus-5-5', output_config: { format: { type: 'json' }, task_budget: { max_tokens: 10 } } },
+    {
+      model: 'claude-opus-5-5',
+      context_management: { edits: [{ type: 'compact_20260904' }] },
+      speed: 'fast',
+      request_tags: { team: 'a' },
+      mcp_servers: [{ name: 'db' }],
+      fallbacks: 'default',
+      cache_control: { evict_on_complete: true },
+    },
+    {
+      model: 'claude-opus-5-5',
+      tools: [
+        { name: 'Bash', strict: true, input_schema: {} },
+        { name: 'search', type: 'tool_search_tool_2025_10_19' },
+        { name: 'advisor', type: 'advisor_20260301', model: 'claude-opus-5-5' },
+        { name: 'slow', defer_loading: true, input_schema: {} },
+      ],
+      cache_control: { scope: 'global', ttl: '1h' },
+      diagnostics: {},
+      fallback_credit_token: 'tok',
+    },
+    {
+      model: 'claude-opus-5-5',
+      messages: [
+        {
+          role: 'assistant',
+          clear_at: 1,
+          output_config: { effort: 'high', format: { type: 'json' }, task_budget: { max_tokens: 1 } },
+          content: [
+            { type: 'tool_addition', tool: { type: 'tool_definition', name: 'x', input_schema: {} } },
+            { type: 'advisor_tool_result', content: [] },
+            { type: 'compaction', content: [] },
+            { type: 'mcp_tool_use', name: 'db', input: {} },
+          ],
+        },
+      ],
+    },
+  ]
+  for (const body of bodies) {
+    for (const token of withRequestProtocolBetas([], body)) {
+      assert.equal(
+        filterBetasForSlotCli(token, CLAUDE_CODE_SPEC_VERSION),
+        token,
+        `${token} is body-gated but missing from the pinned capture`,
+      )
+    }
   }
 })

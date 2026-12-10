@@ -1,8 +1,9 @@
 import { applyBetaPolicyToHeader, shouldPassContext1mByPolicy } from '../protocol/model-policy.mjs'
 import { CONTEXT_1M_BETA, hasClaudeCode1mSuffix } from '../protocol/context-1m.mjs'
 import { atomicWriteJson } from '../vm/vm-file.mjs'
-import { OFFICIAL_CLAUDE_CLI_UA, OFFICIAL_STAINLESS } from './vm-identity.mjs'
+import { OFFICIAL_CLAUDE_CLI_UA, OFFICIAL_CLI_VERSION, OFFICIAL_STAINLESS } from './vm-identity.mjs'
 import { isOfficialClaudeUa } from './official-claude-ua.mjs'
+import { filterBetasForSlotCli } from '../protocol/claude-code-betas.mjs'
 
 export { isOfficialClaudeUa, isUnofficialClaudeEntrypointUa, CLAUDE_CLI_UA_RE } from './official-claude-ua.mjs'
 
@@ -199,6 +200,11 @@ export function acceptLanguageFromLocale(locale = '') {
   return raw.split('.')[0].replace(/_/g, '-')
 }
 
+/** `claude-cli/<version> (external, ...)` — the only place a wire version is read back. */
+function cliVersionFromUserAgent(ua = '') {
+  return /^claude-cli\/(\d+\.\d+\.\d+)\b/.exec(String(ua || '').trim())?.[1] || ''
+}
+
 function headerFile(homeDir) {
   return path.join(homeDir, '.claude', 'kin-cc-headers.json')
 }
@@ -268,9 +274,18 @@ export function loadStoredHeaders(homeDir) {
   return Object.keys(cleaned).length ? cleaned : null
 }
 
-function applyReplayBetaPolicy(headers, model = '', isOfficial = false, want1m = false) {
+function applyReplayBetaPolicy(headers, model = '', isOfficial = false, want1m = false, cliVersion = '') {
   if (!headers || typeof headers !== 'object') return headers
-  const beta = headers['anthropic-beta'] || ''
+  const original = headers['anthropic-beta'] || ''
+  // Official passthrough replays the caller's token set, which may come from a
+  // newer build than this slot runs. Keep only what its CLI can send so the beta
+  // header and the UA describe the same install.
+  const beta = isOfficial
+    ? filterBetasForSlotCli(
+        original,
+        cliVersion || cliVersionFromUserAgent(headers['user-agent']) || OFFICIAL_CLI_VERSION,
+      )
+    : original
   const optIn1m = want1m === true || hasClaudeCode1mSuffix(model)
   let cleaned
   try {
@@ -279,7 +294,7 @@ function applyReplayBetaPolicy(headers, model = '', isOfficial = false, want1m =
     const drop1m = (!isOfficial && !optIn1m) || !shouldPassContext1mByPolicy(model)
     cleaned = drop1m ? stripBetaTokens(beta) : beta
   }
-  if (cleaned === beta) return headers
+  if (cleaned === original) return headers
   const next = { ...headers }
   if (cleaned) next['anthropic-beta'] = cleaned
   else delete next['anthropic-beta']
@@ -323,6 +338,7 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
   const stored = loadStoredHeaders(homeDir) || {}
   const device = slotDeviceHeaders(identity)
   const want1m = opts.want1m === true || hasClaudeCode1mSuffix(model)
+  const cliVersion = identity.cliVersion || ''
   if (official) {
     const protocol = protocolHeadersOnly(incoming)
     const base = {
@@ -332,7 +348,7 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
       ...device,
       ...conditionalHeaders(incoming),
     }
-    return applyReplayBetaPolicy(base, model, true, want1m)
+    return applyReplayBetaPolicy(base, model, true, want1m, cliVersion)
   }
   // Unofficial (including bare spoofed claude-cli UA): ignore inbound protocol / UA / conditional headers,
   // but preserve sanitized subagent parent correlation headers when present.
@@ -343,7 +359,7 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
     ...fallbackSubagentHeaders(incoming),
     'anthropic-dangerous-direct-browser-access': 'true',
   }
-  return applyReplayBetaPolicy(base, model, false, want1m)
+  return applyReplayBetaPolicy(base, model, false, want1m, cliVersion)
 }
 
 /**

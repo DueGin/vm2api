@@ -8,7 +8,12 @@
  *   unofficial / mimic     → FullClaudeCodeMimicryBetas (Haiku: HAIKU_BETA_HEADER), never context-1m
  */
 import { isEmptyEffortValue } from './log-fields.mjs'
-import { SPEC_DEFAULT_BETAS, SPEC_MODEL_GROUPS } from './claude-code-spec.mjs'
+import {
+  CLAUDE_CODE_SPEC_VERSION,
+  SPEC_DEFAULT_BETAS,
+  SPEC_KNOWN_BETAS,
+  SPEC_MODEL_GROUPS,
+} from './claude-code-spec.mjs'
 
 export const BETA_OAUTH = 'oauth-2025-04-20'
 export const BETA_CLAUDE_CODE = 'claude-code-20250219'
@@ -197,6 +202,40 @@ export function withRequestProtocolBetas(tokens = [], body = {}) {
 }
 
 export const HAIKU_BETA_HEADER = SPEC_DEFAULT_BETAS.haikuLegacy.join(',')
+
+/**
+ * Every beta token the pinned slot CLI can send, keyed by wire version.
+ *
+ * Official passthrough forwards the caller's `anthropic-beta`, so a caller
+ * running a newer Claude Code hands over tokens this slot's binary never puts
+ * on the wire (`inline-tools-*` from 2.1.317 under a 2.1.303 UA), plus
+ * employee / third-party cloud tokens (`cli-internal-*`, `bedrock-*`,
+ * `vertex-*`). The pinned set is the capture-verified spec
+ * (`claude-code-spec.json: wire_defaults.known_betas`, extracted from the
+ * pinned ELF), so a spec sync moves this table with the binary.
+ *
+ * Field-gated tokens are in the set too: `withRequestProtocolBetas` re-adds
+ * whatever the body needs after this filter anyway, and dropping one here also
+ * drops the body field that requires it (`enforceSpecAtomicBetaPairing`).
+ */
+const SLOT_CLI_BETAS = new Map([[CLAUDE_CODE_SPEC_VERSION, SPEC_KNOWN_BETAS]])
+
+/**
+ * Drop the tokens the slot's pinned CLI cannot send. Only tokens are removed,
+ * never added, and a version with no captured set passes through untouched —
+ * absence of evidence is not evidence that the binary cannot send them.
+ */
+export function filterBetasForSlotCli(header = '', version = '') {
+  const raw = String(header || '')
+  const key = /^(\d+\.\d+\.\d+)/.exec(String(version || '').trim())?.[1] || ''
+  const allowed = SLOT_CLI_BETAS.get(key)
+  if (!allowed) return raw
+  return raw
+    .split(',')
+    .map((token) => token.trim())
+    .filter((token) => token && allowed.has(token))
+    .join(',')
+}
 
 /** Official Claude Code default beta prefix from `src/config/claude-code-spec.json`. */
 export function fullClaudeCodeMimicryBetas() {

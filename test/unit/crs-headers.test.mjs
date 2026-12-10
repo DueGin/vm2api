@@ -625,3 +625,52 @@ test('N2: non-verified fallback propagates x-claude-code-parent-session-id (and 
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('official passthrough drops betas the slot CLI cannot send', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-betas-'))
+  const slot = loadVmIdentity({ homeDir: dir })
+  const inbound = {
+    'user-agent': 'claude-cli/2.1.339 (external, sdk-cli)',
+    'anthropic-beta':
+      'claude-code-20250219,oauth-2025-04-20,inline-tools-2026-09-15,advisor-tool-2026-03-01,cli-internal-2026-02-09,bedrock-2023-05-31,vertex-2023-10-16,inline-tools-2027-01-01,context-management-2025-06-27',
+  }
+  const headers = resolveCrsHeaders(inbound, dir, slot, 'claude-opus-5-5', { officialTraffic: true })
+  const beta = String(headers['anthropic-beta'] || '')
+  for (const kept of [
+    'claude-code-20250219',
+    'oauth-2025-04-20',
+    'inline-tools-2026-09-15',
+    'advisor-tool-2026-03-01',
+    'context-management-2025-06-27',
+  ]) {
+    assert.ok(beta.split(',').includes(kept), kept)
+  }
+  for (const dropped of [
+    'cli-internal-2026-02-09',
+    'bedrock-2023-05-31',
+    'vertex-2023-10-16',
+    'inline-tools-2027-01-01',
+  ]) {
+    assert.ok(!beta.includes(dropped), dropped)
+  }
+  // A slot whose binary version has no captured beta set keeps the caller's tokens.
+  const older = resolveCrsHeaders(inbound, dir, { ...slot, cliVersion: '2.1.296' }, 'claude-opus-5-5', {
+    officialTraffic: true,
+  })
+  assert.match(String(older['anthropic-beta'] || ''), /inline-tools-2027-01-01/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('unofficial traffic keeps its mimicry set, never the caller beta list', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-cc-betas-unofficial-'))
+  const slot = loadVmIdentity({ homeDir: dir })
+  const headers = resolveCrsHeaders(
+    { 'user-agent': 'RikkaHub/1.0', 'anthropic-beta': 'inline-tools-2027-01-01,bedrock-2023-05-31' },
+    dir,
+    slot,
+    'claude-opus-5-5',
+  )
+  assert.doesNotMatch(String(headers['anthropic-beta'] || ''), /inline-tools-2027-01-01|bedrock-2023-05-31/)
+  assert.match(String(headers['anthropic-beta'] || ''), /claude-code-20250219/)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
