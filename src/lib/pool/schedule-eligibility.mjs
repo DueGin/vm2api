@@ -8,6 +8,7 @@ import { expiresAtToMs, hasRefreshPresence } from '../oauth/oauth-credentials.mj
 import { rustKernelBusy } from '../transport/rust-kernel-client.mjs'
 import { socksProxyEndpoint } from '../vm/socks-address.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
+import { exitZoneUnreadBlocks } from '../vm/proxy-timezone.mjs'
 
 // Only a dead grant / operator disable should keep the slot out of the pool.
 // Stale access 401 (`authentication_failed_after_refresh`) is not fatal when
@@ -110,9 +111,10 @@ export function evaluateSlotGate(vm) {
   if (isCodexVm(vm)) return { ok: false, reason: 'codex_vm' }
   const blocked = proxyBlockedReason(vm?.proxy)
   if (blocked) return { ok: false, reason: blocked }
-  // A zone the exit IP contradicts is a fingerprint; until the exit's location
-  // is read the slot takes no traffic (see proxy-timezone.mjs).
-  if (vm?.exit_timezone?.status === 'unknown') return { ok: false, reason: 'exit_timezone_unknown' }
+  // A zone the exit IP contradicts is a fingerprint; a slot with no zone of its
+  // own takes no traffic until the exit's location is read. A slot that already
+  // has a zone keeps it (see proxy-timezone.mjs).
+  if (exitZoneUnreadBlocks(vm)) return { ok: false, reason: 'exit_timezone_unknown' }
   const oauthProjection = /^oauth_/.test(String(vm?.schedule_disabled_reason || ''))
   if (!isVmScheduleReady(vm, { allowMissingCredential: oauthProjection })) {
     if (!oauthProjection) return { ok: false, reason: 'vm_unschedulable' }

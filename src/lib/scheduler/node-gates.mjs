@@ -12,6 +12,7 @@
  */
 import { vmNodeDataPath } from '../cluster/placement.mjs'
 import { GATE_DRAINING, GATE_GATED, gateZone, quotaGateOf } from '../pool/quota-gate.mjs'
+import { exitZoneUnreadBlocks } from '../vm/proxy-timezone.mjs'
 import { guardLargeColdEnabled, isRequestTooLargeInBand, resolveRequestRisk } from '../pool/quota-request-risk.mjs'
 import { resolveTierPolicy } from '../pool/quota-tiers.mjs'
 import { headerHardBlocked, listQuotaFromHeaders } from '../pool/quota-window.mjs'
@@ -102,7 +103,7 @@ export function claudeLargeColdQuotaGate({
  * alike: the zone it would report may contradict the exit IP (proxy-timezone.mjs).
  */
 export function exitTimezoneGate(vm) {
-  return vm?.exit_timezone?.status === 'unknown' ? 'exit_timezone_unknown' : null
+  return exitZoneUnreadBlocks(vm) ? 'exit_timezone_unknown' : null
 }
 
 /**

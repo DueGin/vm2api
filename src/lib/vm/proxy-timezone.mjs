@@ -25,6 +25,19 @@ import { getVm, patchVmRecord, persistVmTimezone } from './vm-registry.mjs'
 /** Reason the slot gate reports while the exit's location is unread. */
 export const EXIT_TIMEZONE_UNKNOWN = 'exit_timezone_unknown'
 
+/**
+ * Operator policy: an unread exit only grounds a slot that has no zone of its
+ * own.
+ *
+ * A slot that already carries a zone keeps using it while the exit cannot be
+ * read — the alternative is dropping an otherwise healthy slot out of the pool
+ * for as long as the lookup fails. The verdict stays `unknown`, so the panel
+ * still shows the exit as unread and the next successful read re-aligns it.
+ */
+export function exitZoneUnreadBlocks(vm) {
+  return vm?.exit_timezone?.status === 'unknown' && !validTimezone(vm?.timezone)
+}
+
 /** Not a failure to read the exit: the operator decided the zone. */
 const OPERATOR_REASONS = Object.freeze({
   timezone_pinned: 'pinned',

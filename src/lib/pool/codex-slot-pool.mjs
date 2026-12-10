@@ -6,6 +6,7 @@
  * session serialization are delegated solely to Rust `kin-scheduler`.
  */
 import { isCodexVm } from '../vm/vm-kind.mjs'
+import { exitZoneUnreadBlocks } from '../vm/proxy-timezone.mjs'
 import {
   extraToCodexSnapshot,
   extractCodexWindows,
@@ -125,8 +126,9 @@ function parkUntil(vm, now) {
 export function isCodexSlotReady(vm, now = Date.now()) {
   if (!vm || !isCodexVm(vm)) return false
   if (proxyBlockedReason(vm.proxy)) return false
-  // Same rule as Claude slots: no traffic while the exit's zone is unread.
-  if (vm.exit_timezone?.status === 'unknown') return false
+  // Same rule as Claude slots: an unread exit grounds a slot with no zone of
+  // its own, not one that already has a zone to report.
+  if (exitZoneUnreadBlocks(vm)) return false
   if (vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)) return false
   if (!vm.has_token) return false
   const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)

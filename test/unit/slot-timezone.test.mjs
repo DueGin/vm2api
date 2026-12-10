@@ -76,7 +76,7 @@ test('a zone read from the exit is applied and recorded as aligned', async (t) =
   assert.notEqual(evaluateSlotGate(vm).reason, 'exit_timezone_unknown')
 })
 
-test('an unreadable exit keeps the slot out of the pool instead of keeping the old zone', async (t) => {
+test('an unreadable exit leaves a slot on its own zone, and only grounds one without', async (t) => {
   const { root, pool, proxyId } = await setup(t, { geo: [{ ok: false, error: 'geo_timeout' }] })
   // Rebound onto a new exit whose location could not be read.
   writeVm(root, slot(proxyId))
@@ -85,7 +85,15 @@ test('an unreadable exit keeps the slot out of the pool instead of keeping the o
   const vm = getVm(root, 'vm-01')
   assert.equal(vm.exit_timezone.status, 'unknown')
   assert.equal(vm.exit_timezone.proxy_id, proxyId)
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'exit_timezone_unknown' })
+  // The verdict is recorded, but a slot with a zone of its own keeps taking
+  // traffic on it instead of dropping out of the pool.
+  assert.equal(vm.timezone, 'America/Los_Angeles')
+  assert.notEqual(evaluateSlotGate(vm).reason, 'exit_timezone_unknown')
+  // A slot with no zone at all is still grounded.
+  assert.deepEqual(evaluateSlotGate({ ...vm, timezone: '', timezone_source: null }), {
+    ok: false,
+    reason: 'exit_timezone_unknown',
+  })
   assert.equal(stateOfReason('exit_timezone_unknown').text, '出口时区未知')
 
   // A later successful lookup clears it.
@@ -116,7 +124,7 @@ test('scheduled geo failure keeps an aligned slot eligible and records the error
   assert.notEqual(evaluateSlotGate(vm).reason, 'exit_timezone_unknown')
 })
 
-test('geo transport failure after the exit IP has changed gates the slot', async (t) => {
+test('a moved exit that cannot be read is recorded and the slot keeps its last zone', async (t) => {
   const { root, pool, proxyId } = await setup(t, {
     geo: [TOKYO, { ok: false, error: 'geo_transport_error:timeout' }],
   })
@@ -128,7 +136,10 @@ test('geo transport failure after the exit IP has changed gates the slot', async
   const vm = getVm(root, 'vm-01')
   assert.equal(vm.exit_timezone.status, 'unknown')
   assert.equal(vm.exit_timezone.exit_ip, '198.51.100.9')
-  assert.deepEqual(evaluateSlotGate(vm), { ok: false, reason: 'exit_timezone_unknown' })
+  // Operator call: availability over strict alignment. The panel still shows the
+  // exit as unread; the next successful read re-aligns the slot.
+  assert.equal(vm.timezone, 'Asia/Tokyo')
+  assert.notEqual(evaluateSlotGate(vm).reason, 'exit_timezone_unknown')
 })
 
 test('a hand-set zone is the operator call and lifts the unknown verdict', async (t) => {
@@ -248,6 +259,7 @@ test('GPT slots follow the same rule', () => {
   }
   assert.equal(isCodexSlotReady(gpt), true)
   assert.equal(isCodexSlotReady({ ...gpt, exit_timezone: { status: 'unknown' } }), false)
+  assert.equal(isCodexSlotReady({ ...gpt, timezone: 'Asia/Tokyo', exit_timezone: { status: 'unknown' } }), true)
   assert.equal(isCodexSlotReady({ ...gpt, exit_timezone: { status: 'aligned' } }), true)
 })
 
