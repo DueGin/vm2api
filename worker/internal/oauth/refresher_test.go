@@ -178,8 +178,8 @@ func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotUA != "axios/1.15.2" {
-		t.Fatalf("User-Agent = %q, want axios/1.15.2", gotUA)
+	if gotUA != "axios/1.15.0" {
+		t.Fatalf("User-Agent = %q, want axios/1.15.0", gotUA)
 	}
 	if !result.Refreshed || result.Credential.AccessToken != "access-new" || result.Credential.Email != "" {
 		t.Fatalf("unexpected refresh result: %#v", result)
@@ -374,13 +374,13 @@ func TestRefreshSendsCLIWireShape(t *testing.T) {
 	want := wireHead(
 		"POST /v1/oauth/token HTTP/1.1",
 		"Accept: application/json, text/plain, */*",
-		"Content-Type: application/json",
-		"User-Agent: axios/1.15.2",
-		"Content-Length: 231",
 		"Accept-Encoding: gzip, compress, deflate, br",
-		"Host: "+host,
+		"Content-Type: application/json",
+		"User-Agent: axios/1.15.0",
 		"Connection: keep-alive",
-	) + `{"grant_type":"refresh_token","refresh_token":"sk-ant-ort01-fixture","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"}`
+		"Host: "+host,
+		"Content-Length: 218",
+	) + `{"grant_type":"refresh_token","refresh_token":"sk-ant-ort01-fixture","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"}`
 	if raw != want {
 		t.Fatalf("refresh wire:\n%s\nwant:\n%s", raw, want)
 	}

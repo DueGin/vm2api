@@ -72,9 +72,8 @@ func wireHead(lines ...string) string {
 	return strings.Join(lines, "\r\n") + "\r\n\r\n"
 }
 
-// The captured refresh head from claude-code 2.1.337's axios shim. Content-Length
-// sits between User-Agent and Accept-Encoding, and there is no beta and no
-// anthropic-version.
+// The captured refresh head from claude-code 2.1.337: plain axios, so the UA is
+// axios's own, there is no beta or Authorization, and Content-Length comes last.
 func TestRefreshWireMatchesCapturedCLI(t *testing.T) {
 	body, err := marshalCLIJSON(refreshRequestBody{
 		GrantType:    "refresh_token",
@@ -100,12 +99,12 @@ func TestRefreshWireMatchesCapturedCLI(t *testing.T) {
 	want := wireHead(
 		"POST /v1/oauth/token HTTP/1.1",
 		"Accept: application/json, text/plain, */*",
-		"Content-Type: application/json",
-		"User-Agent: axios/1.15.2",
-		"Content-Length: 231",
 		"Accept-Encoding: gzip, compress, deflate, br",
-		"Host: "+host,
+		"Content-Type: application/json",
+		"User-Agent: axios/1.15.0",
 		"Connection: keep-alive",
+		"Host: "+host,
+		"Content-Length: 218",
 	) + string(body)
 	if raw != want {
 		t.Fatalf("refresh wire:\n%s\nwant:\n%s", raw, want)
@@ -119,7 +118,7 @@ func TestUsageWireMatchesCapturedCLI(t *testing.T) {
 			return err
 		}
 		ApplyCLIWireHeaders(request, OrderRead,
-			CLIHeader{"User-Agent", "claude-cli/2.1.337 (external, cli)"},
+			CLIHeader{"User-Agent", "claude-code/2.1.337"},
 			CLIHeader{"anthropic-beta", CLIOAuthBeta},
 			CLIHeader{"Authorization", "Bearer sk-ant-oat01-fixture"},
 		)
@@ -132,13 +131,13 @@ func TestUsageWireMatchesCapturedCLI(t *testing.T) {
 	want := wireHead(
 		"GET /api/oauth/usage HTTP/1.1",
 		"Accept: application/json, text/plain, */*",
-		"Content-Type: application/json",
-		"User-Agent: claude-cli/2.1.337 (external, cli)",
-		"Authorization: Bearer sk-ant-oat01-fixture",
-		"anthropic-beta: oauth-2025-04-20",
 		"Accept-Encoding: gzip, compress, deflate, br",
-		"Host: "+host,
+		"Authorization: Bearer sk-ant-oat01-fixture",
+		"Content-Type: application/json",
+		"User-Agent: claude-code/2.1.337",
+		"anthropic-beta: oauth-2025-04-20",
 		"Connection: keep-alive",
+		"Host: "+host,
 	)
 	if raw != want {
 		t.Fatalf("usage wire:\n%s\nwant:\n%s", raw, want)
@@ -152,8 +151,7 @@ func TestProfileWireMatchesCapturedCLI(t *testing.T) {
 			return err
 		}
 		ApplyCLIWireHeaders(request, OrderRead,
-			CLIHeader{"User-Agent", "claude-code/2.1.337"},
-			CLIHeader{"Cache-Control", "no-cache"},
+			CLIHeader{"User-Agent", CLIAxiosUserAgent},
 			CLIHeader{"Authorization", "Bearer sk-ant-oat01-fixture"},
 		)
 		response, err := client.Do(request)
@@ -165,13 +163,12 @@ func TestProfileWireMatchesCapturedCLI(t *testing.T) {
 	want := wireHead(
 		"GET /api/oauth/profile HTTP/1.1",
 		"Accept: application/json, text/plain, */*",
-		"Content-Type: application/json",
-		"User-Agent: claude-code/2.1.337",
-		"Authorization: Bearer sk-ant-oat01-fixture",
-		"Cache-Control: no-cache",
 		"Accept-Encoding: gzip, compress, deflate, br",
-		"Host: "+host,
+		"Authorization: Bearer sk-ant-oat01-fixture",
+		"Content-Type: application/json",
+		"User-Agent: axios/1.15.0",
 		"Connection: keep-alive",
+		"Host: "+host,
 	)
 	if raw != want {
 		t.Fatalf("profile wire:\n%s\nwant:\n%s", raw, want)
@@ -179,7 +176,7 @@ func TestProfileWireMatchesCapturedCLI(t *testing.T) {
 }
 
 func TestRefreshScopeMatchesCLI(t *testing.T) {
-	defaults := "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins"
+	defaults := "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
 	cases := []struct {
 		name   string
 		scopes []string
@@ -187,8 +184,7 @@ func TestRefreshScopeMatchesCLI(t *testing.T) {
 	}{
 		{"subscriber", []string{"user:inference"}, defaults},
 		{"no recorded scopes", nil, defaults},
-		{"subscriber with projects", []string{"user:inference", "user:projects:read"}, defaults + " user:projects:read"},
-		{"subscriber with privacy", []string{"user:inference", "user:privacy_consents:write"}, defaults + " user:privacy_consents:write"},
+		{"subscriber with extra scopes still asks for the default set", []string{"user:inference", "user:projects:read", "user:plugins"}, defaults},
 		{"non-subscriber keeps its own", []string{"user:sessions:claude_code"}, "user:sessions:claude_code"},
 	}
 	for _, testCase := range cases {

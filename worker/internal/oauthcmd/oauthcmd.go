@@ -139,30 +139,31 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 	var response *upstream.Response
 	switch op {
 	case "usage":
-		response, err = client.CLIRequest(ctx, http.MethodGet, "/api/oauth/usage", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg))...)
+		// usage.ts: axios GET with Content-Type, UA getClaudeCodeUserAgent()
+		// (claude-code/<v>) and the OAuth auth headers, beta included.
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/api/oauth/usage", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg, claudeCodeUserAgent(cfg)))...)
 	case "profile":
-		// The CLI reads the profile with the claude-code UA and a no-cache read;
-		// it sends no OAuth beta here.
+		// getOauthProfileFromOauthToken: axios GET with only Authorization and
+		// Content-Type, so the UA is axios's own and there is no beta.
 		response, err = client.CLIRequest(ctx, http.MethodGet, "/api/oauth/profile", nil, kinoauth.OrderRead,
-			kinoauth.CLIHeader{Name: "User-Agent", Value: claudeCodeUserAgent(cfg)},
-			kinoauth.CLIHeader{Name: "Cache-Control", Value: "no-cache"},
+			kinoauth.CLIHeader{Name: "User-Agent", Value: kinoauth.CLIAxiosUserAgent},
 		)
 	case "models":
-		response, err = client.CLIRequest(ctx, http.MethodGet, "/v1/models?limit=1000", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg))...)
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/v1/models?limit=1000", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg, claudeCliUserAgent(cfg)))...)
 	case "count-tokens":
 		var input countTokensInput
 		if err = decodeCountTokens(stdin, &input); err == nil {
 			headers = mergeHeaders(headers, input.Headers)
-			headers["user-agent"] = cliUserAgent(cfg)
+			headers["user-agent"] = cliUserAgent(cfg, claudeCliUserAgent(cfg))
 			response, err = client.CountTokens(ctx, input.Body, headers)
 		} else {
 			return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", "invalid count-tokens input"), 2)
 		}
 	case "reset-status":
-		// cedar_ember hides grants unless the caller is the external CLI surface.
-		// The CLI's usage read for reset eligibility carries the claude-cli UA and
-		// the OAuth beta; it sends no x-app.
-		response, err = client.CLIRequest(ctx, http.MethodGet, claudeResetUsagePath, nil, kinoauth.OrderRead, cliReadHeaders(claudeCliUserAgent(cfg))...)
+		// cedar_ember hides grants unless the caller is the external CLI surface;
+		// a claude-code/<ver> UA answers ineligible_reason=surface. Present the
+		// external CLI UA with the SDK's x-app header, as the CLI's own requests do.
+		response, err = client.CLIRequest(ctx, http.MethodGet, claudeResetUsagePath, nil, kinoauth.OrderRead, cliResetHeaders(cfg)...)
 	case "reset-redeem":
 		var redeemInput resetRedeemInput
 		if err = decodeResetRedeem(stdin, &redeemInput); err != nil {
@@ -182,7 +183,7 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 		if marshalErr != nil {
 			return writeAndReturn(stdout, errorEnvelope(0, "invalid_arguments", "invalid reset redeem request"), 2)
 		}
-		response, err = client.CLIRequest(ctx, http.MethodPost, target, payload, kinoauth.OrderWrite, cliReadHeaders(claudeCliUserAgent(cfg))...)
+		response, err = client.CLIRequest(ctx, http.MethodPost, target, payload, kinoauth.OrderWrite, cliResetHeaders(cfg)...)
 	}
 	if err != nil {
 		code := classifyError(err)
@@ -247,13 +248,15 @@ func cliVersion(cfg config.Config) string {
 	return defaultCLIVersion
 }
 
-// cliUserAgent is the UA the CLI's own OAuth client sends on probe reads
-// (usage, models). The panel may still override it with oauth_user_agent.
-func cliUserAgent(cfg config.Config) string {
+// cliUserAgent applies the panel's oauth_user_agent override when one is set;
+// otherwise it returns the UA the CLI's own client sends for that read. The
+// usage read is axios with getClaudeCodeUserAgent(); the SDK-shaped reads
+// (models, count-tokens) present the external CLI entrypoint.
+func cliUserAgent(cfg config.Config, fallback string) string {
 	if value := strings.TrimSpace(cfg.OAuthUserAgent); value != "" {
 		return value
 	}
-	return claudeCliUserAgent(cfg)
+	return fallback
 }
 
 // claudeCliUserAgent always presents the slot CLI. The reset surface answers
@@ -263,7 +266,8 @@ func claudeCliUserAgent(cfg config.Config) string {
 	return "claude-cli/" + cliVersion(cfg) + " (external, cli)"
 }
 
-// claudeCodeUserAgent is the UA the CLI sends on the OAuth profile read.
+// claudeCodeUserAgent is getClaudeCodeUserAgent(): `claude-code/<version>`. The
+// usage read sends it explicitly; the profile read keeps axios's own UA.
 func claudeCodeUserAgent(cfg config.Config) string {
 	return "claude-code/" + cliVersion(cfg)
 }
@@ -275,6 +279,12 @@ func cliReadHeaders(userAgent string) []kinoauth.CLIHeader {
 		{Name: "User-Agent", Value: userAgent},
 		{Name: "anthropic-beta", Value: kinoauth.CLIOAuthBeta},
 	}
+}
+
+// cliResetHeaders is cliReadHeaders plus the SDK-shaped x-app the CLI adds to
+// its own requests; the reset surface expects the external CLI entrypoint.
+func cliResetHeaders(cfg config.Config) []kinoauth.CLIHeader {
+	return append(cliReadHeaders(claudeCliUserAgent(cfg)), kinoauth.CLIHeader{Name: "x-app", Value: "cli"})
 }
 
 // cliResetRedeemBody keeps the CLI's JSON key order (program, grant_id, request_id).

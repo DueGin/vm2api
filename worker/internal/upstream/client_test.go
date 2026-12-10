@@ -577,7 +577,7 @@ func TestCLIRequestSendsCapturedShape(t *testing.T) {
 	}()
 	client := cliTestClient(t, req.C().GetClient(), "http://"+listener.Addr().String())
 	response, err := client.CLIRequest(context.Background(), http.MethodGet, "/api/oauth/usage", nil, kinoauth.OrderRead,
-		kinoauth.CLIHeader{Name: "User-Agent", Value: "claude-cli/2.1.337 (external, cli)"},
+		kinoauth.CLIHeader{Name: "User-Agent", Value: "claude-code/2.1.337"},
 		kinoauth.CLIHeader{Name: "anthropic-beta", Value: kinoauth.CLIOAuthBeta},
 	)
 	if err != nil {
@@ -587,13 +587,13 @@ func TestCLIRequestSendsCapturedShape(t *testing.T) {
 	want := strings.Join([]string{
 		"GET /api/oauth/usage HTTP/1.1",
 		"Accept: application/json, text/plain, */*",
-		"Content-Type: application/json",
-		"User-Agent: claude-cli/2.1.337 (external, cli)",
-		"Authorization: Bearer access-fixture",
-		"anthropic-beta: oauth-2025-04-20",
 		"Accept-Encoding: gzip, compress, deflate, br",
-		"Host: " + listener.Addr().String(),
+		"Authorization: Bearer access-fixture",
+		"Content-Type: application/json",
+		"User-Agent: claude-code/2.1.337",
+		"anthropic-beta: oauth-2025-04-20",
 		"Connection: keep-alive",
+		"Host: " + listener.Addr().String(),
 	}, "\r\n") + "\r\n\r\n"
 	if got := <-raw; got != want {
 		t.Fatalf("wire:\n%s\nwant:\n%s", got, want)

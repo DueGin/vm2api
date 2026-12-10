@@ -194,8 +194,8 @@ func TestResetStatusRequestsCedarEmber(t *testing.T) {
 	if code := Run([]string{"reset-status", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
 		t.Fatalf("exit code = %d, output = %s", code, output.String())
 	}
-	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "" {
-		t.Fatalf("path=%q beta=%q app=%q (the CLI's own reset read sends no x-app)", gotPath, gotBeta, gotApp)
+	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "cli" {
+		t.Fatalf("path=%q beta=%q app=%q (the reset surface expects the external CLI)", gotPath, gotBeta, gotApp)
 	}
 	if gotUA != "claude-cli/2.1.337 (external, cli)" {
 		t.Fatalf("user-agent=%q", gotUA)
@@ -513,7 +513,7 @@ func TestUsageSendsCapturedCLIHeaders(t *testing.T) {
 	if gotPath != "/api/oauth/usage" {
 		t.Fatalf("path = %q", gotPath)
 	}
-	if got.Get("User-Agent") != "claude-cli/2.1.337 (external, cli)" {
+	if got.Get("User-Agent") != "claude-code/2.1.337" {
 		t.Fatalf("user-agent = %q", got.Get("User-Agent"))
 	}
 	if got.Get("anthropic-beta") != "oauth-2025-04-20" {
@@ -535,19 +535,19 @@ func TestProfileSendsCapturedCLIHeaders(t *testing.T) {
 		_, _ = writer.Write([]byte(`{"email":"user@example.com"}`))
 	}))
 	defer server.Close()
-	// An operator override must not leak into the profile read: the CLI uses the
-	// claude-code UA there and sends no OAuth beta.
+	// An operator override must not leak into the profile read: the CLI reads the
+	// profile through plain axios, so the UA is axios's own and there is no beta.
 	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", map[string]string{"User-Agent": "claude-cli/2.1.293 (external, cli)"})
 	saveCredential(t, credPath, credential.Credential{AccessToken: "access-live", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
 	var output bytes.Buffer
 	if code := Run([]string{"profile", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
 		t.Fatalf("exit code = %d, output = %s", code, output.String())
 	}
-	if got.Get("User-Agent") != "claude-code/2.1.337" {
+	if got.Get("User-Agent") != "axios/1.15.0" {
 		t.Fatalf("user-agent = %q", got.Get("User-Agent"))
 	}
-	if got.Get("Cache-Control") != "no-cache" {
-		t.Fatalf("cache-control = %q", got.Get("Cache-Control"))
+	if got.Get("Cache-Control") != "" {
+		t.Fatalf("cache-control = %q, the CLI sends none", got.Get("Cache-Control"))
 	}
 	if got.Get("anthropic-beta") != "" || got.Get("X-App") != "" || got.Get("Anthropic-Version") != "" {
 		t.Fatalf("profile must send no beta, x-app or anthropic-version: %v", got)
@@ -577,7 +577,7 @@ func TestResetRedeemKeepsCLIKeyOrder(t *testing.T) {
 	if rawBody != want {
 		t.Fatalf("body = %s, want %s", rawBody, want)
 	}
-	if gotHeader.Get("X-App") != "" {
-		t.Fatalf("reset redeem must not send x-app: %v", gotHeader)
+	if gotHeader.Get("X-App") != "cli" {
+		t.Fatalf("reset redeem must send the external CLI x-app: %v", gotHeader)
 	}
 }

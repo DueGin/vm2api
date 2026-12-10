@@ -13,48 +13,53 @@ import (
 	"github.com/imroc/req/v3"
 )
 
-// The slot account's official Claude Code client (2.1.337) sends every OAuth
-// request through a small axios-shaped shim that keeps the CLI's own header
-// order on Bun's HTTP/1.1 stack. Captured on Linux from the published
-// claude-code 2.1.337 build with a fake grant, so the worker can send what the
-// account's own client sends instead of inventing headers.
+// The slot account's official Claude Code client (2.1.337 / Bun 1.3.14) sends
+// OAuth requests through its bundled axios (1.15.0) on Bun's HTTP/1.1 stack.
+// Captured on Linux from the shipped cli-node, so the worker can send what the
+// account's own client sends instead of inventing headers. Bun writes the
+// request headers in ASCII order of their names and appends Connection, Host
+// and finally Content-Length:
 //
 //	POST /v1/oauth/token
 //	Accept: application/json, text/plain, */*
-//	Content-Type: application/json
-//	User-Agent: axios/1.15.2
-//	Content-Length: 231
 //	Accept-Encoding: gzip, compress, deflate, br
-//	Host: platform.claude.com
+//	Content-Type: application/json
+//	User-Agent: axios/1.15.0
 //	Connection: keep-alive
+//	Host: platform.claude.com
+//	Content-Length: 218
 //
 //	GET /api/oauth/profile
 //	Accept: application/json, text/plain, */*
-//	Content-Type: application/json
-//	User-Agent: claude-code/2.1.337
-//	Authorization: Bearer …
-//	Cache-Control: no-cache
 //	Accept-Encoding: gzip, compress, deflate, br
-//	Host: api.anthropic.com
+//	Authorization: Bearer …
+//	Content-Type: application/json
+//	User-Agent: axios/1.15.0
 //	Connection: keep-alive
+//	Host: api.anthropic.com
 //
 //	GET /api/oauth/usage
 //	Accept: application/json, text/plain, */*
-//	Content-Type: application/json
-//	User-Agent: claude-cli/2.1.337 (external, cli)
-//	Authorization: Bearer …
-//	anthropic-beta: oauth-2025-04-20
 //	Accept-Encoding: gzip, compress, deflate, br
-//	Host: api.anthropic.com
+//	Authorization: Bearer …
+//	Content-Type: application/json
+//	User-Agent: claude-code/2.1.337
+//	anthropic-beta: oauth-2025-04-20
 //	Connection: keep-alive
+//	Host: api.anthropic.com
 //
-// The refresh carries the shim's own User-Agent because that call goes through
-// plain axios without the CLI user agent, and it never sends a beta. The beta
-// is a lower-case field name on the wire; the shim writes it that way.
+// The refresh and profile calls are plain axios (refreshOAuthToken and
+// getOauthProfileFromOauthToken set only Content-Type, and Content-Type plus
+// Authorization), so their UA is the adapter's own "axios/<bundled version>".
+// The usage call sets User-Agent: getClaudeCodeUserAgent() explicitly. The
+// beta is a lower-case field name on the wire; axios writes it as given.
+// Only configureGlobalAgents sets a claude-cli UA on axios, and the native
+// slot loop (CLAUDE_CODE_NATIVE_SLOTS) runs before that init, so these calls
+// keep the axios default.
 const (
-	// CLIAxiosUserAgent is the shim's default User-Agent (axios 1.15.2).
-	CLIAxiosUserAgent = "axios/1.15.2"
-	// CLIAccept is the shim's default Accept.
+	// CLIAxiosUserAgent is the bundled axios's own User-Agent (axios 1.15.0).
+	CLIAxiosUserAgent = "axios/1.15.0"
+	// CLIAccept is the bundled axios's default Accept.
 	CLIAccept = "application/json, text/plain, */*"
 	// CLIAcceptEncoding is Bun's node:http Accept-Encoding (brotli is built in).
 	CLIAcceptEncoding = "gzip, compress, deflate, br"
@@ -70,7 +75,6 @@ var DefaultRefreshScopes = []string{
 	"user:sessions:claude_code",
 	"user:mcp_servers",
 	"user:file_upload",
-	"user:plugins",
 }
 
 // CLIHeader is one request header in wire order.
@@ -83,50 +87,50 @@ type CLIHeader struct {
 // writes headers in exactly this order and skips names the request lacks.
 type HeaderOrder []string
 
-// OrderRead is a CLI OAuth GET (usage, profile, and the reset reads).
+// OrderRead is a CLI OAuth GET (usage, profile, and the reset reads). Bun writes
+// the caller's headers in ASCII order, then Connection and Host.
 var OrderRead = HeaderOrder{
 	"accept",
+	"accept-encoding",
+	"authorization",
 	"content-type",
 	"user-agent",
-	"authorization",
 	"anthropic-beta",
-	"cache-control",
-	"accept-encoding",
-	"host",
+	"x-app",
 	"connection",
+	"host",
 }
 
 // OrderWrite is a CLI OAuth POST that carries a JSON body written by the same
-// client (reset redeem). The CLI puts Content-Length after the caller headers.
+// client (reset redeem). Bun appends Content-Length after Host.
 var OrderWrite = HeaderOrder{
 	"accept",
+	"accept-encoding",
+	"authorization",
 	"content-type",
 	"user-agent",
-	"authorization",
 	"anthropic-beta",
-	"cache-control",
-	"content-length",
-	"accept-encoding",
-	"host",
+	"x-app",
 	"connection",
+	"host",
+	"content-length",
 }
 
-// OrderRefresh is the token exchange: the axios shim puts Content-Length right
-// after User-Agent and sends no Authorization and no beta.
+// OrderRefresh is the token exchange: plain axios, so no Authorization, beta or
+// x-app, and Content-Length after Host.
 var OrderRefresh = HeaderOrder{
 	"accept",
+	"accept-encoding",
 	"content-type",
 	"user-agent",
-	"content-length",
-	"accept-encoding",
-	"host",
 	"connection",
+	"host",
+	"content-length",
 }
 
-// refreshScope mirrors checkAndRefreshOAuthTokenIfNeeded in 2.1.337. A
-// claude.ai subscriber token (it carries user:inference, or recorded no scopes)
-// asks for the default set widened by any project or privacy scopes the token
-// already holds; any other token asks for exactly what it holds.
+// refreshScope mirrors refreshOAuthToken in 2.1.337: checkAndRefreshOAuthToken-
+// IfNeeded passes the token's scopes only when it is not a claude.ai subscriber
+// (it has no user:inference); a subscriber asks for CLAUDE_AI_OAUTH_SCOPES.
 func refreshScope(scopes []string) string {
 	has := func(want string) bool {
 		for _, scope := range scopes {
@@ -137,13 +141,7 @@ func refreshScope(scopes []string) string {
 		return false
 	}
 	if has("user:inference") || len(scopes) == 0 {
-		requested := append([]string(nil), DefaultRefreshScopes...)
-		for _, extra := range []string{"user:projects:read", "user:projects:write", "user:privacy_consents:write"} {
-			if has(extra) {
-				requested = append(requested, extra)
-			}
-		}
-		return strings.Join(requested, " ")
+		return strings.Join(DefaultRefreshScopes, " ")
 	}
 	return strings.Join(scopes, " ")
 }
