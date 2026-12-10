@@ -65,6 +65,7 @@ function makePool(overrides: Partial<SchedulerPool> = {}): SchedulerPool {
     system_prompt_text: '',
     client_system_policy: 'prepend_pool',
     jev_profile: 'inherit_global',
+    cache_inject_mode: 'always',
     members: [],
     ...overrides,
   }

@@ -112,6 +112,9 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     jev_profile:
       (raw.jev_profile as SchedulerPool['jev_profile']) ||
       POOL_LOCKED_DEFAULTS.jev_profile,
+    cache_inject_mode:
+      (raw.cache_inject_mode as SchedulerPool['cache_inject_mode']) ||
+      POOL_LOCKED_DEFAULTS.cache_inject_mode,
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,
