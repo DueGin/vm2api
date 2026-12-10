@@ -1533,6 +1533,7 @@ export async function buildClaudeResetRedeem({
   card,
   transport,
   now,
+  probeUsage = null,
 } = {}) {
   const clock = typeof now === 'function' ? now : () => Date.now()
   const result = await redeemClaudeResetCredit({
@@ -1562,6 +1563,15 @@ export async function buildClaudeResetRedeem({
       : null,
   })
   if (!result.ok) return claudeResetFail(result)
+  // A reset changes the usage windows the slot reports, and the redeem answer
+  // only carries the card counts. Probe once now instead of leaving the panel on
+  // the pre-reset numbers until the scheduled probe comes around; a failed probe
+  // never changes what the operator was told about the redeem.
+  if (result.outcome === 'reset' && !result.replayed && typeof probeUsage === 'function') {
+    setImmediate(() => {
+      void Promise.resolve(probeUsage(id)).catch(() => {})
+    })
+  }
   return ok({
     vm_id: id,
     source: 'claude-reset-redeem',

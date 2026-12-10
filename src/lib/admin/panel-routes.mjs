@@ -7074,6 +7074,9 @@ export function createPanelHandler(ctx) {
           id,
           idempotencyKey: req.headers['idempotency-key'],
           card: body.card,
+          probeUsage: ctx.usageProbeMonitor
+            ? (vmId) => ctx.usageProbeMonitor.probeNow(vmId, 'post_reset')
+            : null,
         })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
