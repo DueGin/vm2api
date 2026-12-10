@@ -190,6 +190,37 @@ test('deploy/replace-db-to-pg.sh enforces pre-stop dependency/connectivity check
   )
 })
 
+test('deploy/replace-db-to-pg.sh forwards --allow-partial-schema only on request, waits a configurable budget, and pre-pulls the guest OS image', () => {
+  const script = fs.readFileSync(path.join(ROOT, 'deploy/replace-db-to-pg.sh'), 'utf8')
+
+  // Partial schemas drop SQLite-only columns, so they must stay an explicit opt-in.
+  assert.match(script, /--allow-partial-schema\) ALLOW_PARTIAL_SCHEMA=1; shift ;;/)
+  assert.match(script, /\[ "\$ALLOW_PARTIAL_SCHEMA" = 1 \] && MIGRATE_FLAGS\+=\(--allow-partial-schema\)/)
+  assert.match(script, /--allow-partial-schema\s+迁移时丢弃/)
+
+  // The entrypoint pulls the guest image synchronously, so the wait must be wide
+  // enough by default, configurable, and shared with the rollback probe.
+  assert.match(script, /HEALTH_WAIT_SECS="\$\{VM2API_HEALTH_WAIT_SECONDS:-300\}"/)
+  assert.match(script, /--health-wait\) HEALTH_WAIT_SECS="\$2"/)
+  assert.match(
+    script,
+    /for _ in \$\(seq 1 "\$HEALTH_WAIT_SECS"\); do\n\s+if curl -fsS --noproxy '\*' "http:\/\/127\.0\.0\.1:\$\{PORT_VAL\}\/health"/,
+  )
+  const rollbackStart = script.indexOf('do_rollback() {')
+  const rollbackEnd = script.indexOf('if [ "$DO_STATUS" = 1 ]; then', rollbackStart)
+  assert.ok(rollbackStart > 0 && rollbackEnd > rollbackStart)
+  assert.match(script.slice(rollbackStart, rollbackEnd), /for _ in \$\(seq 1 "\$HEALTH_WAIT_SECS"\); do[\s\S]*?sleep 1/)
+
+  // Pull the guest image before the cutover window, not during the restart.
+  assert.match(script, /prepull_kin_os_image\(\) \{/)
+  assert.match(script, /kin-os-ubuntu:24\.04/)
+  assert.match(script, /KIN_OS_REGISTRY/)
+  const prepullCall = script.indexOf('\nprepull_kin_os_image\n')
+  const stopPlane = script.indexOf('info "停止 vm2api 控制面')
+  assert.ok(prepullCall > 0, 'prepull must be called')
+  assert.ok(stopPlane > prepullCall, 'prepull must run before the control plane stops')
+})
+
 test('deploy/replace-db-to-pg.sh native PG/Redis tuning helpers detect lz4/pglz fallback, gate PG18 io_method, enforce memory tiers, and emit Redis 7/8-safe redis.conf', (t) => {
   if (process.platform === 'win32') return
 

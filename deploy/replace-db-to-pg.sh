@@ -80,6 +80,10 @@ PREFLIGHT_ONLY=0
 AUTO_PULL=0
 TRUNCATE_TARGET=0
 SKIP_DEBUG=0
+ALLOW_PARTIAL_SCHEMA=0
+# The control plane pulls the guest OS image synchronously before Node starts
+# (scripts/docker-entrypoint.sh), so a cold image can outlast the old 45x2s wait.
+HEALTH_WAIT_SECS="${VM2API_HEALTH_WAIT_SECONDS:-300}"
 SKIP_DISK_CHECK=0
 DRY_RUN=0
 ASSUME_YES=0
@@ -123,6 +127,10 @@ usage() {
   --auto-pull                Docker 模式下若镜像版本过旧缺少迁移脚本，自动执行 compose pull
   --truncate                 导入前清空目标 PostgreSQL 表（用于干净重跑）
   --skip-debug               跳过超大 request_log_debug 调试正文表
+  --allow-partial-schema     迁移时丢弃 SQLite 独有的未知列、不因表结构差异中止（默认关闭；
+                             仅在明确接受丢失这些列时使用）
+  --health-wait SECONDS      切换后等待控制面 /health 就绪的秒数（默认: ${HEALTH_WAIT_SECS}，
+                             也可用 VM2API_HEALTH_WAIT_SECONDS 设置）
   --skip-disk-check          跳过剩余磁盘空间检查
   --dry-run                  仅执行全量预检并打印切换计划，不停止服务、不写数据
   --yes, -y                  非交互模式，自动确认
@@ -158,6 +166,8 @@ while [ $# -gt 0 ]; do
     --auto-pull) AUTO_PULL=1; shift ;;
     --truncate) TRUNCATE_TARGET=1; shift ;;
     --skip-debug) SKIP_DEBUG=1; shift ;;
+    --allow-partial-schema) ALLOW_PARTIAL_SCHEMA=1; shift ;;
+    --health-wait) HEALTH_WAIT_SECS="$2"; shift 2 ;;
     --skip-disk-check) SKIP_DISK_CHECK=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
@@ -177,6 +187,13 @@ case "$PG_RUNTIME" in
   auto|docker|native) ;;
   *) err "无效 --pg-runtime: ${PG_RUNTIME}（仅支持 auto | docker | native）"; exit 1 ;;
 esac
+
+case "$HEALTH_WAIT_SECS" in
+  ''|*[!0-9]*) err "无效 --health-wait: ${HEALTH_WAIT_SECS}（需为正整数秒）"; exit 1 ;;
+esac
+if [ "$HEALTH_WAIT_SECS" -lt 10 ]; then
+  err "无效 --health-wait: ${HEALTH_WAIT_SECS}（至少 10 秒）"; exit 1
+fi
 
 ENV_FILE="${INSTALL_DIR}/.env"
 SYSTEMD_PG_ENV_FILE="${INSTALL_DIR}/.env.postgres"
@@ -1499,6 +1516,27 @@ start_control_plane() {
   fi
 }
 
+# The control-plane entrypoint pulls the guest OS image synchronously before
+# Node starts (scripts/docker-entrypoint.sh -> docker/kin-os/build.mjs
+# --pull-only ubuntu). Pull it here while the old process still serves traffic:
+# a cold image during the restart would otherwise outlast the health check and
+# auto-rollback a migration that actually succeeded.
+prepull_kin_os_image() {
+  [ "$DRY_RUN" = 1 ] && return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local registry image
+  registry="${KIN_OS_REGISTRY:-$(effective_env_get KIN_OS_REGISTRY "$MODE")}"
+  registry="${registry:-ghcr.io/dofastted}"
+  registry="${registry%/}"
+  image="${registry}/kin-os-ubuntu:24.04"
+  info "预拉取客体镜像 ${image}（控制面启动时会同步拉取该镜像）..."
+  if docker pull "$image" >/dev/null 2>&1; then
+    ok "客体镜像已就绪: ${image}"
+  else
+    warn "客体镜像预拉取失败（不阻断迁移；控制面启动时会再试，可能延长 /health 等待）"
+  fi
+}
+
 run_sqlite_preflight() {
   local runner="$1" sqlite_file="$2" dsn="${3:-}" allow_catchup="${4:-0}"
   info "执行零停机 SQLite 表结构与约束预检（--preflight）..."
@@ -2070,12 +2108,12 @@ do_rollback() {
   start_control_plane "$mode" "$bg_active" 1
 
   port="$(resolve_control_plane_port "$mode")"
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 "$HEALTH_WAIT_SECS"); do
     if curl -fsS --noproxy '*' "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
       ok "回滚完成，控制面已切回 SQLite 并通过健康检查！(http://127.0.0.1:${port}/health)"
       exit 0
     fi
-    sleep 2
+    sleep 1
   done
   err "回滚后控制面探活超时 (http://127.0.0.1:${port}/health)，请检查日志"
   exit 1
@@ -2513,6 +2551,7 @@ fi
 # ---------------------------------------------------------------------------
 # Phase 1: Stop control plane cleanly (short cutover window; kin-* untouched)
 # ---------------------------------------------------------------------------
+prepull_kin_os_image
 info "停止 vm2api 控制面（保留全部 kin-* 槽位继续运行）..."
 stop_control_plane "$MODE" "$BG_ACTIVE"
 
@@ -2545,6 +2584,7 @@ ok "原 SQLite 备份完成"
 MIGRATE_FLAGS=(--verify --rollup)
 [ "$TRUNCATE_TARGET" = 1 ] && MIGRATE_FLAGS+=(--truncate)
 [ "$SKIP_DEBUG" = 1 ] && MIGRATE_FLAGS+=(--skip-debug)
+[ "$ALLOW_PARTIAL_SCHEMA" = 1 ] && MIGRATE_FLAGS+=(--allow-partial-schema)
 
 info "执行流式全量迁移与一致性校验（执行器=${MIGRATOR_RUNNER}）..."
 if [ "$MIGRATOR_RUNNER" = "host" ]; then
@@ -2644,14 +2684,14 @@ start_control_plane "$MODE" "$BG_ACTIVE" "$USE_NO_DEPS"
 # Phase 4: Verify live /health and /api/panel/database/metrics
 # ---------------------------------------------------------------------------
 PORT_VAL="$(resolve_control_plane_port "$MODE")"
-info "等待控制面就绪 (http://127.0.0.1:${PORT_VAL}/health)..."
+info "等待控制面就绪 (http://127.0.0.1:${PORT_VAL}/health，最长 ${HEALTH_WAIT_SECS}s)..."
 HEALTH_OK=0
-for _ in $(seq 1 45); do
+for _ in $(seq 1 "$HEALTH_WAIT_SECS"); do
   if curl -fsS --noproxy '*' "http://127.0.0.1:${PORT_VAL}/health" >/dev/null 2>&1; then
     HEALTH_OK=1
     break
   fi
-  sleep 2
+  sleep 1
 done
 if [ "$HEALTH_OK" != 1 ]; then
   err "控制面健康检查超时 (http://127.0.0.1:${PORT_VAL}/health)"
