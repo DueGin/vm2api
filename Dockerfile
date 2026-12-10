@@ -2,6 +2,8 @@
 # and kin-scheduler build here; the slot payloads come from deploy/payload.json.
 # Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
 ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
+# Mirror for the pinned slot payload (default: github.com/<repo>/releases/download).
+ARG VM2API_PAYLOAD_BASE_URL=
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
 RUN npm install -g pnpm@10
@@ -16,10 +18,16 @@ ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
 COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
 COPY redact/go.mod redact/go.sum ./redact/
-RUN cd api-kernel && go mod download && cd ../redact && go mod download
+COPY worker/go.mod worker/go.sum ./worker/
+RUN cd api-kernel && go mod download && cd ../redact && go mod download && cd ../worker && go mod download
 COPY api-kernel/ ./api-kernel/
 COPY redact/ ./redact/
-RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+COPY worker/ ./worker/
+# kin-worker is the control plane's own OAuth client; build it from this tree
+# instead of the pinned payload so worker fixes ship with the image. Flags and
+# toolchain match deploy/Dockerfile.arm64-control and the payload build.
+RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
+  && cd ../api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
   && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
@@ -41,10 +49,11 @@ RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-
   && cp target/x86_64-unknown-linux-musl/release/kin-proxy /out/kin-proxy
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
+ARG VM2API_PAYLOAD_BASE_URL
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
+RUN VM2API_PAYLOAD_BASE_URL="${VM2API_PAYLOAD_BASE_URL}" node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
