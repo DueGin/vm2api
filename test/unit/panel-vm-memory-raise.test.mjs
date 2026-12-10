@@ -270,3 +270,89 @@ test('PATCH vm memory rejects invalid values without persisting', async () => {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('PATCH vm memory refreshes guest identity after a successful raise without waiting for it', async () => {
+  const root = tmpProject('vm-01')
+  try {
+    const refreshed = []
+    const gate = Promise.withResolvers()
+    const { handlePanel, response } = handler(
+      root,
+      { memory: '1g' },
+      {
+        raiseDockerSlotMemory: async () => ({ ok: true, memory: '1g', previous: '512m', container_memory: '1g' }),
+        refreshIdentityAfterMemoryChange: (projectRoot, id) => {
+          refreshed.push([projectRoot, id])
+          return gate.promise
+        },
+      },
+    )
+    await patchVm(handlePanel)
+    assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 500))
+    assert.deepEqual(refreshed, [[root, 'vm-01']])
+    // The probe is still pending; the response already went out.
+    gate.resolve()
+    await gate.promise
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a refresh that throws or runs long neither fails the PATCH nor changes its payload', async () => {
+  const root = tmpProject('vm-01')
+  try {
+    const outcome = { ok: true, memory: '1g', previous: '512m', container_memory: '1g' }
+    const throwing = handler(
+      root,
+      { memory: '1g' },
+      {
+        raiseDockerSlotMemory: async () => outcome,
+        refreshIdentityAfterMemoryChange: () => {
+          throw new Error('refresh exploded')
+        },
+      },
+    )
+    await patchVm(throwing.handlePanel)
+    assert.equal(throwing.response.status, 200, JSON.stringify(throwing.response.body).slice(0, 500))
+    assert.equal(throwing.response.body?.data?.memory_raise?.memory, '1g')
+
+    const pending = handler(
+      root,
+      { memory: '1g' },
+      {
+        raiseDockerSlotMemory: async () => outcome,
+        refreshIdentityAfterMemoryChange: () => new Promise(() => {}),
+      },
+    )
+    await patchVm(pending.handlePanel)
+    assert.equal(pending.response.status, 200)
+    assert.equal(pending.response.body?.data?.memory_raise?.memory, '1g')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a refused or failed memory raise does not start a refresh', async () => {
+  const root = tmpProject('vm-01')
+  try {
+    for (const failure of [
+      { ok: false, code: 'memory_not_increased', message: 'lower' },
+      { ok: false, code: 'docker_update_failed', message: 'boom' },
+    ]) {
+      const refreshed = []
+      const { handlePanel, response } = handler(
+        root,
+        { memory: '1g' },
+        {
+          raiseDockerSlotMemory: async () => failure,
+          refreshIdentityAfterMemoryChange: (projectRoot, id) => refreshed.push([projectRoot, id]),
+        },
+      )
+      await patchVm(handlePanel)
+      assert.ok(response.status >= 400, failure.code)
+      assert.deepEqual(refreshed, [], failure.code)
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

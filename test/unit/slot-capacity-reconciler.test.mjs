@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import http from 'node:http'
 import { createSlotCapacityReconciler } from '../../src/lib/vm/slot-capacity-reconciler.mjs'
-import { validateDockerMemoryRaise } from '../../src/lib/vm/docker-slot-memory.mjs'
+import { raiseDockerSlotMemory, validateDockerMemoryRaise } from '../../src/lib/vm/docker-slot-memory.mjs'
+import { localDocker } from '../../src/lib/cluster/docker-remote.mjs'
 import { configureSlotCapacity } from '../../src/lib/vm/slot-capacity.mjs'
 
 const GiB = 1024 ** 3
@@ -374,4 +376,105 @@ test('tick bounds readStats concurrency with a fixed worker pool and isolates pe
   assert.equal(raised.length, 10)
   assert.equal(out.results.find((r) => r.vm_id === 'cf-03')?.skipped, 'stats_unreadable')
   assert.equal(out.results.find((r) => r.vm_id === 'cf-07')?.skipped, 'stats_unreadable')
+})
+
+/** Live docker API for a raise: inspect, update, and the cgroup exec the raise verifies. */
+async function memoryDaemon(t, root) {
+  let memory = 512 * 1024 ** 2
+  const containerId = 'c'.repeat(64)
+  const execId = 'e'.repeat(64)
+  const socketPath = path.join(root, 'docker.sock')
+  const sockets = new Set()
+  const server = http.createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const raw = Buffer.concat(chunks).toString()
+    const body = raw ? JSON.parse(raw) : null
+    if (req.url.endsWith('/update')) {
+      memory = body.Memory
+      return res.end('{"Warnings":null}')
+    }
+    if (req.url.endsWith('/exec')) return res.writeHead(201).end(JSON.stringify({ Id: execId }))
+    if (req.url.endsWith('/start')) {
+      const data = Buffer.from(String(memory))
+      const header = Buffer.alloc(8)
+      header[0] = 1
+      header.writeUInt32BE(data.length, 4)
+      return res.end(Buffer.concat([header, data]))
+    }
+    res.end(
+      JSON.stringify(
+        req.url.startsWith('/exec/')
+          ? { Running: false, ExitCode: 0 }
+          : { Id: containerId, HostConfig: { Memory: memory, MemorySwap: memory }, State: { Running: true } },
+      ),
+    )
+  })
+  server.on('connection', (socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  return { connect: localDocker(socketPath) }
+}
+
+test('an automatic memory raise never probes guest identity; only the panel PATCH does', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'slot-cap-rec-id-'))
+  const prevPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = prevPath
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const recordPath = path.join(root, 'vms', 'cf-id.json')
+  fs.mkdirSync(path.dirname(recordPath), { recursive: true })
+  fs.writeFileSync(
+    recordPath,
+    JSON.stringify({
+      id: 'cf-id',
+      status: 'running',
+      machine: { memory: '512m' },
+      runtime: { type: 'docker', memory: '512m' },
+      claude: { rate_limit_tier: 'default_claude_ai' },
+      fingerprint: { hardware: { memory_bytes: 512 * 1024 ** 2 } },
+    }),
+  )
+  // Guest identity is collected with the docker CLI (`docker exec ...`); the raise
+  // itself only speaks the API. Any CLI call here means a probe ran.
+  const bin = path.join(root, 'bin')
+  fs.mkdirSync(bin)
+  const cliLog = path.join(root, 'docker-cli.log')
+  fs.writeFileSync(
+    path.join(bin, 'docker'),
+    `#!/usr/bin/env node\nrequire('node:fs').appendFileSync(${JSON.stringify(cliLog)}, process.argv.slice(2).join(' '))`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${bin}:${prevPath}`
+
+  const api = await memoryDaemon(t, root)
+  const reconciler = createSlotCapacityReconciler({
+    projectRoot: root,
+    listTargets: () => [JSON.parse(fs.readFileSync(recordPath, 'utf8'))],
+    getRouting: () => ({}),
+    readStats: async () => ({ oomKills: 0, pidsMaxHits: 0, pidsLimit: 256, memoryBytes: 512 * 1024 ** 2 }),
+    raiseMemory: (projectRoot, vm, memory, opts) =>
+      raiseDockerSlotMemory(projectRoot, vm, memory, { ...opts, connect: api.connect }),
+    raisePids: async () => ({ ok: true, pids_limit: 256 }),
+    hostMemory: () => ({ totalBytes: 64 * GiB, availableBytes: 60 * GiB }),
+    log: null,
+  })
+  const out = await reconciler.tick()
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  assert.equal(out.results.find((r) => r.vm_id === 'cf-id')?.memory, '2g', JSON.stringify(out.results))
+  const saved = JSON.parse(fs.readFileSync(recordPath, 'utf8'))
+  assert.equal(saved.machine.memory, '2g', 'the real raise ran')
+  assert.equal(saved.fingerprint.hardware.memory_bytes, 512 * 1024 ** 2, 'identity untouched')
+  assert.equal(
+    fs.existsSync(cliLog),
+    false,
+    `no identity probe: ${fs.existsSync(cliLog) ? fs.readFileSync(cliLog, 'utf8') : ''}`,
+  )
 })

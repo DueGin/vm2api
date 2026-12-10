@@ -412,6 +412,7 @@ import {
 import { sharedEgressId } from '../vm/shared-egress.mjs'
 import { socksEndpoint } from '../vm/socks-address.mjs'
 import { collectSlotIdentity } from '../vm/guest-identity.mjs'
+import { refreshSlotIdentityAfterMemoryChange } from '../vm/memory-identity-refresh.mjs'
 import { applyOfficialFingerprintToVm, reconcileOfficialFingerprints } from '../identity/official-fingerprint.mjs'
 import { personaPreviewVars } from '../identity/crs-persona.mjs'
 import { canonicalPersonaCompat } from '../identity/persona-template.mjs'
@@ -6854,6 +6855,13 @@ export function createPanelHandler(ctx) {
               memory: raised.memory,
               container_memory: raised.container_memory,
             }
+            // The guest probe reads the cgroup limit, so the recorded hardware now
+            // lags the live slot. Refresh it in the background: the response must
+            // not wait, and a profile-backed or stopped slot is skipped there.
+            try {
+              const refresh = ctx.refreshIdentityAfterMemoryChange || refreshSlotIdentityAfterMemoryChange
+              Promise.resolve(refresh(cfg.paths.project, id)).catch(() => {})
+            } catch {}
           }
           if (afoPatch.any) {
             const afoApplied = await applyAfoVmPatchFields({
