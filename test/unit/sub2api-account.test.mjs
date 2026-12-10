@@ -232,6 +232,22 @@ test('parses latest claudeAiOauth, anthropicApiKey, and subscription metadata wi
   assert.equal(withTopAccount.email, 'new-meta@example.com')
   assert.equal(withTopAccount.subscription_type, 'max')
 
+  // The slot's previous identity fills gaps only for the same account.
+  const prev = { claude: { email: 'one@example.com', account_uuid: 'acct-one', org_uuid: 'org-one' } }
+  const sameAccount = sub2apiAccountToOauth(
+    { claudeAiOauth: { accessToken: 'sk-ant-oat01-SAME' }, email: 'ONE@example.com' },
+    prev,
+  )
+  assert.equal(sameAccount.account_uuid, 'acct-one')
+  assert.equal(sameAccount.org_uuid, 'org-one')
+  const otherAccount = sub2apiAccountToOauth(
+    { claudeAiOauth: { accessToken: 'sk-ant-oat01-OTHER' }, email: 'two@example.com' },
+    prev,
+  )
+  assert.equal(otherAccount.email, 'two@example.com')
+  assert.equal(otherAccount.account_uuid, null)
+  assert.equal(otherAccount.org_uuid, null)
+
   // Reject vm2api-vm-package targeting non-Anthropic via vm.family or conflicting vm.platform/vm.family
   assert.equal(
     isSub2apiAccountExport({

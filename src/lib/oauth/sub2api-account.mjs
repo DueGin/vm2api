@@ -7,6 +7,7 @@
 import { normalizeOauth } from './oauth-credentials.mjs'
 import { credentialModeFromOauth, looksLikeConsoleApiKey } from './credential-mode.mjs'
 import { resolveAuthScheme } from './auth-scheme.mjs'
+import { sameAccount } from '../identity/slot-device-identity.mjs'
 
 function isPlainObject(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -148,16 +149,19 @@ export function sub2apiAccountToOauth(doc = {}, existing = {}) {
   const cred = resolveCredObject(rawCred)
   const extra = isPlainObject(account.extra) ? account.extra : isPlainObject(root.extra) ? root.extra : {}
   const meta = pkgAccount || {}
-  const email =
-    cred.email ||
-    cred.email_address ||
-    cred.emailAddress ||
-    extra.email_address ||
-    extra.email ||
-    meta.email ||
-    existing.claude?.email
-  const accountUuid =
-    cred.account_uuid || cred.accountUuid || extra.account_uuid || meta.account_uuid || existing.claude?.account_uuid
+  const ownEmail =
+    cred.email || cred.email_address || cred.emailAddress || extra.email_address || extra.email || meta.email
+  const ownAccountUuid = cred.account_uuid || cred.accountUuid || extra.account_uuid || meta.account_uuid
+  // The slot's previous identity fills gaps only for the same account; an export that names
+  // another account never takes over its uuid or organisation.
+  const prev =
+    existing?.claude &&
+    typeof existing.claude === 'object' &&
+    sameAccount({ email: ownEmail, account_uuid: ownAccountUuid }, existing.claude) !== false
+      ? existing.claude
+      : {}
+  const email = ownEmail || prev.email
+  const accountUuid = ownAccountUuid || prev.account_uuid
   const orgUuid =
     cred.org_uuid ||
     cred.orgUuid ||
@@ -166,7 +170,7 @@ export function sub2apiAccountToOauth(doc = {}, existing = {}) {
     extra.org_uuid ||
     extra.organization_uuid ||
     meta.org_uuid ||
-    existing.claude?.org_uuid
+    prev.org_uuid
   const subscriptionType =
     cred.subscription_type || cred.subscriptionType || extra.subscription_type || meta.subscription_type || undefined
   const rateLimitTier =

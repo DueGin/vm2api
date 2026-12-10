@@ -187,7 +187,14 @@ test('import creates the slot and rolls a colliding id forward', async (t) => {
   assert.equal(cred.access_token, 'sk-ant-oat01-PACKAGE')
   assert.equal(pool.ensureSocks({ host: '10.2.2.2', port: 1080, username: 'alice', password: 's3cret' }).created, false)
 
-  const again = makeHandler(root, doc, { pool })
+  // The same account on a second slot is refused unless sharing is explicit.
+  const refused = makeHandler(root, doc, { pool })
+  await refused.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(refused.response.status, 409, JSON.stringify(refused.response.body))
+  assert.equal(refused.response.body.error.code, 'account_bound_elsewhere')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-01.json')), false)
+
+  const again = makeHandler(root, { package: doc, allow_shared_account: true }, { pool })
   await again.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
   assert.equal(again.response.status, 201, again.response.body?.error?.message)
   assert.equal(again.response.body.data.renamed_from, 'vm-pkg')
@@ -492,15 +499,28 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   assert.equal(disk1.slot_seq, 1)
   assert.equal(disk1.name, 'vm-a-01')
 
+  // Every fixture package carries the same account; this test is about slot ids, so sharing is explicit.
   const customDoc = claudePackage('vm-02')
   customDoc.vm.name = '包内主号'
   customDoc.proxy = { kind: 'local' }
+  const refused = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(customDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(refused.status, 409, JSON.stringify(refused))
+  assert.equal(refused.error.code, 'account_bound_elsewhere')
+  assert.equal(refused.error.vm_id, 'vm-01')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-02.json')), false)
   const r2 = await commitVmPackage({
     projectRoot: root,
     parsed: parseVmPackage(customDoc),
     mode: 'create',
     proxyPool: pool,
     slotRegistry,
+    allowSharedAccount: true,
   })
   assert.equal(r2.ok, true, JSON.stringify(r2))
   const disk2 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
@@ -518,6 +538,7 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
     mode: 'create',
     proxyPool: pool,
     slotRegistry,
+    allowSharedAccount: true,
   })
   assert.equal(r3.ok, true, JSON.stringify(r3))
   const disk3 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
@@ -534,6 +555,7 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
     targetId: 'gpt-demo',
     proxyPool: pool,
     slotRegistry,
+    allowSharedAccount: true,
   })
   assert.equal(r4.ok, true, JSON.stringify(r4))
   const disk4 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
@@ -909,8 +931,8 @@ test('stateless v2 Docker/KVM Anthropic round-trip preserves email, subscription
   assert.equal(destPx.domain_forward, true)
   assert.equal(destPx.dns_disable_svcb_https, true)
 
-  // Importing the same stateless package again allocates sequential vm-02
-  const h2 = makeHandler(destRoot, pkg, { pool: destPool })
+  // Importing the same stateless package again allocates sequential vm-02 (same account: sharing is explicit)
+  const h2 = makeHandler(destRoot, { package: pkg, allow_shared_account: true }, { pool: destPool })
   await h2.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
   assert.equal(h2.response.status, 201, JSON.stringify(h2.response.body))
   assert.equal(h2.response.body.data.vm.id, 'vm-02')
@@ -1145,7 +1167,8 @@ test('external integration POST /vms/package forces stateless sequential IDs and
   const disk1 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-01.json'), 'utf8'))
   assert.equal(disk1.integration_token_id, 'tok_ext_1')
 
-  const h2 = makeHandler(root, v1WithId, { pool })
+  // Same fixture account again: sharing is explicit.
+  const h2 = makeHandler(root, { package: v1WithId, allow_shared_account: true }, { pool })
   await h2.handlePanel(
     { method: 'POST', [INTEGRATION_DELEGATED]: true, [INTEGRATION_TOKEN_ID]: 'tok_ext_2' },
     {},

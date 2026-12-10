@@ -1,5 +1,5 @@
 /**
- * One device id per slot account.
+ * One device id per slot account, one account per slot.
  *
  * The slot's device id is the account-derived `machine_profile.device_id` (or the
  * legacy `fingerprint.device_id`). The official CLI carries its own install
@@ -10,8 +10,15 @@
  * A different account on the same computer is a different user: a used slot gets
  * a new device id and session (3-OS slots re-derive `machine_profile`; legacy
  * slots rotate `fingerprint`), and the previous account's history is dropped.
+ *
+ * The same account on two Anthropic slots shows up upstream as two computers
+ * using one account at the same time, so an import refuses it unless the
+ * operator explicitly shares it.
  */
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { listVmRecordFiles } from '../vm/vm-file.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isHexDeviceId } from './workstation-fingerprint.mjs'
 
@@ -69,6 +76,43 @@ export function departedAccountPatch(vm = {}) {
   const claude = vm?.claude && typeof vm.claude === 'object' ? vm.claude : {}
   if (isCodexVm(vm) || !hasAccountIdentity(claude)) return null
   return accountIdentity(claude)
+}
+
+/**
+ * Another Anthropic slot that already holds this account. Read straight from the
+ * slot records: the DB pool knows accounts, but the record is what an import
+ * would give a second computer to.
+ */
+export function findSlotHoldingAccount(projectRoot, identity, { exceptId = null } = {}) {
+  if (!projectRoot || !hasAccountIdentity(identity)) return null
+  const dir = path.join(projectRoot, 'vms')
+  for (const name of listVmRecordFiles(dir)) {
+    let vm
+    try {
+      vm = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
+    } catch {
+      continue
+    }
+    if (!vm?.id || vm.id === exceptId || isCodexVm(vm)) continue
+    const claude = vm.claude && typeof vm.claude === 'object' ? vm.claude : {}
+    if (sameAccount(identity, claude) !== true) continue
+    const want = accountIdentity(identity)
+    const have = accountIdentity(claude)
+    return {
+      vm_id: vm.id,
+      by: want.account_uuid && have.account_uuid ? 'account_uuid' : 'email',
+    }
+  }
+  return null
+}
+
+export function accountBoundElsewhereError(holder) {
+  return {
+    type: 'conflict',
+    code: 'account_bound_elsewhere',
+    message: `该账号已在槽位 ${holder.vm_id} 上（按 ${holder.by} 判断）。同一账号挂两个槽会以两台电脑同时出现；请先清除原槽凭证再导入，确需共享时传 allow_shared_account: true。`,
+    vm_id: holder.vm_id,
+  }
 }
 
 /** Fingerprint fields that describe the previous account's install, not the computer. */

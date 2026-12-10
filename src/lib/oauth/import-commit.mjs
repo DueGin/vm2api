@@ -49,6 +49,8 @@ import { flattenOauthIdentity, normalizeSubscriptionType } from './oauth-identit
 import { persistOauthToVm, syncSlotClaudeProfileJson, wipeSlotSessionAndTelemetryState } from './oauth-credentials.mjs'
 import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
 import {
+  accountBoundElsewhereError,
+  findSlotHoldingAccount,
   normalizeDeviceId,
   previousSlotAccount,
   rotatedFingerprint,
@@ -112,6 +114,9 @@ export function createImportCommit(ctx) {
       extra: oauth.extra,
     })
     const identity = flattenOauthIdentity(oauth)
+    // The slot's previous identity fills gaps only when the grant does not name another
+    // account: an email-only grant for a new user must not inherit the old account_uuid.
+    const prev = sameAccount(identity, existing?.claude) === false ? {} : existing?.claude || {}
     if (mode === 'apikey') {
       const apiKey = String(oauth.api_key || oauth.apiKey || oauth.access_token || oauth.accessToken || '').trim()
       return {
@@ -122,9 +127,9 @@ export function createImportCommit(ctx) {
         refresh_token: null,
         expires_at: null,
         base_url: oauth.base_url || oauth.baseUrl || 'https://api.anthropic.com',
-        email: identity.email || existing.claude?.email || null,
-        account_uuid: identity.account_uuid || existing.claude?.account_uuid || null,
-        org_uuid: identity.org_uuid || existing.claude?.org_uuid || null,
+        email: identity.email || prev.email || null,
+        account_uuid: identity.account_uuid || prev.account_uuid || null,
+        org_uuid: identity.org_uuid || prev.org_uuid || null,
         scopes: [],
         auth_scheme,
       }
@@ -138,9 +143,9 @@ export function createImportCommit(ctx) {
         oauth.expires_at ||
         oauth.expiresAt ||
         (oauth.expires_in ? Math.floor(Date.now() / 1000) + Number(oauth.expires_in) : null),
-      email: identity.email || existing.claude?.email || null,
-      account_uuid: identity.account_uuid || existing.claude?.account_uuid || null,
-      org_uuid: identity.org_uuid || existing.claude?.org_uuid || null,
+      email: identity.email || prev.email || null,
+      account_uuid: identity.account_uuid || prev.account_uuid || null,
+      org_uuid: identity.org_uuid || prev.org_uuid || null,
       subscription_type: identity.subscription_type,
       rate_limit_tier: identity.rate_limit_tier,
       account_tier: normalizeSubscriptionType(existing?.claude?.account_tier) || 'pro',
@@ -270,6 +275,7 @@ export function createImportCommit(ctx) {
     fromNativeLogin = false,
     actor = null,
     loadSource = null,
+    allowSharedAccount = false,
   }) {
     const prevUuid = existing.claude?.account_uuid || existing.account_uuid || null
     const prevEmail =
@@ -277,6 +283,12 @@ export function createImportCommit(ctx) {
         .trim()
         .toLowerCase() || null
     const importedCredential = importedCredentialFromOauth(oauth, existing)
+    // One account, one slot: a second Anthropic slot on the same account shows up as
+    // two computers using it at once. Refused before anything is written.
+    if (!allowSharedAccount && !isCodexVm(existing)) {
+      const holder = findSlotHoldingAccount(ctx.cfg.paths.project, importedCredential, { exceptId: vmId })
+      if (holder) return { ok: false, status: 409, error: accountBoundElsewhereError(holder) }
+    }
     const nextUuid = importedCredential.account_uuid || null
     const nextEmail =
       String(importedCredential.email || '')
@@ -427,6 +439,12 @@ export function createImportCommit(ctx) {
     // rotate the slot's own id and session (the computer itself is unchanged). Only once
     // the grant is accepted, so a refused import leaves the record as it was.
     const deviceRotated = accountChanged && !isCodexVm(existing)
+    // A grant that names another account must not carry the previous account's identity
+    // into the record; persistOauthToVm would otherwise fill those fields from the old one.
+    if (accountChanged) {
+      delete importedCredential.account_uuid
+      delete importedCredential.org_uuid
+    }
     let warmupStarted = false
     await withVmLock(vmPath, () => {
       if (deviceRotated && !existing.machine_profile?.device_id) {
@@ -450,6 +468,7 @@ export function createImportCommit(ctx) {
         {
           acceptLiveGrant: true,
           operatorImport: true,
+          clearAccountIdentity: accountChanged,
           lifecycleTracker: ctx.lifecycleTracker || null,
           actor: actor || 'operator',
         },

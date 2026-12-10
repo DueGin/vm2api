@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   departedAccountPatch,
+  findSlotHoldingAccount,
   previousSlotAccount,
   rotatedFingerprint,
   sameAccount,
@@ -107,6 +108,17 @@ test('the previous account survives a credential clear', () => {
   assert.equal(departedAccountPatch({ platform: 'openai', family: 'codex', claude: { email: 'a@x.io' } }), null)
 })
 
+test('findSlotHoldingAccount skips the slot itself and Codex slots', (t) => {
+  const root = tmpRoot(t)
+  writeVm(root, { id: 'vm-01', claude: { account_uuid: 'acc-1', email: 'one@x.io' } })
+  writeVm(root, { id: 'vm-02', platform: 'openai', family: 'codex', claude: { email: 'two@x.io' } })
+  assert.deepEqual(findSlotHoldingAccount(root, { email: 'ONE@x.io' }), { vm_id: 'vm-01', by: 'email' })
+  assert.deepEqual(findSlotHoldingAccount(root, { account_uuid: 'acc-1' }), { vm_id: 'vm-01', by: 'account_uuid' })
+  assert.equal(findSlotHoldingAccount(root, { account_uuid: 'acc-1' }, { exceptId: 'vm-01' }), null)
+  assert.equal(findSlotHoldingAccount(root, { email: 'two@x.io' }), null)
+  assert.equal(findSlotHoldingAccount(root, {}), null)
+})
+
 test('rotation keeps the computer and drops the previous user identity', () => {
   const next = rotatedFingerprint(
     {
@@ -158,6 +170,40 @@ const GRANT = (extra = {}) => ({
   refresh_token: 'sk-ant-ort01-T',
   expires_at: Math.floor(Date.now() / 1000) + 3600,
   ...extra,
+})
+
+test('import refuses an account another slot holds unless sharing is explicit', async (t) => {
+  const root = tmpRoot(t)
+  writeVm(root, { id: 'vm-01', claude: { account_uuid: 'acc-1', email: 'one@x.io' } })
+  const vmPath = writeVm(root, { id: 'vm-02', fingerprint: { device_id: B } })
+  home(root, 'vm-02')
+  const { commitImportedOauth } = importCommit(root)
+  const refused = await withMock(() =>
+    commitImportedOauth({
+      vmId: 'vm-02',
+      vmPath,
+      existing: readJson(vmPath),
+      oauth: GRANT({ email: 'one@x.io', account_uuid: 'acc-1' }),
+      skipOfficialCc: true,
+    }),
+  )
+  assert.equal(refused.ok, false)
+  assert.equal(refused.status, 409)
+  assert.equal(refused.error.code, 'account_bound_elsewhere')
+  assert.equal(refused.error.vm_id, 'vm-01')
+  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-02', 'cli-home', '.claude', 'credentials.json')), false)
+
+  const shared = await withMock(() =>
+    commitImportedOauth({
+      vmId: 'vm-02',
+      vmPath,
+      existing: readJson(vmPath),
+      oauth: GRANT({ email: 'one@x.io', account_uuid: 'acc-1' }),
+      skipOfficialCc: true,
+      allowSharedAccount: true,
+    }),
+  )
+  assert.equal(shared.ok, true, shared.error?.message)
 })
 
 test('a different account on a slot without machine_profile gets a new device id', async (t) => {
@@ -226,6 +272,34 @@ test('the same account re-imported keeps its device id', async (t) => {
   assert.equal(result.ok, true, result.error?.message)
   assert.equal(result.device_identity.rotated, false)
   assert.equal(readJson(vmPath).fingerprint.device_id, A)
+})
+
+test('an export that names another account never inherits its uuid', async (t) => {
+  const root = tmpRoot(t)
+  const dir = home(root, 'vm-01')
+  const vmPath = writeVm(root, {
+    id: 'vm-01',
+    claude: { account_uuid: 'acc-old', email: 'old@x.io' },
+    fingerprint: { device_id: A },
+  })
+  const { importedCredentialFromOauth, commitImportedOauth } = importCommit(root)
+  const existing = readJson(vmPath)
+  // New email, no uuid: keeping the old uuid would claim the new grant is the old account.
+  const emailOnly = importedCredentialFromOauth(GRANT({ email: 'new@x.io' }), existing)
+  assert.equal(emailOnly.account_uuid, null)
+  assert.equal(emailOnly.email, 'new@x.io')
+  const sameEmail = importedCredentialFromOauth(GRANT({ email: 'OLD@x.io' }), existing)
+  assert.equal(sameEmail.account_uuid, 'acc-old', 'the same account keeps its uuid')
+
+  const result = await withMock(() =>
+    commitImportedOauth({ vmId: 'vm-01', vmPath, existing, oauth: GRANT({ email: 'new@x.io' }), skipOfficialCc: true }),
+  )
+  assert.equal(result.ok, true, result.error?.message)
+  const saved = readJson(vmPath)
+  assert.equal(result.device_identity.rotated, true, 'a different account rotates the device id')
+  assert.notEqual(saved.fingerprint.device_id, A)
+  assert.equal(saved.claude.account_uuid, undefined)
+  assert.equal(readJson(path.join(dir, '.claude', '.claude.json')).userID, saved.fingerprint.device_id)
 })
 
 test('a refused credential import leaves the device id as it was', async (t) => {

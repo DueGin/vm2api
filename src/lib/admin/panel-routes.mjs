@@ -8563,6 +8563,7 @@ export function createPanelHandler(ctx) {
           codexKernelOps: ctx.codexKernelOps,
           actor: ident.user || ident.role || 'operator',
           loadSource: 'vm_package_update',
+          allowSharedAccount: options.allow_shared_account === true,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         await fillTimezoneFromExit(id)
@@ -8704,6 +8705,7 @@ export function createPanelHandler(ctx) {
           codexKernelOps: ctx.codexKernelOps,
           actor: ident.user || ident.role || 'operator',
           loadSource: 'vm_package_create',
+          allowSharedAccount: options.allow_shared_account === true,
         })
         if (!result.ok) return json(res, result.status, { ok: false, error: result.error })
         if (hasSupplierInput && supplierTagStore?.applyFromBody) {
@@ -9984,6 +9986,7 @@ export function createPanelHandler(ctx) {
             name: body.name,
             actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
             loadSource: oauth.source || 'sessionKey-cookie-auth',
+            allowSharedAccount: body?.allow_shared_account === true,
           })
           if (!committed.ok) {
             return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -10202,6 +10205,7 @@ export function createPanelHandler(ctx) {
             name: body.name,
             actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
             loadSource: oauth.source || 'oauth-auth-url',
+            allowSharedAccount: body?.allow_shared_account === true,
           })
           if (!committed.ok) {
             return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -10289,6 +10293,7 @@ export function createPanelHandler(ctx) {
           skipOfficialCc: true,
           actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
           loadSource: oauth.source || 'sub2api-account-export',
+          allowSharedAccount: body?.allow_shared_account === true,
         })
         if (!committed.ok) {
           return json(res, committed.status || 502, { ok: false, error: committed.error })
@@ -10372,6 +10377,8 @@ export function createPanelHandler(ctx) {
           skipOfficialCc: true,
           actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
           loadSource: 'oauth-to-setup-token',
+          // Converts this slot's own grant: no new account binding to refuse.
+          allowSharedAccount: true,
         })
         if (!committed.ok) {
           return json(res, committed.status || 502, { ok: false, error: committed.error })

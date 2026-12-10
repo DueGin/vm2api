@@ -22,7 +22,12 @@ import {
   restoreSlotMachineProfile,
   toPublicSlotMachineProfile,
 } from '../identity/slot-machine-profile.mjs'
-import { normalizeDeviceId, rotatedFingerprint } from '../identity/slot-device-identity.mjs'
+import {
+  accountBoundElsewhereError,
+  findSlotHoldingAccount,
+  normalizeDeviceId,
+  rotatedFingerprint,
+} from '../identity/slot-device-identity.mjs'
 import { slotHome } from './slot-identity.mjs'
 import { oauthToSub2apiExport, resolveCredObject, sub2apiAccountToOauth } from '../oauth/sub2api-account.mjs'
 import { normalizeGeminiOAuthImport } from '../gemini/oauth-import.mjs'
@@ -2407,6 +2412,7 @@ export async function commitVmPackage({
   actor = null,
   loadSource = 'vm_package',
   machineProfileOptions = {},
+  allowSharedAccount = false,
 }) {
   if (!parsed?.ok) {
     const errStatus = parsed?.error?.code === 'credential_kind_mismatch' ? 409 : 400
@@ -2502,6 +2508,13 @@ export async function commitVmPackage({
     const computerDir = path.join(projectRoot, 'data', 'computers', id)
     if (!create && !fs.existsSync(file)) {
       return { ok: false, status: 404, error: { code: 'vm_not_found', message: 'VM not found' } }
+    }
+    // One account, one slot: a package that carries an account another Anthropic slot
+    // already holds would place it on two computers. Checked before anything is written.
+    const incomingAccount = !spec.codex && spec.credential?.oauth ? spec.credential.oauth : null
+    if (incomingAccount && !allowSharedAccount) {
+      const holder = findSlotHoldingAccount(projectRoot, incomingAccount, { exceptId: create ? null : id })
+      if (holder) return { ok: false, status: 409, error: accountBoundElsewhereError(holder) }
     }
 
     let status = 'stopped'

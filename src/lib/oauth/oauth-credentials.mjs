@@ -1283,6 +1283,7 @@ export function persistOauthToVm(
   {
     acceptLiveGrant = false,
     operatorImport = false,
+    clearAccountIdentity = false,
     forceReseed = false,
     lifecycleTracker = null,
     actor = null,
@@ -1303,6 +1304,11 @@ export function persistOauthToVm(
     !!(n._token_version && prev._token_version && Number(n._token_version) > Number(prev._token_version))
   const mode = credentialModeFromOauth({ ...cred, mode: cred?.mode || cred?.type || prev.mode })
   vm.claude = stripCredentialSecrets({ ...prev })
+  // A different account took the slot: the previous account's identity must not fill gaps.
+  if (clearAccountIdentity) {
+    delete vm.claude.account_uuid
+    delete vm.claude.org_uuid
+  }
   if (
     operatorImport ||
     (n.account_uuid && prev.account_uuid && n.account_uuid !== prev.account_uuid) ||
