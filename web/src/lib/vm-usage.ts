@@ -419,11 +419,11 @@ export function vmCostLedger(
     { key: '7d', label: '7D', cost: cost.d7, tokens: tok.d7 },
     {
       key: 'total',
-      // 可见标签直接区分口径：凭证累计（全生命周期）> 账号总计（归档累计）> 日志合计（保留日志下界）。
+      // 可见标签直接区分口径：凭证累计（全生命周期）> 总计（归档累计）> 日志合计（保留日志下界）。
       label: hasLifecycle
         ? '凭证累计'
         : vm.lifetime_usage
-          ? '账号总计'
+          ? '总计'
           : '日志合计',
       note: hasLifecycle
         ? credentialLifecycleTooltip(vm.credential_lifecycle)

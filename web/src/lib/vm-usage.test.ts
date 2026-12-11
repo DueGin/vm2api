@@ -98,7 +98,7 @@ describe('vm cost ledger labels', () => {
       lifetime_usage: { cost: 12, tokens: 30 },
     } as never)
     expect(archived[2]).toMatchObject({
-      label: '账号总计',
+      label: '总计',
       note: '账号总计',
       cost: 12,
       tokens: 30,
@@ -182,7 +182,7 @@ describe('vm cost ledger labels', () => {
     expect(vmTotalRequests(geminiVm)).toBe(1600)
     expect(vmTotalCost(geminiVm)).toBe(24.5)
     expect(vmTotalTokens(geminiVm)).toBe(900_000)
-    expect(vmCostLedger(geminiVm)[2].label).toBe('账号总计')
+    expect(vmCostLedger(geminiVm)[2].label).toBe('总计')
 
     // Newly swapped credential with both zero stays zero.
     const swapped = {
