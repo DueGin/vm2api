@@ -265,10 +265,60 @@ export function GeminiSlotStatus({
 }
 
 /**
+ * 一条「已用 / 上限」定宽容量条 + 数字，满额时数字转警示色。
+ * 条宽与上限无关。`max` 为 null 表示上限未知：不画条、分母记 `—`。
+ */
+function SeatMeter({
+  used,
+  max,
+  compact = false,
+}: {
+  used: number
+  max: number | null
+  compact?: boolean
+}) {
+  const unknownMax = max == null
+  const cap = max ?? 0
+  const active = cap > 0 ? Math.min(100, (used / cap) * 100) : 0
+  return (
+    <>
+      {unknownMax ? null : (
+        <span
+          aria-hidden='true'
+          className={cn(
+            'relative h-1.5 shrink-0 overflow-hidden rounded-full track-recessed',
+            compact ? 'w-7' : 'w-12'
+          )}
+        >
+          <i
+            className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
+            style={{ width: `${active}%` }}
+          />
+        </span>
+      )}
+      <span className='tabular-nums'>
+        <b
+          className={cn(
+            'font-semibold',
+            cap > 0 && used >= cap
+              ? 'text-[color:var(--status-caution)]'
+              : 'text-foreground'
+          )}
+        >
+          {used}
+        </b>
+        /{unknownMax ? '—' : cap}
+      </span>
+    </>
+  )
+}
+
+/**
  * 执行位容量：一条按「已用 / 设置上限」缩放的定宽条。
  * 已用按占座 session 计，含空闲保留（held）中的会话；保留到期才释放。
- * 宽卡另列「请求中」（同列表式，`vmRequestingCount`），区分真正在跑的请求。
  * 悬浮列出实际占着槽的 session。上限可设到 20，容量条宽度与上限无关。
+ * 宽卡另列「请求中」：真正在跑的请求（同列表式，`vmRequestingCount`）
+ * / 单号执行并发上限（`max_concurrency`，同 VM 详情「并发」），样式与执行位一致。
  */
 export function VmSeats({
   vm,
@@ -283,53 +333,29 @@ export function VmSeats({
   const used = Number(vm.seats_used) || 0
   const max = Number(vm.seats_max) || 0
   const queued = Number(vm.queue_depth) || 0
+  const showRequesting = !compact && !vm.gemini
   const requesting = vmRequestingCount(vm)
-  const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
-  const active = share(used)
+  const concRaw = Number(vm.max_concurrency)
+  const concMax =
+    vm.max_concurrency != null && Number.isFinite(concRaw) ? concRaw : null
   return (
-    <span
-      className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
-      title={seatTitle(vm)}
-    >
-      {compact ? null : <span>{vm.gemini ? '在途' : '执行位'}</span>}
+    <span className='inline-flex min-w-0 items-center gap-2.5 whitespace-nowrap'>
       <span
-        aria-hidden='true'
-        className={cn(
-          'relative h-1.5 shrink-0 overflow-hidden rounded-full track-recessed',
-          compact ? 'w-7' : 'w-12'
-        )}
+        className='inline-flex min-w-0 items-center gap-1.5'
+        title={seatTitle(vm)}
       >
-        <i
-          className='absolute inset-y-0 left-0 bg-primary motion-safe:transition-[width] motion-safe:duration-300'
-          style={{ width: `${active}%` }}
-        />
+        {compact ? null : <span>{vm.gemini ? '在途' : '执行位'}</span>}
+        <SeatMeter used={used} max={max} compact={compact} />
       </span>
-      <span className='tabular-nums'>
-        <b
-          className={cn(
-            'font-semibold',
-            max > 0 && used >= max
-              ? 'text-[color:var(--status-caution)]'
-              : 'text-foreground'
-          )}
-        >
-          {used}
-        </b>
-        /{max}
-      </span>
-      {compact || vm.gemini ? null : (
+      {showRequesting ? (
         <span
-          className='tabular-nums'
-          title='正在执行的请求数（不含空闲保留的会话）'
+          className='inline-flex min-w-0 items-center gap-1.5'
+          title={`正在执行的请求 ${requesting}/${concMax ?? '未知'}（单号执行并发上限；不含空闲保留的会话）`}
         >
-          请求中{' '}
-          {requesting ? (
-            <b className='font-semibold text-foreground'>{requesting}</b>
-          ) : (
-            <span className='text-[color:var(--text-tertiary)]'>0</span>
-          )}
+          <span>请求中</span>
+          <SeatMeter used={requesting} max={concMax} />
         </span>
-      )}
+      ) : null}
       {queued ? (
         <span className='font-medium text-[color:var(--status-warn)] tabular-nums'>
           {compact ? `+${queued}` : `排队 ${queued}`}
