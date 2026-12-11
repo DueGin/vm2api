@@ -3286,3 +3286,48 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     }
   })
 })
+
+describe('VM list 请求中 column', () => {
+  const plain = (html: string) => html.replace(/<!-- -->/g, '')
+  const seat = (
+    session_id: string,
+    state: string,
+    inflight: number
+  ): NonNullable<Vm['seat_sessions']>[number] =>
+    ({ index: 1, session_id, state, inflight }) as NonNullable<
+      Vm['seat_sessions']
+    >[number]
+
+  it('shows in-flight requests against max_concurrency, not held seats', () => {
+    const html = plain(
+      render({
+        seats_used: 1,
+        seats_max: 5,
+        max_concurrency: 4,
+        seat_sessions: [seat('held-1', 'held', 0)],
+      })
+    )
+    expect(html).toContain('正在执行的请求 0/4')
+    expect(html).toContain('>0/4</span>')
+  })
+
+  it('turns warn-colored when in-flight reaches the cap', () => {
+    const html = plain(
+      render({
+        seats_used: 2,
+        seats_max: 5,
+        max_concurrency: 4,
+        seat_sessions: [seat('a', 'active', 3), seat('b', 'active', 1)],
+      })
+    )
+    expect(html).toMatch(
+      /class="font-semibold text-\[color:var\(--status-warn\)\]" title="正在执行的请求 4\/4/
+    )
+  })
+
+  it('marks a missing cap with a dash', () => {
+    const html = plain(render({ seats_used: 0, seats_max: 5 }))
+    expect(html).toContain('正在执行的请求 0/未知')
+    expect(html).toContain('>0/—</span>')
+  })
+})

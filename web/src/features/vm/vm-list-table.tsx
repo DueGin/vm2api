@@ -876,6 +876,8 @@ type RowData = {
   seatsMax: number | null
   queue: number | null
   inflight: number | null
+  /** 单号执行并发上限（`max_concurrency`）；缺字段为 null。 */
+  inflightMax: number | null
   spend: number
   tokens: number
   perReq: number | null
@@ -901,6 +903,10 @@ function rowData(vm: Vm, accounts?: UsageAccountRow[]): RowData {
     queue:
       vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
     inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
+    inflightMax:
+      vm.max_concurrency != null && Number.isFinite(Number(vm.max_concurrency))
+        ? Number(vm.max_concurrency)
+        : null,
     spend: d7.cost,
     tokens: d7.tokens,
     perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
@@ -1174,13 +1180,22 @@ const COLS: Col[] = [
     label: '请求中',
     sort: 'inflight',
     num: true,
+    // 与「执行位/在途」同样式：在跑请求 / 单号执行并发上限，满额转警示色。
     cell: (r) =>
       r.inflight == null ? (
         <span className={TERT}>—</span>
-      ) : r.inflight ? (
-        r.inflight
       ) : (
-        <span className={TERT}>0</span>
+        <span
+          className={cn(
+            r.inflightMax != null &&
+              r.inflightMax > 0 &&
+              r.inflight >= r.inflightMax &&
+              'font-semibold text-[color:var(--status-warn)]'
+          )}
+          title={`正在执行的请求 ${r.inflight}/${r.inflightMax ?? '未知'}（单号执行并发上限；不含空闲保留的会话）`}
+        >
+          {r.inflight}/{r.inflightMax ?? '—'}
+        </span>
       ),
   },
   {
