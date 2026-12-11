@@ -31,6 +31,7 @@ import {
   seatTitle,
   vmFailedAt,
   vmManuallyOff,
+  vmRequestingCount,
 } from '@/lib/vm-status'
 import { vmTotalCost, vmTotalTokens } from '@/lib/vm-usage'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -265,7 +266,8 @@ export function GeminiSlotStatus({
 
 /**
  * 执行位容量：一条按「已用 / 设置上限」缩放的定宽条。
- * 已用只含正在跑的请求，以及已排在这台 VM 上的后续请求。对话结束即释放。
+ * 已用按占座 session 计，含空闲保留（held）中的会话；保留到期才释放。
+ * 宽卡另列「请求中」（同列表式，`vmRequestingCount`），区分真正在跑的请求。
  * 悬浮列出实际占着槽的 session。上限可设到 20，容量条宽度与上限无关。
  */
 export function VmSeats({
@@ -281,6 +283,7 @@ export function VmSeats({
   const used = Number(vm.seats_used) || 0
   const max = Number(vm.seats_max) || 0
   const queued = Number(vm.queue_depth) || 0
+  const requesting = vmRequestingCount(vm)
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
   const active = share(used)
   return (
@@ -314,6 +317,19 @@ export function VmSeats({
         </b>
         /{max}
       </span>
+      {compact || vm.gemini ? null : (
+        <span
+          className='tabular-nums'
+          title='正在执行的请求数（不含空闲保留的会话）'
+        >
+          请求中{' '}
+          {requesting ? (
+            <b className='font-semibold text-foreground'>{requesting}</b>
+          ) : (
+            <span className='text-[color:var(--text-tertiary)]'>0</span>
+          )}
+        </span>
+      )}
       {queued ? (
         <span className='font-medium text-[color:var(--status-warn)] tabular-nums'>
           {compact ? `+${queued}` : `排队 ${queued}`}
