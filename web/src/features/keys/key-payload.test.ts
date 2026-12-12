@@ -60,6 +60,18 @@ describe('API key limit payload', () => {
     })
   })
 
+  it('renames on edit with the trimmed name and leaves the name alone when cleared', () => {
+    expect(
+      keyLimitsPayload({ ...draft, name: '  renamed  ' }, 'edit')
+    ).toMatchObject({ name: 'renamed' })
+    expect(
+      keyLimitsPayload({ ...draft, name: '   ' }, 'edit')
+    ).not.toHaveProperty('name')
+    expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(
+      'expires_in_days'
+    )
+  })
+
   it('splits allowed models on commas, spaces and new lines, deduping by case', () => {
     expect(
       parseModelList(
@@ -126,7 +138,8 @@ describe('API key limit payload', () => {
   })
 
   it('omits create-only fields from edits and rejects invalid quotas', () => {
-    expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('name')
+    // 名称不再只在新建时提交：编辑也会带上（去掉首尾空白）
+    expect(keyLimitsPayload(draft, 'edit')).toMatchObject({ name: 'ops' })
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(
       'expires_in_days'
     )

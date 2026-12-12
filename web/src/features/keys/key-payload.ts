@@ -174,10 +174,14 @@ export function keyLimitsPayload(
     throw new Error(`允许的模型最多 ${KEY_ALLOWED_MODELS_MAX} 个`)
   }
   body.allowed_models = allowed_models
+  const name = draft.name.trim()
   if (mode === 'create') {
-    body.name = draft.name.trim()
+    body.name = name
     const days = nonNegative(draft.expires_in_days, '有效期')
     if (days > 0) body.expires_in_days = days
+  } else if (name) {
+    // 编辑时也能改名；留空不提交，后端保留原名
+    body.name = name
   }
   return body
 }

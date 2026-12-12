@@ -251,17 +251,16 @@ export function KeyLimitsDialog({
 
         <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
           <div className='grid gap-3 sm:grid-cols-2'>
-            {mode === 'create' ? (
-              <Field label='名称'>
-                <Input
-                  value={draft.name}
-                  placeholder='client-a'
-                  onChange={(e) =>
-                    setDraft((d) => ({ ...d, name: e.target.value }))
-                  }
-                />
-              </Field>
-            ) : null}
+            <Field label='名称'>
+              <Input
+                value={draft.name}
+                placeholder='client-a'
+                maxLength={100}
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, name: e.target.value }))
+                }
+              />
+            </Field>
             {isAdmin ? (
               <Field label='分类'>
                 <Select
@@ -876,11 +875,7 @@ export function KeyLimitsDialog({
             onClick={() => {
               if (!scopeBlocked) onSubmit(selection.draft)
             }}
-            disabled={
-              pending ||
-              (mode === 'create' && !draft.name.trim()) ||
-              scopeBlocked
-            }
+            disabled={pending || !draft.name.trim() || scopeBlocked}
             loading={pending}
           >
             {mode === 'create' ? '生成' : '保存'}
