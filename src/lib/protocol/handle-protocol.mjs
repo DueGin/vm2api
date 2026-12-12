@@ -4656,6 +4656,11 @@ export function createHandleProtocol(deps) {
               cliFixedOfficial || (attemptPoolPrompt.applies && attemptPoolPrompt.mode !== 'official')
                 ? false
                 : officialPassthrough
+            // cli-node only: a caller that sent any cache field owns the cache policy
+            // and its markers are forwarded as-is; otherwise the gateway supplies its
+            // defaults. Judged on the caller body before persona assembly, so markers
+            // a template adds never count as the caller's.
+            const callerCacheOwned = !requestContext && callerHasAnyCacheControl(attemptPersonaIn)
             // Render once from caller input with the selected slot's identity, not the pre-selection environment.
             if (!requestContext && !effectiveOfficialPassthrough) {
               // Re-apply this account's thinking ownership before persona assembly so empty
@@ -4673,7 +4678,9 @@ export function createHandleProtocol(deps) {
                 // foreign/auxiliary/third-party system into `<system-reminder>` on
                 // messages[firstUser]. Delete `system` and let `cli-node` render fixed
                 // 2.1.321 via `envelope.prompt_spec` with `caller_system.policy: "replace"`.
-                hopBody = prepareCliPersonaInput(shallowCopyBody(filteredPersonaIn), effectiveCliPersona)
+                hopBody = prepareCliPersonaInput(shallowCopyBody(filteredPersonaIn), effectiveCliPersona, {
+                  preserveCallerCache: callerCacheOwned,
+                })
                 delete hopBody.system
               } else if (attemptPoolPrompt.applies && attemptPoolPrompt.mode === 'override') {
                 const callerInput = !officialTraffic
@@ -4716,7 +4723,10 @@ export function createHandleProtocol(deps) {
                     logBag.hop_meta = { ...logBag.hop_meta, cli_zero_role_system: 'folded' }
                   }
                 }
-                hopBody = applyCrsUnofficialPersona(prepareCliPersonaInput(callerInput, effectiveCliPersona), {
+                const personaInput = prepareCliPersonaInput(callerInput, effectiveCliPersona, {
+                  preserveCallerCache: callerCacheOwned,
+                })
+                hopBody = applyCrsUnofficialPersona(personaInput, {
                   forceConfigured: true,
                   routingFile: routingConfigPath,
                   cacheTtl: requestedCacheTtl,
@@ -4738,9 +4748,8 @@ export function createHandleProtocol(deps) {
               repaired: thinkingRepaired,
               cacheTtl: requestedCacheTtl,
               requestContext,
-              skipCacheInject:
-                resolvePoolCacheInjectMode(effectivePool) === 'passthrough' &&
-                !callerHasAnyCacheControl(hopBody),
+              skipCacheInject: resolvePoolCacheInjectMode(effectivePool) === 'passthrough' && !callerCacheOwned,
+              callerCache: callerCacheOwned,
               preserveSystem: cliPoolPassthrough,
               preserveCacheTtl: effectiveOfficialPassthrough && !cacheControlRepaired,
               preserveThinkingBlocks: preserveCliHopThinkingBlocks,

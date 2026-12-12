@@ -811,12 +811,16 @@ for (const backend of ['cli', 'api']) {
 }
 
 for (const preset of ['official', 'official_full']) {
-  test(`CLI ${preset} fills 1h after removing implicit 5m tool markers`, async (t) => {
+  // A caller tool marker is the caller's cache policy and passes through, unless
+  // cli-node stamps system markers behind it that Node cannot order or budget
+  // (fixed official_full renders 2). Either way the wire stays 1h-only here.
+  const keepsCallerTool = preset === 'official'
+  test(`CLI ${preset} ${keepsCallerTool ? 'keeps' : 'removes'} a caller tool marker and fills 1h`, async (t) => {
     const out = await outbound(t, {
       preset,
       input: { tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: control() }] },
     })
-    assert.equal(out.tools[0].cache_control, undefined)
+    assert.deepEqual(out.tools[0].cache_control, keepsCallerTool ? control('1h') : undefined)
     assert.ok(listCacheMarkers(out).every((marker) => marker.ttl === '1h'))
   })
 

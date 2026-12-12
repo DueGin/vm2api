@@ -47,6 +47,7 @@ import {
 } from '../identity/official-cc-system-2.1.241.mjs'
 import {
   applyMessageBreakpoints,
+  callerSystemCacheControl,
   DEFAULT_CACHE_TTL,
   fillMissingCacheTtl,
   normalizeCacheTtl,
@@ -191,11 +192,29 @@ function textOf(block) {
  * already has that identity keeps its second block; anything else is joined
  * behind a fresh identity.
  */
-export function officialSystemTemplate(system, ttl = DEFAULT_CACHE_TTL) {
+export function officialSystemTemplate(system, ttl = DEFAULT_CACHE_TTL, { callerOwned = false } = {}) {
   const blocks = Array.isArray(system) ? system : system == null || system === '' ? [] : [system]
   const texts = blocks.map(textOf).filter((text) => text.trim())
   const identityAt = texts.findIndex((text) => text.trim() === CRS_OFFICIAL_CLI_SYSTEM)
   const body = identityAt >= 0 ? texts.slice(identityAt + 1).join('\n\n') : texts.join('\n\n')
+  if (callerOwned) {
+    // The caller owns the cache policy: no gateway markers. An identity block
+    // keeps its own marker; the joined body ends where the caller's system
+    // ended, so the caller's last marker behind the identity still covers the
+    // same prefix.
+    const marked = blocks.filter((block) => textOf(block).trim())
+    const identityControl = identityAt >= 0 ? marked[identityAt]?.cache_control : null
+    const tailControl = callerSystemCacheControl({ system: identityAt >= 0 ? marked.slice(identityAt + 1) : marked })
+    const identity = { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }
+    if (identityControl && typeof identityControl === 'object') identity.cache_control = { ...identityControl }
+    const out = [identity]
+    if (body.trim()) {
+      out.push({ type: 'text', text: body, ...(tailControl ? { cache_control: { ...tailControl } } : {}) })
+    } else if (tailControl && !identity.cache_control) {
+      identity.cache_control = { ...tailControl }
+    }
+    return out
+  }
   const marker = { type: 'ephemeral', ttl: normalizeCacheTtl(ttl) }
   const out = [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM, cache_control: { ...marker } }]
   if (body.trim()) out.push({ type: 'text', text: body, cache_control: { ...marker } })
@@ -260,6 +279,11 @@ function stampMessageTail(messages, index, ttl) {
     return
   }
 }
+/** cli-node splits harness from guidance at this literal and stamps both halves. */
+function hasDynamicBoundary(system) {
+  return Array.isArray(system) && system.some((block) => textOf(block).trim() === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+}
+
 /** Tool-cache cleanup must not remove caller or panel-controlled eager streaming. */
 function stripToolCacheControl(tools, { preserveCacheControl = false } = {}) {
   if (!Array.isArray(tools)) return tools
@@ -276,9 +300,13 @@ function stripToolCacheControl(tools, { preserveCacheControl = false } = {}) {
   return changed ? next : tools
 }
 
-/** Clean official CLI-owned controls before rendering and budgeting template markers. */
-export function prepareCliPersonaInput(body, preset) {
-  if (preset === 'zero') return body
+/**
+ * Clean official CLI-owned controls before rendering and budgeting template markers.
+ * A caller that sent its own cache policy keeps its automatic cache and tool
+ * markers; the template then budgets around them (mergeTemplateCache).
+ */
+export function prepareCliPersonaInput(body, preset, { preserveCallerCache = false } = {}) {
+  if (preset === 'zero' || preserveCallerCache) return body
   const { cache_control: _automatic, ...out } = body
   if (Array.isArray(out.tools)) out.tools = stripToolCacheControl(out.tools)
   return out
@@ -348,6 +376,9 @@ export function prepareCliHopBody(
     officialTraffic = null,
     fixedOfficial = false,
     skipCacheInject = false,
+    // The caller sent at least one cache field: forward its markers as-is and
+    // add none of the gateway's own message anchors.
+    callerCache = false,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
@@ -430,7 +461,7 @@ export function prepareCliHopBody(
   body = stripInvalidThinkingBlocks(body, { preserveThinkingBlocks })
   body = ensureOutputConfigSchema(body)
 
-  if (preparedZero && !preserveSystem && !requestContext && body.cache_control != null) {
+  if (!requestContext && body.cache_control != null && (callerCache || (preparedZero && !preserveSystem))) {
     // Auto-repair non-conforming caller markers before materializing automatic cache.
     body = repairCacheBreakpoints(body, { limit: 4, fallbackTtl: cacheTtl, fillMissing: false })
     body = materializeAutomaticCache(body)
@@ -441,8 +472,12 @@ export function prepareCliHopBody(
   const fixedBudgetLimit = fixedDirectSpec ? Math.max(0, 4 - fixedReservedSystem) : 4
   if (!requestContext) {
     if (!shaped && !preparedZero && !fixedDirectSpec && !skipCacheInject) {
-      body = { ...body, system: officialSystemTemplate(body.system, cacheTtl) }
-      body.messages = officialMessageMarker(body.messages, cacheTtl)
+      if (callerCache) {
+        body = { ...body, system: officialSystemTemplate(body.system, cacheTtl, { callerOwned: true }) }
+      } else {
+        body = { ...body, system: officialSystemTemplate(body.system, cacheTtl) }
+        body.messages = officialMessageMarker(body.messages, cacheTtl)
+      }
     }
     // Zero owns its system layout, but does not assemble message breakpoints.
     // Only supply a fallback when the caller has no explicit cache policy:
@@ -455,12 +490,19 @@ export function prepareCliHopBody(
         (Array.isArray(body.tools) && body.tools.some(hasMarker)) ||
         (Array.isArray(body.messages) &&
           body.messages.some((message) => Array.isArray(message?.content) && message.content.some(hasMarker)))
-      if (!hasCallerMarkers) body.messages = officialMessageMarker(body.messages, cacheTtl)
+      if (!hasCallerMarkers && !callerCache) body.messages = officialMessageMarker(body.messages, cacheTtl)
     }
     // Keep official tool-marker cleanup before counting available slots. A
     // caller's 5m tool marker must not precede a template-owned 1h system marker.
+    // A caller-owned tool marker survives unless cli-node stamps system markers
+    // of its own after it (direct-spec official_full, or a template that keeps
+    // the dynamic boundary): Node cannot see or order those.
+    const keepCallerTools = callerCache && fixedReservedSystem === 0 && !hasDynamicBoundary(body.system)
     if (Array.isArray(body.tools)) {
-      body = { ...body, tools: stripToolCacheControl(body.tools, { preserveCacheControl: zeroFallback }) }
+      body = {
+        ...body,
+        tools: stripToolCacheControl(body.tools, { preserveCacheControl: zeroFallback || keepCallerTools }),
+      }
     }
     // Rewritten hops fill omitted TTLs from the configured default so an
     // unmarked ttl does not fall back to implicit 5m and shorten later anchors.
@@ -471,7 +513,7 @@ export function prepareCliHopBody(
       // Never inject officialSystemTemplate here; preserve message/relocated markers
       // within the remaining budget and supply a fallback message anchor only if none exists.
       const markers = listCacheMarkers(body)
-      if (!markers.some((marker) => marker.section === 'messages') && fixedBudgetLimit > 0) {
+      if (!callerCache && !markers.some((marker) => marker.section === 'messages') && fixedBudgetLimit > 0) {
         const ttl = markers.some((marker) => marker.ttl !== '1h') ? '5m' : cacheTtl
         body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, fixedBudgetLimit))
       }
@@ -498,7 +540,7 @@ export function prepareCliHopBody(
       const shapedFallback = shaped && !preserveSystem
       if (shapedFallback) {
         const markers = listCacheMarkers(body)
-        if (!markers.some((marker) => marker.section === 'messages')) {
+        if (!callerCache && !markers.some((marker) => marker.section === 'messages')) {
           const available = Math.max(0, 4 - markers.length)
           // A missing TTL means 5m. A later 1h marker would be rejected; keep
           // existing prefix TTLs intact and only shorten our new message markers.
@@ -508,11 +550,14 @@ export function prepareCliHopBody(
         // These CLI presets always stamp both system boundaries, including one
         // Node may have unmarked while preserving interpolated caller anchors.
         // Budget the final wire shape, retaining the newest message anchors.
+        // A template without the dynamic boundary has no boundaries to stamp, so
+        // a caller-owned policy gets the whole four-marker budget.
         if (personaPreset === 'official' || personaPreset === 'official_full') {
           const markers = listCacheMarkers(body)
           const prefixCount = markers.filter((marker) => marker.section !== 'messages').length
           const messages = markers.filter((marker) => marker.section === 'messages')
-          const excess = messages.length - Math.max(0, 4 - Math.max(2, prefixCount))
+          const reserved = callerCache && !hasDynamicBoundary(body.system) ? 0 : 2
+          const excess = messages.length - Math.max(0, 4 - Math.max(reserved, prefixCount))
           if (excess > 0) {
             const drop = new Set(messages.slice(0, excess).map((marker) => `${marker.index}:${marker.blockIndex}`))
             body.messages = body.messages.map((message, index) => {

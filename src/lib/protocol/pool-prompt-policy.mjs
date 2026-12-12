@@ -136,11 +136,20 @@ export function resolvePoolCacheInjectMode(effectivePool = null) {
   return POOL_CACHE_INJECT_MODES.includes(raw) ? raw : 'always'
 }
 
-/** True when the request carries at least one cache_control field anywhere. */
+/**
+ * True when the request carries at least one cache_control field anywhere:
+ * top-level automatic cache, tools, system blocks, message blocks, or blocks
+ * nested inside tool_result content.
+ */
 export function callerHasAnyCacheControl(body) {
   if (!body || typeof body !== 'object') return false
+  if (body.cache_control != null) return true
+  const blockHas = (block) =>
+    block != null &&
+    typeof block === 'object' &&
+    (block.cache_control != null || (Array.isArray(block.content) && block.content.some(blockHas)))
   if (Array.isArray(body.system)) {
-    if (body.system.some((block) => block?.cache_control != null)) return true
+    if (body.system.some(blockHas)) return true
   } else if (body.system?.cache_control != null) {
     return true
   }
@@ -148,9 +157,7 @@ export function callerHasAnyCacheControl(body) {
   if (Array.isArray(body.messages)) {
     for (const message of body.messages) {
       if (message?.cache_control != null) return true
-      if (Array.isArray(message?.content)) {
-        if (message.content.some((block) => block?.cache_control != null)) return true
-      }
+      if (Array.isArray(message?.content) && message.content.some(blockHas)) return true
     }
   }
   return false
