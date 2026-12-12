@@ -293,8 +293,10 @@ unixTest('no caller cache field: the gateway still supplies its default message 
 })
 
 unixTest(
-  'direct-spec official_full (no custom template) still reserves the two system slots cli-node stamps',
+  'direct-spec official_full (no custom template): all four caller breakpoints and a tool marker pass',
   async (t) => {
+    // cli-node renders this system from prompt_spec and stamps no marker of its
+    // own on the wire, so a caller-owned policy keeps the whole budget.
     const { out } = await dispatch(
       t,
       {
@@ -309,9 +311,28 @@ unixTest(
       },
       { template: null },
     )
-    const messageMarkers = listCacheMarkers(out).filter((marker) => marker.section === 'messages')
-    assert.ok(messageMarkers.length <= 2, markedTexts(out).join(' | '))
-    assert.ok(markerOn(out, 'THIRD_USER_BLOCK'), 'the newest caller anchors are the ones kept')
+    assert.equal(listCacheMarkers(out).length, 4, markedTexts(out).join(' | '))
+    for (const needle of ['CALLER_SYSTEM_PREFIX', 'FIRST_USER_BLOCK', 'SECOND_USER_BLOCK', 'THIRD_USER_BLOCK']) {
+      assert.ok(markerOn(out, needle), `${needle} lost its breakpoint: ${markedTexts(out).join(' | ')}`)
+    }
+    const { out: withTool } = await dispatch(
+      t,
+      {
+        system: 'Short caller system.',
+        tools: [
+          {
+            name: 'lookup_record',
+            description: 'Look up a record.',
+            input_schema: { type: 'object', properties: { id: { type: 'string' } } },
+            cache_control: eph('5m'),
+          },
+        ],
+        messages: [user(text('LONG_USER_SEGMENT'), text('Reply with OK'))],
+      },
+      { template: null },
+    )
+    assert.deepEqual(withTool.tools[0].cache_control, eph('5m'), markedTexts(withTool).join(' | '))
+    assert.equal(listCacheMarkers(withTool).length, 1, markedTexts(withTool).join(' | '))
   },
 )
 
