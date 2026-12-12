@@ -53,6 +53,7 @@ import {
   normalizeCacheTtl,
   listCacheMarkers,
   materializeAutomaticCache,
+  removeCacheControlFields,
   repairCacheBreakpoints,
 } from './cache-ttl.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
@@ -375,6 +376,8 @@ export function prepareCliHopBody(
     personaPreset = null,
     officialTraffic = null,
     fixedOfficial = false,
+    // Pool cache_inject_mode=passthrough and the caller sent no cache field:
+    // the hop leaves with no marker at all, template-owned ones included.
     skipCacheInject = false,
     // The caller sent at least one cache field: forward its markers as-is and
     // add none of the gateway's own message anchors.
@@ -583,6 +586,9 @@ export function prepareCliHopBody(
       }
     }
   }
+  // Every branch (direct spec, shaped template, zero, plain) may have added or
+  // kept gateway markers above; none of them is the caller's here.
+  if (!requestContext && skipCacheInject && !callerCache) body = removeCacheControlFields(body)
   const prepared = applyEagerToolStreaming(body, routing)
   return preserveSystem
     ? prepared

@@ -176,8 +176,8 @@ export const JEV_PROFILE_LABELS: Record<JevProfile, string> = {
 }
 
 export const CACHE_INJECT_MODE_LABELS: Record<CacheInjectMode, string> = {
-  always: '始终注入（默认）',
-  passthrough: '下游不传则不注入',
+  always: '下游没传则补默认断点（默认）',
+  passthrough: '下游没传则不缓存',
 }
 
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {

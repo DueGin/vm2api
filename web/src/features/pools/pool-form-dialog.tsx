@@ -354,6 +354,11 @@ export function PoolFormDialog({
                     ))}
                   </SelectContent>
                 </Select>
+                <p className='text-xs text-muted-foreground'>
+                  下游带了 cache_control
+                  时一律原样透传；此项只决定下游没带时网关是否补断点（cli-node
+                  内核）。
+                </p>
               </div>
 
               <div className='space-y-1.5'>
