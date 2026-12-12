@@ -4743,6 +4743,21 @@ export function createHandleProtocol(deps) {
               }
               for (const policy of extra.repairs || []) hopBody = repairAnthropicRequest(hopBody, policy)
             }
+            // Resolved before hop preparation: the sections cli-node renders decide
+            // whether it stamps system markers of its own (core prompt / guidance).
+            const cliResolvedSpec = !requestContext
+              ? resolveSystemPromptSpec({
+                  routing: routingNow,
+                  slot: selected.vm,
+                  poolPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
+                  identity,
+                  officialPassthrough: effectiveOfficialPassthrough,
+                  strictPassthrough: false,
+                  // vm2api already handled caller system relocation before cli-node dispatch.
+                  relocateCallerSystem: false,
+                  callerSystemPolicy: cliDirectSpecOfficial ? 'replace' : null,
+                })
+              : null
             hopBody = prepareCliHopBody(hopBody, {
               stream: upstreamStream,
               repaired: thinkingRepaired,
@@ -4760,6 +4775,9 @@ export function createHandleProtocol(deps) {
                 !requestContext && !effectiveOfficialPassthrough && !cliPoolPassthrough ? effectiveCliPersona : null,
               officialTraffic,
               fixedOfficial: cliDirectSpecOfficial,
+              fixedSpecStampsSystem:
+                cliResolvedSpec?.sections?.core_prompt !== false ||
+                cliResolvedSpec?.sections?.behavior_guidance !== false,
             })
             if (cliDirectSpecOfficial) delete hopBody.system
             if (attemptReplayScope) {
@@ -4844,22 +4862,8 @@ export function createHandleProtocol(deps) {
             const cliPoolSystemApplied =
               attemptPoolPrompt.applies &&
               (attemptPoolPrompt.mode === 'append' || attemptPoolPrompt.mode === 'override')
-            const cliPromptSpec = !requestContext
-              ? compileSpecForCliNode(
-                  resolveSystemPromptSpec({
-                    routing: routingNow,
-                    slot: selected.vm,
-                    poolPolicy: attemptPoolPrompt.applies ? attemptPoolPrompt : null,
-                    identity,
-                    officialPassthrough: effectiveOfficialPassthrough,
-                    strictPassthrough: false,
-                    // vm2api already handled caller system relocation before cli-node dispatch.
-                    relocateCallerSystem: false,
-                    callerSystemPolicy: cliDirectSpecOfficial ? 'replace' : null,
-                  }),
-                  hopBody,
-                  { poolSystemApplied: cliPoolSystemApplied },
-                ).promptSpec
+            const cliPromptSpec = cliResolvedSpec
+              ? compileSpecForCliNode(cliResolvedSpec, hopBody, { poolSystemApplied: cliPoolSystemApplied }).promptSpec
               : null
             const cliHideEnabled =
               !requestContext &&

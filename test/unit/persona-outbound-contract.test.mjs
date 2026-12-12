@@ -811,14 +811,16 @@ for (const backend of ['cli', 'api']) {
 }
 
 for (const preset of ['official', 'official_full']) {
-  // A caller tool marker is the caller's cache policy and passes through; the
-  // omitted TTL is filled from the configured default, so the wire is 1h-only.
-  test(`CLI ${preset} keeps a caller tool marker and fills 1h`, async (t) => {
+  // A caller tool marker is the caller's cache policy and passes through, unless
+  // cli-node stamps system markers behind it that Node cannot order or budget
+  // (fixed official_full renders 2). Either way the wire stays 1h-only here.
+  const keepsCallerTool = preset === 'official'
+  test(`CLI ${preset} ${keepsCallerTool ? 'keeps' : 'removes'} a caller tool marker and fills 1h`, async (t) => {
     const out = await outbound(t, {
       preset,
       input: { tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: control() }] },
     })
-    assert.deepEqual(out.tools[0].cache_control, control('1h'))
+    assert.deepEqual(out.tools[0].cache_control, keepsCallerTool ? control('1h') : undefined)
     assert.ok(listCacheMarkers(out).every((marker) => marker.ttl === '1h'))
   })
 
@@ -831,11 +833,17 @@ for (const preset of ['official', 'official_full']) {
       }))
       messages.push({ role: 'user', content: [text('Continue', null)] })
       const out = await outbound(t, { preset, backend, input: { messages } })
-      // Caller-owned markers keep the whole budget on both backends: under fixed
-      // prompt_spec replacement cli-node stamps no system marker of its own.
-      assert.equal(listCacheMarkers(out).length, 4)
+      // Under fixed prompt_spec replacement, CLI `official_full` reserves 2 system
+      // markers (keeping 2 message markers), while CLI `official` reserves 0 system
+      // markers (keeping all 4 message markers). API forwarding keeps all 4.
+      const reservesTwoSystemMarkers = backend === 'cli' && preset === 'official_full'
+      assert.equal(listCacheMarkers(out).length, reservesTwoSystemMarkers ? 2 : 4)
       assert.ok(listCacheMarkers(out).every((marker) => marker.section === 'messages'))
       const expected = structuredClone(messages)
+      if (reservesTwoSystemMarkers) {
+        delete expected[0].content[0].cache_control
+        delete expected[1].content[0].cache_control
+      }
       assert.deepEqual(
         out.messages.filter((message) => message.role !== 'system'),
         expected,

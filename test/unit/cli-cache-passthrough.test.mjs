@@ -32,7 +32,7 @@ const text = (t, cc) => (cc ? { type: 'text', text: t, cache_control: cc } : { t
 const user = (...content) => ({ role: 'user', content })
 const assistant = (t) => ({ role: 'assistant', content: [text(t)] })
 
-async function dispatch(t, input, { template = MICRO_TEMPLATE, headers = {} } = {}) {
+async function dispatch(t, input, { template = MICRO_TEMPLATE, headers = {}, compat = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cli-cache-passthrough-'))
   const vm = { id: 'vm-cli-cache', official_cc_inference: 'cli-hop', persona_preset: 'official_full' }
   const runDir = path.join(root, 'vms', vm.id, 'run')
@@ -66,6 +66,7 @@ async function dispatch(t, input, { template = MICRO_TEMPLATE, headers = {} } = 
       overlay_preset: 'off',
       cache_ttl: '5m',
       ...(template ? { persona_templates: { official_full: template } } : {}),
+      ...compat,
     },
     inference: { engine: 'rust' },
     failover: {},
@@ -292,49 +293,63 @@ unixTest('no caller cache field: the gateway still supplies its default message 
   assert.ok(markerOn(out, 'THIRD'), markedTexts(out).join(' | '))
 })
 
-unixTest(
-  'direct-spec official_full (no custom template): all four caller breakpoints and a tool marker pass',
-  async (t) => {
-    // cli-node renders this system from prompt_spec and stamps no marker of its
-    // own on the wire, so a caller-owned policy keeps the whole budget.
-    const { out } = await dispatch(
-      t,
-      {
-        system: [text('CALLER_SYSTEM_PREFIX', eph('5m'))],
-        messages: [
-          user(text('FIRST_USER_BLOCK', eph('5m'))),
-          assistant('OK'),
-          user(text('SECOND_USER_BLOCK', eph('5m'))),
-          assistant('OK'),
-          user(text('THIRD_USER_BLOCK', eph('5m')), text('Reply with OK')),
-        ],
-      },
-      { template: null },
-    )
-    assert.equal(listCacheMarkers(out).length, 4, markedTexts(out).join(' | '))
-    for (const needle of ['CALLER_SYSTEM_PREFIX', 'FIRST_USER_BLOCK', 'SECOND_USER_BLOCK', 'THIRD_USER_BLOCK']) {
-      assert.ok(markerOn(out, needle), `${needle} lost its breakpoint: ${markedTexts(out).join(' | ')}`)
-    }
-    const { out: withTool } = await dispatch(
-      t,
-      {
-        system: 'Short caller system.',
-        tools: [
-          {
-            name: 'lookup_record',
-            description: 'Look up a record.',
-            input_schema: { type: 'object', properties: { id: { type: 'string' } } },
-            cache_control: eph('5m'),
-          },
-        ],
-        messages: [user(text('LONG_USER_SEGMENT'), text('Reply with OK'))],
-      },
-      { template: null },
-    )
-    assert.deepEqual(withTool.tools[0].cache_control, eph('5m'), markedTexts(withTool).join(' | '))
-    assert.equal(listCacheMarkers(withTool).length, 1, markedTexts(withTool).join(' | '))
-  },
-)
+// Panel「完整官方提示词」with 核心提示词 / 行为指引 / 环境注入 off: identity + caller prompt only.
+const MICRO_SECTIONS = {
+  persona_block_presets: { official_full: { harness: false, guidance: false } },
+  persona_env_presets: { official_full: false },
+  persona_guidance_presets: { official_full: false },
+}
+const FOUR_CALLER_MARKERS = {
+  system: [text('CALLER_SYSTEM_PREFIX', eph('5m'))],
+  messages: [
+    user(text('FIRST_USER_BLOCK', eph('5m'))),
+    assistant('OK'),
+    user(text('SECOND_USER_BLOCK', eph('5m'))),
+    assistant('OK'),
+    user(text('THIRD_USER_BLOCK', eph('5m')), text('Reply with OK')),
+  ],
+}
+const TOOL_MARKER_ONLY = {
+  system: 'Short caller system.',
+  tools: [
+    {
+      name: 'lookup_record',
+      description: 'Look up a record.',
+      input_schema: { type: 'object', properties: { id: { type: 'string' } } },
+      cache_control: eph('5m'),
+    },
+  ],
+  messages: [user(text('LONG_USER_SEGMENT'), text('Reply with OK'))],
+}
+
+unixTest('direct-spec official_full with core prompt and guidance off: every caller marker passes', async (t) => {
+  // cli-node stamps its own system markers on the core prompt and guidance;
+  // with both off it stamps none, so a caller-owned policy keeps the budget.
+  const { out } = await dispatch(t, FOUR_CALLER_MARKERS, { template: null, compat: MICRO_SECTIONS })
+  assert.equal(listCacheMarkers(out).length, 4, markedTexts(out).join(' | '))
+  for (const needle of ['CALLER_SYSTEM_PREFIX', 'FIRST_USER_BLOCK', 'SECOND_USER_BLOCK', 'THIRD_USER_BLOCK']) {
+    assert.ok(markerOn(out, needle), `${needle} lost its breakpoint: ${markedTexts(out).join(' | ')}`)
+  }
+  const { out: withTool } = await dispatch(t, TOOL_MARKER_ONLY, { template: null, compat: MICRO_SECTIONS })
+  assert.deepEqual(withTool.tools[0].cache_control, eph('5m'), markedTexts(withTool).join(' | '))
+  assert.equal(listCacheMarkers(withTool).length, 1, markedTexts(withTool).join(' | '))
+})
+
+unixTest('direct-spec official_full with the core prompt or guidance on still reserves two system slots', async (t) => {
+  const { out } = await dispatch(t, FOUR_CALLER_MARKERS, { template: null })
+  const messageMarkers = listCacheMarkers(out).filter((marker) => marker.section === 'messages')
+  assert.equal(messageMarkers.length, 2, markedTexts(out).join(' | '))
+  assert.ok(markerOn(out, 'SECOND_USER_BLOCK') && markerOn(out, 'THIRD_USER_BLOCK'), 'the newest two are kept')
+  const { out: withTool } = await dispatch(t, TOOL_MARKER_ONLY, { template: null })
+  assert.equal(withTool.tools[0].cache_control, undefined, markedTexts(withTool).join(' | '))
+  const guidanceOnly = { persona_block_presets: { official_full: { harness: false, guidance: true } } }
+  const { out: partial } = await dispatch(t, FOUR_CALLER_MARKERS, { template: null, compat: guidanceOnly })
+  assert.equal(
+    listCacheMarkers(partial).filter((marker) => marker.section === 'messages').length,
+    2,
+    markedTexts(partial).join(' | '),
+  )
+})
 
 unixTest('a custom template that keeps the dynamic boundary still reserves the two system slots', async (t) => {
   const { out } = await dispatch(

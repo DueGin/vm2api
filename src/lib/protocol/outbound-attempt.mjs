@@ -379,6 +379,9 @@ export function prepareCliHopBody(
     // The caller sent at least one cache field: forward its markers as-is and
     // add none of the gateway's own message anchors.
     callerCache = false,
+    // Direct-spec only: the rendered prompt_spec keeps the core prompt or the
+    // behavior guidance, the blocks cli-node stamps its own system markers on.
+    fixedSpecStampsSystem = true,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
@@ -468,12 +471,13 @@ export function prepareCliHopBody(
   } else if (Object.prototype.hasOwnProperty.call(body, 'cache_control')) {
     delete body.cache_control
   }
-  // Direct-spec official_full reserves two system slots for the gateway's own
-  // defaults. A caller-owned policy gets the whole budget: on the wire cli-node
-  // stamps no system marker of its own there (179 probe, 2026-12-12: with Node
-  // markers stripped nothing was cached, and a stable tools prefix was never
-  // read back), so the reservation only cut caller anchors.
-  const fixedReservedSystem = fixedDirectSpec && !callerCache ? (personaPreset === 'official_full' ? 2 : 0) : 0
+  // Direct-spec official_full reserves two system slots for the markers cli-node
+  // stamps on the core prompt and behavior guidance. With both sections off it
+  // stamps none (179 probe, 2026-12-12: with Node markers stripped nothing was
+  // cached, and a stable tools prefix was never read back), so a caller-owned
+  // policy then keeps the whole budget instead of losing its oldest anchors.
+  const fixedReservedSystem =
+    fixedDirectSpec && (!callerCache || fixedSpecStampsSystem) ? (personaPreset === 'official_full' ? 2 : 0) : 0
   const fixedBudgetLimit = fixedDirectSpec ? Math.max(0, 4 - fixedReservedSystem) : 4
   if (!requestContext) {
     if (!shaped && !preparedZero && !fixedDirectSpec && !skipCacheInject) {
@@ -500,9 +504,9 @@ export function prepareCliHopBody(
     // Keep official tool-marker cleanup before counting available slots. A
     // caller's 5m tool marker must not precede a template-owned 1h system marker.
     // A caller-owned tool marker survives unless cli-node stamps system markers
-    // of its own after it (a template that keeps the dynamic boundary): Node
-    // cannot see or order those.
-    const keepCallerTools = callerCache && !hasDynamicBoundary(body.system)
+    // of its own after it (direct-spec with the core prompt or guidance on, or a
+    // template that keeps the dynamic boundary): Node cannot see or order those.
+    const keepCallerTools = callerCache && fixedReservedSystem === 0 && !hasDynamicBoundary(body.system)
     if (Array.isArray(body.tools)) {
       body = {
         ...body,
