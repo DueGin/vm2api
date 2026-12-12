@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
+import type { SchedulerPool } from '@/types/panel-pools'
 import type { VmRoutingConfig } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
@@ -36,6 +37,14 @@ import { PlatformChip } from '@/components/platform-chip'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
+  PromptModeBadge,
+  ProviderScopeBadge,
+} from '@/features/pools/pool-badges'
+import {
+  SCHEDULER_POOLS_KEY,
+  schedulerPoolsQueryOptions,
+} from '@/features/pools/queries'
+import {
   CreateExitField,
   useCreateExit,
   type CreateExit,
@@ -50,6 +59,11 @@ import {
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
+import {
+  checkNewSlotPools,
+  poolsForNewSlot,
+  type NewSlotPoolCheck,
+} from '@/features/vm/create-vm-pools'
 import {
   TCG_WARNING,
   VM_DISK_GB_MAX,
@@ -120,6 +134,12 @@ type CreateVmResponse = {
   start_error?: string
   /** 指定出口在创建瞬间没绑上（被别处占满等）。 */
   proxy_error?: string
+  /** 实际加入的分组池（只在提交了 pool_ids 时返回）。 */
+  pools_joined?: string[]
+  /** 槽位已建好但没能加入分组池。 */
+  pool_error?: string
+  /** CRAG 跨 System Prompt 模式等风控提示。 */
+  pool_warnings?: string[]
 }
 
 /**
@@ -148,7 +168,26 @@ const MEMORY_SHORT: Record<VmMemoryOption, string> = {
   '16g': '16G',
 }
 
-type CreateVmResult = { id: string; startError: string; proxyError: string }
+type CreateVmResult = {
+  id: string
+  startError: string
+  proxyError: string
+  poolError: string
+  poolWarnings: string[]
+  poolsJoined: number
+}
+
+/** 创建时可选加入的分组池（仅管理员）。 */
+export interface CreateVmPoolsDraft {
+  /** 按平台过滤后能加入的池。 */
+  options: SchedulerPool[]
+  loading: boolean
+  failed: boolean
+  /** 当前平台下仍有效的勾选。 */
+  selected: SchedulerPool[]
+  toggle: (id: string, on: boolean) => void
+  check: NewSlotPoolCheck
+}
 
 /** 创建表单的草稿：表单与规格单读同一份。 */
 export interface CreateVmDraft {
@@ -192,7 +231,9 @@ export interface CreateVmDraft {
   /** 管理员 + Claude 容器槽才显示勾选项并提交。 */
   desktopAllowed: boolean
   create: UseMutationResult<CreateVmResult, Error, void>
-  /** 预检未过 / KVM 仍在检测：提交按钮禁用。 */
+  /** 仅管理员有：创建后直接加入的分组池。 */
+  pools?: CreateVmPoolsDraft
+  /** 预检未过 / KVM 仍在检测 / 分组池勾选冲突：提交按钮禁用。 */
   blocked: boolean
   placementChecks: PreflightCheck[]
 }
@@ -405,6 +446,17 @@ export function useCreateVmDraft({
     me.data?.role === 'admin' &&
     platform === 'anthropic' &&
     runtimeType !== 'kvm'
+  // 分组池只有管理员能管（后端同口径），普通用户不拉池列表也不提交。
+  const isAdmin = me.data?.role === 'admin'
+  const [poolIds, setPoolIds] = useState<string[]>([])
+  const poolsQ = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
+  const poolOptions = poolsForNewSlot(poolsQ.data || [], platform)
+  // 切换平台后不适用的勾选自动失效，不提交。
+  const selectedPools = poolOptions.filter((p) => poolIds.includes(p.id))
+  const poolCheck = checkNewSlotPools(selectedPools, {
+    platform,
+    crag: platform === 'anthropic' && dataplane === 'crag',
+  })
 
   const create = useMutation({
     mutationFn: async () => {
@@ -441,20 +493,31 @@ export function useCreateVmDraft({
             ...(desktopAllowed && desktop ? { desktop: true } : {}),
             ...createMachinePayload({ runtimeType, memory, vcpus, diskGb }),
           }
+      const poolPayload =
+        isAdmin && selectedPools.length
+          ? { pool_ids: selectedPools.map((p) => p.id) }
+          : {}
       const data = await api<CreateVmResponse>('/api/panel/vms/create', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, ...poolPayload }),
       })
       return {
         id: data.id || data.vm_id || data.vm?.id || id || '',
         startError: data.start_error || '',
         proxyError: data.proxy_error || '',
+        poolError: data.pool_error || '',
+        poolWarnings: data.pool_warnings || [],
+        poolsJoined: data.pools_joined?.length || 0,
       }
     },
     onSuccess: async (created) => {
       if (created.proxyError) {
         toast.warning(`出口未绑定：${created.proxyError}`)
       }
+      if (created.poolError) {
+        toast.warning(`未能加入分组池：${created.poolError}`)
+      }
+      for (const warning of created.poolWarnings) toast.warning(warning)
       if (created.startError) {
         toast.warning(
           created.id
@@ -468,6 +531,9 @@ export function useCreateVmDraft({
       await Promise.all([
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+        ...(created.poolsJoined
+          ? [qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY })]
+          : []),
       ])
       // 拿不到 id 时不回调：导入流程会把空 id 当成取消选中。
       if (created.id) onCreated?.(created.id)
@@ -482,7 +548,7 @@ export function useCreateVmDraft({
   })
 
   return {
-    isAdmin: me.data?.role === 'admin',
+    isAdmin,
     pinnedAfter,
     platform,
     setPlatform: (next: Platform) => {
@@ -530,9 +596,30 @@ export function useCreateVmDraft({
     setDesktop,
     desktopAllowed,
     create,
-    blocked: isHostCodex
-      ? false
-      : (platform !== 'openai' && placement.blocked) || kvmPending,
+    ...(isAdmin
+      ? {
+          pools: {
+            options: poolOptions,
+            loading: poolsQ.isPending,
+            failed: poolsQ.isError,
+            selected: selectedPools,
+            toggle: (id: string, on: boolean) =>
+              setPoolIds((prev) =>
+                on
+                  ? prev.includes(id)
+                    ? prev
+                    : [...prev, id]
+                  : prev.filter((x) => x !== id)
+              ),
+            check: poolCheck,
+          },
+        }
+      : {}),
+    blocked:
+      Boolean(poolCheck.blocked) ||
+      (isHostCodex
+        ? false
+        : (platform !== 'openai' && placement.blocked) || kvmPending),
     placementChecks:
       platform === 'openai' ? [] : preflightChecksFromError(create.error),
   }
@@ -607,6 +694,7 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
           <span className='text-muted-foreground'>自动编号</span>
         ),
       },
+      ...poolSpecRows(d),
     ]
   }
   return [
@@ -651,7 +739,87 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         <span className='text-muted-foreground'>自动编号</span>
       ),
     },
+    ...poolSpecRows(d),
   ]
+}
+
+function poolSpecRows(d: CreateVmDraft): SpecRow[] {
+  if (!d.pools?.selected.length) return []
+  return [
+    {
+      label: '分组池',
+      value: d.pools.selected.map((p) => p.name).join('、'),
+    },
+  ]
+}
+
+function CreatePoolsSection({ pools }: { pools: CreateVmPoolsDraft }) {
+  const summary = pools.selected.length
+    ? pools.selected.map((p) => p.name).join('、')
+    : '不加入'
+  return (
+    <Section
+      title='分组池'
+      hint='可选。勾选的池会在创建时直接收进这个槽位（启用、主力成员）；权重与编排到「分组池」页调整。'
+      summary={summary}
+      summaryCaution={Boolean(pools.check.blocked)}
+    >
+      {pools.loading ? (
+        <p className='text-xs text-muted-foreground'>正在加载分组池…</p>
+      ) : pools.failed ? (
+        <p className='text-xs text-[color:var(--status-bad)]'>
+          分组池列表加载失败，本次不会加入分组池。
+        </p>
+      ) : pools.options.length === 0 ? (
+        <p className='text-xs text-muted-foreground'>
+          没有适用于这个平台的分组池。
+        </p>
+      ) : (
+        <div className='max-h-48 space-y-1 overflow-y-auto rounded-md border bg-background p-2'>
+          {pools.options.map((pool) => (
+            <label
+              key={pool.id}
+              className='flex cursor-pointer flex-wrap items-center gap-2 rounded px-1.5 py-1 text-xs hover:bg-muted/50'
+            >
+              <Checkbox
+                checked={pools.selected.some((p) => p.id === pool.id)}
+                onCheckedChange={(v) => pools.toggle(pool.id, v === true)}
+                aria-label={`加入分组池 ${pool.name}`}
+              />
+              <span className='font-medium'>{pool.name}</span>
+              <ProviderScopeBadge
+                scope={pool.provider_scope}
+                className='px-1.5 py-0 text-[10px]'
+              />
+              <PromptModeBadge
+                providerScope={pool.provider_scope}
+                mode={pool.system_prompt_mode}
+                compact
+                className='px-1.5 py-0 text-[10px]'
+              />
+              {pool.exclusive_members ? (
+                <span className='text-[10px] text-muted-foreground'>
+                  成员独占
+                </span>
+              ) : null}
+              {!pool.enabled ? (
+                <span className='text-[10px] text-destructive'>已停用</span>
+              ) : null}
+            </label>
+          ))}
+        </div>
+      )}
+      {pools.check.blocked ? (
+        <p role='alert' className='text-xs text-[color:var(--status-bad)]'>
+          {pools.check.blocked}
+        </p>
+      ) : pools.check.warning ? (
+        <p className='text-xs text-[color:var(--status-caution)]'>
+          {pools.check.warning}
+        </p>
+      ) : null}
+    </Section>
+  )
 }
 
 function Section({
@@ -1089,6 +1257,8 @@ export function CreateVmForm({
           并发跟随设置里的全局默认（创建后可在槽位详情钉住单槽值）。
         </p>
       </Section>
+
+      {d.pools ? <CreatePoolsSection pools={d.pools} /> : null}
 
       {variant === 'dialog' && !d.pinnedAfter ? (
         <Section title='创建后'>

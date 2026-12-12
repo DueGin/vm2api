@@ -186,6 +186,7 @@ import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
 import {
   createSchedulerPoolsHandler,
   enrichApiKeyViewsWithPools,
+  normalizeCreatePoolIds,
   syncVmPoolToSchedulerPool,
   syncVmPoolToSchedulerPoolPgTx,
 } from './scheduler-pools-routes.mjs'
@@ -8788,6 +8789,20 @@ export function createPanelHandler(ctx) {
             })
           }
         }
+        // 可选：创建后直接加入的分组池（分组池只有管理员能管，所以只收管理员的）。
+        const createPoolIds = normalizeCreatePoolIds(body.pool_ids)
+        if (!createPoolIds) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'invalid_pool_ids', message: 'pool_ids 必须是分组池 ID 数组（最多 32 个）' },
+          })
+        }
+        if (createPoolIds.length && ident.role !== 'admin') {
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'pool_join_forbidden', message: '只有管理员可以在创建时加入分组池' },
+          })
+        }
         const afoCfg = afoBackendModeStore.getConfig()
         if (ident.role === 'admin') {
           try {
@@ -9225,6 +9240,22 @@ export function createPanelHandler(ctx) {
             })
           }
         }
+        if (createPoolIds.length) {
+          // 落盘前先按分组池规则预检，选错池时整个创建作废，不留半成品槽位。
+          try {
+            handleSchedulerPools.planVmPoolJoin({ poolIds: createPoolIds, vm })
+          } catch (e) {
+            return json(res, Number.isInteger(e?.status) ? e.status : 400, {
+              ok: false,
+              error: {
+                code: e?.code || 'pool_join_invalid',
+                message: String(e?.message || e),
+                ...(e?.pool_id ? { pool_id: e.pool_id } : {}),
+                ...(e?.conflicting_pools ? { conflicting_pools: e.conflicting_pools } : {}),
+              },
+            })
+          }
+        }
         let ensuredSlot = null
         try {
           const createProvider = isCodexVm(vm) ? 'openai' : 'anthropic'
@@ -9417,6 +9448,14 @@ export function createPanelHandler(ctx) {
             } catch {}
           }
         }
+        let poolJoin = null
+        if (createPoolIds.length) {
+          // 槽位记录已落盘；入池失败不回滚槽位，和代理绑定失败一样作为提示返回。
+          poolJoin = await handleSchedulerPools.joinVmToPools({
+            poolIds: createPoolIds,
+            vm: getVm(cfg.paths.project, id) || vm,
+          })
+        }
         let startError = null
         if (!hostCodexCreate) {
           try {
@@ -9525,6 +9564,9 @@ export function createPanelHandler(ctx) {
             ...(startError ? { start_error: startError } : {}),
             ...(proxyError ? { proxy_error: proxyError } : {}),
             ...(sameAsnVms ? { proxy_same_asn_vm_ids: sameAsnVms } : {}),
+            ...(poolJoin ? { pools_joined: poolJoin.joined } : {}),
+            ...(poolJoin?.error ? { pool_error: poolJoin.error.message } : {}),
+            ...(poolJoin?.warnings?.length ? { pool_warnings: poolJoin.warnings.map((w) => w.message) } : {}),
           }),
         )
       }

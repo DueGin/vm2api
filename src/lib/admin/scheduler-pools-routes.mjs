@@ -340,6 +340,77 @@ export function evaluatePoolMemberConflicts({ targetPool, members, allPools, vmB
   return warnings
 }
 
+/** 创建槽位时一次最多勾选的分组池数。 */
+export const VM_CREATE_POOL_IDS_MAX = 32
+
+const VM_POOL_SCOPES = {
+  claude_vm: new Set(['anthropic', 'mixed']),
+  codex_vm: new Set(['openai', 'mixed']),
+}
+
+/** 创建槽位请求里的 `pool_ids`：缺省为空数组；不是字符串数组或超过上限时返回 null。 */
+export function normalizeCreatePoolIds(raw) {
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw) || raw.length > VM_CREATE_POOL_IDS_MAX) return null
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string') return null
+    const id = item.trim()
+    if (id && !out.includes(id)) out.push(id)
+  }
+  return out
+}
+
+/**
+ * 新建槽位加入所选分组池前的校验与成员规划，不写库。
+ * 池必须存在且 provider_scope 能收这类槽位（Claude → anthropic/mixed，Codex → openai/mixed）；
+ * 跨池规则沿用 `evaluatePoolMemberConflicts`，并把前面已规划的池视为已持有该槽位，
+ * 所以同时勾选两个独占池、或 cli-node 同时进不同 System Prompt 模式的启用池都会被拦下。
+ */
+export function planNewVmPoolJoin({ poolIds, vm, allPools, routing = {} }) {
+  const ids = normalizeCreatePoolIds(poolIds) || []
+  if (!ids.length) return { joins: [], warnings: [] }
+  const node_type = isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
+  const node_id = String(vm?.id || '').trim()
+  if (!node_id) throw badRequest('invalid_node_id', 'node_id 不能为空')
+  const sameNode = (m) => m.node_type === node_type && m.node_id === node_id
+  const byId = new Map((allPools || []).map((pool) => [pool.id, pool]))
+  const vmById = new Map([[node_id, vm]])
+  const joins = []
+  const warnings = []
+  let simulated = allPools || []
+  for (const id of ids) {
+    const pool = byId.get(id)
+    if (!pool) {
+      throw Object.assign(new Error(`分组池 ${id} 不存在`), { code: 'pool_not_found', status: 404, pool_id: id })
+    }
+    const scope = normalizeProviderScope(pool.provider_scope)
+    if (!VM_POOL_SCOPES[node_type].has(scope)) {
+      throw badRequest(
+        'pool_scope_mismatch',
+        `分组池「${pool.name}」的类型是 ${scope}，${node_type === 'codex_vm' ? 'Codex' : 'Claude'} 槽位不能加入`,
+        { pool_id: id },
+      )
+    }
+    const member = {
+      node_type,
+      node_id,
+      enabled: true,
+      member_role: 'active',
+      weight_tier_override: null,
+      sub_weight_override: null,
+    }
+    warnings.push(
+      ...evaluatePoolMemberConflicts({ targetPool: pool, members: [member], allPools: simulated, vmById, routing }),
+    )
+    joins.push({ pool, member })
+    simulated = simulated.map((p) =>
+      p.id === id ? { ...p, members: [...(p.members || []).filter((m) => !sameNode(m)), member] } : p,
+    )
+  }
+  return { joins, warnings }
+}
+
 function clampDefaultInt(raw, min, max, fallback) {
   if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return fallback
   const n = Number(raw)
@@ -1614,7 +1685,50 @@ export function createSchedulerPoolsHandler({
     return assembleLiveContext({ routing, vms, endpoints, accountSnap, geminiPrefs, penalties })
   }
 
-  return async function handleSchedulerPoolsRoute(req, res, p, url) {
+  const openRepo = () => new SchedulerPoolsRepo(resolveDb(), { pgPool: resolvePgPool() })
+
+  /** 创建槽位落盘前的预检：不通过直接抛错（带 status/code），通过返回规划与风控提示。 */
+  function planVmPoolJoin({ poolIds, vm }) {
+    return planNewVmPoolJoin({ poolIds, vm, allPools: openRepo().list(), routing: resolveRouting() })
+  }
+
+  /**
+   * 槽位落盘后把它追加进所选分组池（保留池内原有成员与编排）。
+   * 不抛错：失败时返回 error，已加入的池仍在 joined 里，由调用方像代理绑定失败一样提示。
+   */
+  async function joinVmToPools({ poolIds, vm }) {
+    const joined = []
+    let warnings = []
+    let error = null
+    try {
+      const repo = openRepo()
+      const plan = planNewVmPoolJoin({ poolIds, vm, allPools: repo.list(), routing: resolveRouting() })
+      warnings = plan.warnings
+      for (const { pool, member } of plan.joins) {
+        const kept = repo
+          .listMembers(pool.id)
+          .filter((m) => !(m.node_type === member.node_type && m.node_id === member.node_id))
+        const order = kept.reduce((max, m) => Math.max(max, Number(m.member_order) || 0), -1) + 1
+        if (!repo.setMembers(pool.id, [...kept, { ...member, member_order: order }])) {
+          throw Object.assign(new Error(`分组池 ${pool.id} 不存在`), { code: 'pool_not_found' })
+        }
+        joined.push(pool.id)
+      }
+    } catch (e) {
+      error = { code: e?.code || 'pool_join_failed', message: String(e?.message || e) }
+    }
+    if (joined.length) {
+      invalidatePoolsCache(['scheduler_pool_members', 'scheduler_pools'])
+      await syncRuntimeConfig('panel_vm_create_pool_join')
+    }
+    return { joined, warnings, error }
+  }
+
+  handleSchedulerPoolsRoute.planVmPoolJoin = planVmPoolJoin
+  handleSchedulerPoolsRoute.joinVmToPools = joinVmToPools
+  return handleSchedulerPoolsRoute
+
+  async function handleSchedulerPoolsRoute(req, res, p, url) {
     const db = resolveDb()
     const repo = new SchedulerPoolsRepo(db, { pgPool: resolvePgPool() })
 
