@@ -335,6 +335,8 @@ const LAZY_SYNC_STATEMENTS = Object.freeze({
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
   _deleteNodeMembers: 'DELETE FROM scheduler_pool_members WHERE node_type = ? AND node_id = ?',
+  _vmNodeMemberIds:
+    "SELECT DISTINCT node_type, node_id FROM scheduler_pool_members WHERE node_type IN ('claude_vm', 'codex_vm')",
   _bindingsByPool: 'SELECT * FROM api_key_pool_bindings WHERE pool_id = ? ORDER BY is_default DESC, api_key_id',
   _bindingsByKey: 'SELECT * FROM api_key_pool_bindings WHERE api_key_id = ? ORDER BY is_default DESC, pool_id',
   _allBindings: 'SELECT * FROM api_key_pool_bindings ORDER BY api_key_id, is_default DESC, pool_id',
@@ -626,6 +628,29 @@ export class SchedulerPoolsRepo {
   removeNode(nodeType, nodeId) {
     const info = this._deleteNodeMembers.run(String(nodeType), String(nodeId))
     return Number(info.changes) || 0
+  }
+
+  /** 槽位（claude_vm / codex_vm）从所有分组池里移除，返回删掉的成员行数。 */
+  removeVmNode(vmId) {
+    const id = String(vmId || '').trim()
+    if (!id) return 0
+    return this.removeNode('claude_vm', id) + this.removeNode('codex_vm', id)
+  }
+
+  /**
+   * 删掉槽位已不存在的分组池成员行（只动 claude_vm / codex_vm），返回被删的 node key。
+   * knownVmIds 为空时什么都不删：宁可留着残留行，也不在槽位目录读不到时清空全部编排。
+   */
+  pruneUnknownVmNodes(knownVmIds) {
+    const known = new Set([...(knownVmIds || [])].map((id) => String(id)))
+    if (!known.size) return []
+    const removed = []
+    for (const row of this._vmNodeMemberIds.all()) {
+      const nodeId = String(row.node_id)
+      if (known.has(nodeId)) continue
+      if (this.removeNode(row.node_type, nodeId) > 0) removed.push(`${row.node_type}:${nodeId}`)
+    }
+    return removed
   }
 
   listBindingsByPool(poolId) {

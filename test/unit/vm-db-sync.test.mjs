@@ -9,6 +9,7 @@ import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
+import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { encryptString, decryptString, isEncrypted } from '../../src/lib/db/secure.mjs'
 import {
   initVmDbSync,
@@ -241,6 +242,56 @@ test('reconcile prunes pool members whose slot vanished outside the panel', () =
   const res = reconcileVms(project)
   assert.deepEqual(res.pruned_pool_members, ['niutopia2000'])
   assert.deepEqual(pools.get(pool.id).vm_ids, ['vm-p7'])
+})
+
+function seedSchedulerPool(id, members) {
+  const repo = new SchedulerPoolsRepo(getDb())
+  repo.insert({ id, name: id, provider_scope: 'mixed' })
+  repo.setMembers(
+    id,
+    members.map(([node_type, node_id], i) => ({ node_type, node_id, enabled: true, member_order: i })),
+  )
+  return repo
+}
+
+const memberKeys = (repo, poolId) => repo.listMembers(poolId).map((m) => `${m.node_type}:${m.node_id}`)
+
+test('removing a slot drops it from every scheduler pool and leaves other members alone', () => {
+  seedVmFile('vm-s1')
+  seedVmFile('vm-s2')
+  initVmDbSync(project, { watch: false })
+  const repo = seedSchedulerPool('pool_a', [
+    ['claude_vm', 'vm-s1'],
+    ['claude_vm', 'vm-s2'],
+    ['api_endpoint', 'vm-s1'],
+  ])
+  seedSchedulerPool('pool_b', [['claude_vm', 'vm-s1']])
+  assert.equal(removeVmFromDb('vm-s1'), true)
+  assert.deepEqual(memberKeys(repo, 'pool_a'), ['claude_vm:vm-s2', 'api_endpoint:vm-s1'])
+  assert.deepEqual(memberKeys(repo, 'pool_b'), [])
+})
+
+test('reconcile prunes scheduler pool members whose slot no longer exists', () => {
+  seedVmFile('vm-s3')
+  initVmDbSync(project, { watch: false })
+  // 修复前删掉的槽位留下的成员行（179 上的 vm-02 / vm-03 就是这种）。
+  const repo = seedSchedulerPool('pool_c', [
+    ['claude_vm', 'vm-gone'],
+    ['claude_vm', 'vm-s3'],
+    ['codex_vm', 'vm-c-gone'],
+    ['gemini_env', 'gemini:env-1'],
+    ['api_endpoint', 'ep-1'],
+  ])
+  const res = reconcileVms(project)
+  assert.deepEqual(res.pruned_scheduler_pool_members.sort(), ['claude_vm:vm-gone', 'codex_vm:vm-c-gone'])
+  assert.deepEqual(memberKeys(repo, 'pool_c'), ['claude_vm:vm-s3', 'gemini_env:gemini:env-1', 'api_endpoint:ep-1'])
+})
+
+test('reconcile keeps scheduler pool members when no slot is known at all', () => {
+  initVmDbSync(project, { watch: false })
+  const repo = seedSchedulerPool('pool_d', [['claude_vm', 'vm-elsewhere']])
+  assert.deepEqual(reconcileVms(project).pruned_scheduler_pool_members, [])
+  assert.deepEqual(memberKeys(repo, 'pool_d'), ['claude_vm:vm-elsewhere'])
 })
 
 test('removeVmFromDb drops the row', async () => {

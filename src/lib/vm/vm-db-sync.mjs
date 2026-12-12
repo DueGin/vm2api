@@ -24,6 +24,7 @@ import { isDbOpen, getDb, getPgPool } from '../db/database.mjs'
 import { notifyDbTablesMutated } from '../cache/index.mjs'
 import { VmsRepo, buildSafeVmRowParams } from '../db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../db/repos/vm-pools-repo.mjs'
+import { SchedulerPoolsRepo } from '../db/repos/scheduler-pools-repo.mjs'
 import { deleteCodexRuntimePgAsync } from '../db/repos/codex-runtime-repo.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 import { setVmWriteHook, atomicWriteJson, isVmRecordFile } from './vm-file.mjs'
@@ -410,6 +411,14 @@ export function removeVmFromDb(id) {
     try {
       new VmPoolsRepo(getDb()).removeVm(id)
     } catch {}
+    // Scheduler pool members have no FK to the slot. A leftover row makes every later
+    // save of that pool fail with "槽位 <id> 不存在", and a new slot reusing the id
+    // would silently inherit the old pools.
+    try {
+      if (new SchedulerPoolsRepo(getDb()).removeVmNode(key) > 0) {
+        notifyDbTablesMutated(['scheduler_pool_members'])
+      }
+    } catch {}
   }
   return removed
 }
@@ -418,6 +427,17 @@ function pruneVmPools(knownIds) {
   if (!isDbOpen()) return []
   try {
     return new VmPoolsRepo(getDb()).pruneUnknown(knownIds)
+  } catch {
+    return []
+  }
+}
+
+function pruneSchedulerPoolMembers(knownIds) {
+  if (!isDbOpen()) return []
+  try {
+    const removed = new SchedulerPoolsRepo(getDb()).pruneUnknownVmNodes(knownIds)
+    if (removed.length) notifyDbTablesMutated(['scheduler_pool_members'])
+    return removed
   } catch {
     return []
   }
@@ -508,6 +528,8 @@ export function reconcileVms(projectRoot) {
   // Pool memberships for slots that exist nowhere any more (file deleted outside
   // the panel, or DB row gone). Rebuilt rows above count as alive.
   out.pruned_pool_members = pruneVmPools(known)
+  // Same for scheduler pools; this also clears rows left by deletes before the fix above.
+  out.pruned_scheduler_pool_members = pruneSchedulerPoolMembers(known)
 
   // active.json ↔ settings.active_vm
   const activeFile = path.join(dir, 'active.json')
