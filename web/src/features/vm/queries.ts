@@ -22,17 +22,25 @@ export function vmCreateOptionsQueryOptions() {
   })
 }
 
+/**
+ * 读虚拟机列表。`refresh` 时带 `?refresh=1`：服务端跳过 5 秒的列表缓存，
+ * 并强制重读运行时快照、账号额度和槽位身份（手动刷新用）。
+ */
+export async function fetchVmsList(opts?: { refresh?: boolean }) {
+  const data = await api<VmsListResponse>(
+    opts?.refresh ? '/api/panel/vms?refresh=1' : '/api/panel/vms'
+  )
+  return {
+    items: data.items || [],
+    pool_queue: data.pool_queue,
+    main_pools: data.main_pools,
+  }
+}
+
 export function vmsListQueryOptions(refetchInterval?: number) {
   return queryOptions({
     queryKey: ['panel', 'vms'] as const,
-    queryFn: async () => {
-      const data = await api<VmsListResponse>('/api/panel/vms')
-      return {
-        items: data.items || [],
-        pool_queue: data.pool_queue,
-        main_pools: data.main_pools,
-      }
-    },
+    queryFn: () => fetchVmsList(),
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
       : {}),

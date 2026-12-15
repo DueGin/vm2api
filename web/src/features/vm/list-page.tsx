@@ -11,6 +11,7 @@ import {
   LayoutGrid,
   List,
   Palette,
+  RefreshCw,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -67,6 +68,7 @@ import { geminiSlot } from '@/features/vm/gemini-slot'
 import { VmListSkeleton } from '@/features/vm/list-skeleton'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
+import { useVmListRefresh } from '@/features/vm/use-vm-list-refresh'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
 import { VmBatchDialog } from '@/features/vm/vm-batch-dialog'
@@ -280,6 +282,7 @@ export function VmListPage() {
     retry: false,
   })
   usePoolSeatStream()
+  const { refresh, refreshing } = useVmListRefresh({ isAdmin })
   const qc = useQueryClient()
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<VmZoneFilter>('all')
@@ -542,6 +545,16 @@ export function VmListPage() {
           全局排队 {poolQueue.global_queue_depth}/{poolQueue.queue_max}
         </span>
       ) : null}
+      <Button
+        size={isOpsTheme ? 'sm' : 'default'}
+        variant='outline'
+        onClick={() => void refresh()}
+        disabled={refreshing}
+        title='跳过缓存，立即重新读取虚拟机状态、额度和运行数据'
+      >
+        <RefreshCw className={cn('size-4', refreshing && 'animate-spin')} />
+        {refreshing ? '刷新中…' : '刷新'}
+      </Button>
       <VmThemeSwitch theme={vmTheme} onChange={setVmTheme} />
       {isAdmin ? (
         <Button asChild size={isOpsTheme ? 'sm' : 'default'} variant='outline'>
