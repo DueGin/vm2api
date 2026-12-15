@@ -758,6 +758,7 @@ export function stopReasonLabel(reason: string | null): string | null {
 const VIA_LABELS: Record<string, string> = {
   'go-worker-pool': 'Go 调度池 (go-worker-pool)',
   'rust-kernel': 'Rust 内核 (rust-kernel)',
+  'rust-kernel-stream': 'Rust 内核流式 (rust-kernel-stream)',
   'crag-kernel': 'CRAG 内核 (crag-kernel)',
   'crag-uds': 'CRAG 内核 (crag-uds)',
   'codex-uds': 'Codex 内核 (codex-uds)',

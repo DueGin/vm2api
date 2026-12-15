@@ -54,6 +54,11 @@ import {
   terminalStateLabel,
   viaLabel,
 } from '../log-display'
+import {
+  JEV_QUESTION_LABELS,
+  riskVerdict,
+  type RiskVerdict,
+} from '../risk-verdict'
 
 function SectionTitle({
   icon: Icon,
@@ -134,15 +139,6 @@ function Cost({ value }: { value: number | null | undefined }) {
   )
 }
 
-const JEV_QUESTION_LABELS: Record<string, string> = {
-  usage_policy: '使用政策',
-  nsfw: '色情',
-  abuse: '破限与攻击',
-  distill: '思维链提取与蒸馏',
-  custom: '自定义',
-  safety: '综合',
-}
-
 const RISK_AUDIT_DETAIL_KEYS = new Set([
   'risk_bucket',
   'upstream_400_category',
@@ -152,6 +148,41 @@ const RISK_AUDIT_DETAIL_KEYS = new Set([
 
 function isRiskAuditDetailKey(key: string) {
   return key.startsWith('jev_score_') || RISK_AUDIT_DETAIL_KEYS.has(key)
+}
+
+const VERDICT_TONE: Record<RiskVerdict['decider'], string> = {
+  upstream: 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]',
+  gateway: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]',
+  pass: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]',
+}
+
+/** 卡片第一行：到底是官方上游拒的，还是本系统拦的，命中了什么。 */
+function RiskVerdictLine({ verdict }: { verdict: RiskVerdict }) {
+  return (
+    <div className='space-y-1'>
+      <div className='flex flex-wrap items-center gap-2'>
+        <span className='text-[11px] text-[var(--text-tertiary)]'>判定方</span>
+        <span
+          className={cn(
+            'rounded-md px-2 py-0.5 text-xs font-semibold',
+            VERDICT_TONE[verdict.decider]
+          )}
+        >
+          {verdict.title}
+        </span>
+        {verdict.rule ? (
+          <span className='text-xs font-medium text-foreground'>
+            命中：{verdict.rule}
+          </span>
+        ) : null}
+      </div>
+      {verdict.note ? (
+        <p className='text-[11px] leading-relaxed text-[var(--text-tertiary)]'>
+          {verdict.note}
+        </p>
+      ) : null}
+    </div>
+  )
 }
 
 const RISK_BUCKET_LABELS: Record<string, string> = {
@@ -208,6 +239,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
   if (!hasRisk) return null
   const disguised429 =
     row.statusCode === 429 && (row.via === 'jev' || row.via === 'refusal-guard')
+  const verdict = riskVerdict(row)
 
   return (
     <div className='space-y-2'>
@@ -215,6 +247,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
         风控与审核裁决
       </SectionTitle>
       <div className='space-y-3 rounded-lg border border-[var(--hairline)] bg-card p-3.5 text-xs'>
+        <RiskVerdictLine verdict={verdict} />
         <div className='flex flex-wrap items-center gap-1.5'>
           <span
             className={cn(
@@ -232,13 +265,13 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
                 : '—'}
           </span>
           {row.via ? (
-            <Badge variant='outline' className='font-mono text-[11px]'>
-              内部裁决 {row.via}
+            <Badge variant='outline' className='text-[11px]'>
+              链路 {viaLabel(row.via)}
             </Badge>
           ) : null}
           {row.finalState ? (
-            <Badge variant='outline' className='font-mono text-[11px]'>
-              终态 {row.finalState}
+            <Badge variant='outline' className='text-[11px]'>
+              终态 {terminalStateLabel(row.finalState)}
             </Badge>
           ) : null}
           {gateMiss ? (
@@ -248,7 +281,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
           ) : null}
           {riskBucket ? (
             <span className='rounded-md bg-[var(--status-caution-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-caution)]'>
-              {RISK_BUCKET_LABELS[riskBucket] || riskBucket}
+              风险分类：{RISK_BUCKET_LABELS[riskBucket] || riskBucket}
             </span>
           ) : null}
           {u400Category ? (
