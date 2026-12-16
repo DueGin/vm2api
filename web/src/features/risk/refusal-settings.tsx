@@ -109,7 +109,7 @@ export function RefusalSettings({
           <ToggleList>
             <ToggleItem
               label='封锁拒答会话'
-              desc='同时控制上游拒答永久封锁、上游 400 10 分钟封锁与 JEV 会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。'
+              desc='会话维度总开关：同时控制上游拒答永久封锁、上游 400 10 分钟封锁与 JEV／强制封禁规则的会话封锁；关闭后不再拦截已封锁会话，不受下面拒答缓存总开关影响。'
             >
               <Switch
                 checked={data.session_block_enabled !== false}
@@ -140,11 +140,11 @@ export function RefusalSettings({
             </ToggleItem>
             <ToggleItem
               label='启用分级封禁'
-              desc='设备／机器按违规次数升级；违规会话永久阻止。'
+              desc='设备维度总开关：JEV 命中、强制封禁规则与拒答都按违规次数逐级封禁设备；关闭后不再封禁设备，已有设备封禁也不再拦截。会话封禁看「封锁拒答会话」。'
             >
               <Switch
                 checked={data.device_block_enabled !== false}
-                disabled={save.isPending || !data.enabled}
+                disabled={save.isPending}
                 onCheckedChange={(device_block_enabled) =>
                   save.mutate({ device_block_enabled })
                 }

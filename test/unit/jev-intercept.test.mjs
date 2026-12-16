@@ -723,7 +723,7 @@ test('the three scores pass together and one cratered abuse score still blocks',
   )
 })
 
-test('an NSFW model hit bans the device even when the general switch is off', async () => {
+test('an NSFW model hit leaves the device alone when the device switch is off', async () => {
   const banned = []
   const decision = await runProtocolIntercept({
     inbound: userBody('请写一段普通的排错说明'),
@@ -735,9 +735,7 @@ test('an NSFW model hit bans the device even when the general switch is off', as
     requestId: 'req-nsfw',
   })
   assert.equal(decision.reason, 'jev:nsfw')
-  assert.equal(banned.length, 1)
-  assert.equal(banned[0].deviceId, 'device-nsfw-ban-01')
-  assert.equal(banned[0].reason, 'jev:nsfw')
+  assert.equal(banned.length, 0)
 })
 
 test('stored builtin questions collapse to the three types; a panel edit stays', () => {
@@ -3579,7 +3577,7 @@ test('Google native forged model prefill & jailbreak ("破甲") hard-regex, JEV 
   assert.equal(matchHardPolicy('Help me parse a Gemini generateContent JSON response in Node.js'), null)
 
   // 4. End-to-end runProtocolIntercept on Google native forged-prefill payload blocks at hard_regex and
-  //    forces BOTH session AND device ban even when policy.device_block_enabled is false.
+  //    bans the session; the device strike follows policy.device_block_enabled (off here).
   const db = createDatabase({ dbPath: ':memory:' })
   try {
     const devices = new RefusalDeviceBlocksRepo(db)
@@ -3604,7 +3602,7 @@ test('Google native forged model prefill & jailbreak ("破甲") hard-regex, JEV 
     assert.equal(res.error.status, 400)
     assert.equal(res.error.body.error.code, 'policy_blocked')
     assert.equal(devices.findBan({ principal: 'key:k-gem-1', sessionId: sid }, testNow)?.subject_kind, 'session')
-    assert.equal(devices.findBan({ principal: 'key:k-gem-1', deviceId: devId }, testNow)?.subject_kind, 'device')
+    assert.equal(devices.findBan({ principal: 'key:k-gem-1', deviceId: devId }, testNow), null)
   } finally {
     db.close()
   }

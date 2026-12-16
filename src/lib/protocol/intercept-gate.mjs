@@ -394,10 +394,25 @@ function enforcesBan(policy, row, { geminiScope = false } = {}) {
     isGeminiUpstreamUnsupportedReason(row?.reason) ||
     isDistillSessionBanReason(row?.reason)
   ) {
-    if (row?.subject_kind === 'session' && policy?.session_block_enabled === false) return false
+    if (row?.subject_kind === 'session') return policy?.session_block_enabled !== false
+    // A JEV device strike stops answering as soon as the device switch is off.
+    if (isJevReason(row?.reason)) return deviceBlockOn(policy)
     return true
   }
-  return !!(policy?.enabled && (policy.device_block_enabled || row?.reason?.endsWith(':nsfw')))
+  if (row?.subject_kind === 'session' && isForceBanReason(row?.reason)) {
+    return !!policy?.enabled && policy?.session_block_enabled !== false
+  }
+  return !!(policy?.enabled && policy.device_block_enabled)
+}
+
+/** The device switch defaults on, like the `refusal_device_block_enabled` setting. */
+function deviceBlockOn(policy) {
+  return policy?.device_block_enabled !== false
+}
+
+/** Rows written by force-ban hard rules (`hard_regex:nsfw`, forged-clearance `hard_regex:jailbreak`). */
+function isForceBanReason(reason) {
+  return typeof reason === 'string' && (reason === 'hard_regex:nsfw' || reason === 'hard_regex:jailbreak')
 }
 
 const RISK_BAN_PREFIX = 'risk:bans:'
@@ -536,7 +551,10 @@ function attachBanRepoInvalidationHooks(repo, kind) {
 
 export function deviceBanCacheKey(db, identity, policy, { geminiScope = false } = {}) {
   const scope = riskScopePrefix(db)
-  const policyKey = `${policy?.enabled ? 1 : 0}:${policy?.device_block_enabled ? 1 : 0}:${policy?.session_block_enabled === false ? 0 : 1}:${geminiScope ? 1 : 0}`
+  // Device switch is tri-state here: an unset switch keeps JEV device strikes on
+  // while other device strikes stay off, so it must not share a key with `false`.
+  const deviceKey = policy?.device_block_enabled === undefined ? 'u' : policy.device_block_enabled ? 1 : 0
+  const policyKey = `${policy?.enabled ? 1 : 0}:${deviceKey}:${policy?.session_block_enabled === false ? 0 : 1}:${geminiScope ? 1 : 0}`
   const parts = [
     identity?.principal || '',
     identity?.deviceId || '',
@@ -633,12 +651,19 @@ async function cachedFindDeviceBan({ devices, identity, policy, geminiScope = fa
 
 function recordBan(decision, { devices, policy, requestId, now = Date.now() }) {
   if (!decision.banDevice || !decision.identity) return null
-  const jevHit = isJevReason(decision.reason)
-  if (!jevHit && (!policy?.enabled || (!policy.device_block_enabled && !decision.forceDeviceBan))) return null
-  const identity =
-    policy?.session_block_enabled === false && decision.identity.sessionId
-      ? { ...decision.identity, sessionId: '' }
-      : decision.identity
+  // JEV hits and force-ban hard rules split the penalty by dimension: the device
+  // strike follows the device switch and the session ban follows the session
+  // switch. Force-ban hard rules also need the refusal guard; JEV does not.
+  // Every other strike needs both the refusal guard and the device switch.
+  const graded = isJevReason(decision.reason) || !!decision.forceDeviceBan
+  if (!graded && (!policy?.enabled || !policy.device_block_enabled)) return null
+  if (decision.forceDeviceBan && !policy?.enabled) return null
+  let identity = decision.identity
+  if (policy?.session_block_enabled === false && identity.sessionId) identity = { ...identity, sessionId: '' }
+  if (graded && !deviceBlockOn(policy) && (identity.deviceId || identity.machineId)) {
+    identity = { ...identity, deviceId: '', machineId: '' }
+  }
+  if (!identity.deviceId && !identity.machineId && !identity.sessionId) return null
   const store = devices
   const evidence = { requestId, fingerprint: decision.fingerprint || null, reason: decision.reason || decision.kind }
   try {
@@ -1261,8 +1286,15 @@ export function commitProtocolBlock(decision, { repo, devices, sessions, policy,
       ? `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 1} 次违规，设备封禁至 ${ban.expires_at}）`
       : `${POLICY_BLOCK_MESSAGE}: ${decision.category}（第 ${ban.violations || 3} 次违规，设备永久封禁）`
   } else if (decision.kind === 'jev' && isJevReason(decision.reason) && ban?.subject_kind === 'session') {
-    // Session-only ban (no device id): first hit gets the same configured session copy as every later hit.
+    // Session-only ban (no device id, or the device switch is off): first hit gets the same
+    // configured session copy as every later hit.
     decision.error = refusalGuardError(requestId, { kind: 'device', row: ban }, policy)
+    decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（已封锁当前会话，未封禁设备）`
+  } else if (decision.kind === 'jev' && isJevReason(decision.reason) && decision.banDevice && !ban) {
+    decision.errorMessage = `${POLICY_BLOCK_MESSAGE}: ${decision.category}（本次请求已拦截，未封禁会话/设备）`
+    if (!deviceBlockOn(policy) && policy?.session_block_enabled === false) {
+      decision.errorDetails = { ...(decision.errorDetails || {}), ban_skipped: 'switch_off' }
+    }
   }
 }
 
