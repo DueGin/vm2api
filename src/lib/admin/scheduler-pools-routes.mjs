@@ -57,6 +57,7 @@ const VALID_PROMPT_PRESETS = new Set(['official_full', 'official', 'official_303
 const VALID_CLIENT_SYSTEM_POLICIES = new Set(['prepend_pool', 'append_pool', 'replace_client'])
 const VALID_JEV_PROFILES = new Set(['inherit_global', 'enforce', 'downgrade_only', 'bypass_trusted'])
 const VALID_CACHE_INJECT_MODES = new Set(['always', 'passthrough'])
+const VALID_POOL_CACHE_TTLS = new Set(['inherit_global', '5m', '1h'])
 const VALID_NODE_TYPES = new Set(['claude_vm', 'codex_vm', 'gemini_env', 'api_endpoint'])
 const VALID_MEMBER_ROLES = new Set(['active', 'standby'])
 
@@ -503,7 +504,21 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
       ? String(raw.cache_inject_mode).trim().toLowerCase()
       : (existing?.cache_inject_mode ?? 'always')
   if (!VALID_CACHE_INJECT_MODES.has(cache_inject_mode)) {
-    throw badRequest('invalid_cache_inject_mode', `不支持的 cache_inject_mode: ${cache_inject_mode}，允许值：always / passthrough`)
+    throw badRequest(
+      'invalid_cache_inject_mode',
+      `不支持的 cache_inject_mode: ${cache_inject_mode}，允许值：always / passthrough`,
+    )
+  }
+
+  const rawCacheTtl =
+    raw.cache_ttl !== undefined
+      ? String(raw.cache_ttl ?? '')
+          .trim()
+          .toLowerCase()
+      : (existing?.cache_ttl ?? 'inherit_global')
+  const cache_ttl = rawCacheTtl === '' ? 'inherit_global' : rawCacheTtl
+  if (!VALID_POOL_CACHE_TTLS.has(cache_ttl)) {
+    throw badRequest('invalid_cache_ttl', `不支持的 cache_ttl: ${cache_ttl}，允许值：inherit_global / 5m / 1h`)
   }
 
   const system_prompt_mode =
@@ -649,6 +664,7 @@ function validateAndNormalizePoolInput(body, { existing = null, routing = null }
     client_system_policy,
     jev_profile,
     cache_inject_mode,
+    cache_ttl,
     required_runtime_capabilities,
   }
 }

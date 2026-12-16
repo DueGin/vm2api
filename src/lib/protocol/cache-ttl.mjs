@@ -66,15 +66,17 @@ export function bodyRequestsHourCache(body) {
 }
 
 /**
- * Header, then an explicit 5m/1h on any inbound marker, then the settings menu.
- * Rewritten requests resolve omitted TTLs to this value; official passthrough
- * leaves caller omissions untouched.
+ * Header, then an explicit 5m/1h on any inbound marker, then the pool default
+ * (`poolTtl`, scheduler pool `cache_ttl`; null follows the global setting),
+ * then the settings menu. Rewritten requests resolve omitted TTLs to this
+ * value; official passthrough leaves caller omissions untouched.
  */
-export function resolveCacheTtl({ headers = {}, body, routing, routingFile } = {}) {
+export function resolveCacheTtl({ headers = {}, body, routing, routingFile, poolTtl = null } = {}) {
   const hdr = headers[CACHE_TTL_HEADER] || headers['X-Kin-Cache-Ttl']
   if (hdr != null && String(hdr).trim()) return normalizeCacheTtl(hdr)
   const requested = bodyCacheTtl(body)
   if (requested) return requested
+  if (poolTtl === '5m' || poolTtl === '1h') return poolTtl
   if (routing?.compatibility?.cache_ttl != null) return cacheTtlFromRouting(routing)
   if (routingFile) return cacheTtlFromRoutingFile(routingFile)
   if (routing) return cacheTtlFromRouting(routing)

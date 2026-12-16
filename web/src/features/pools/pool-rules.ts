@@ -1,5 +1,6 @@
 import type {
   CacheInjectMode,
+  PoolCacheTtl,
   ClientSystemPolicy,
   IntraTierStrategy,
   JevProfile,
@@ -42,6 +43,7 @@ export const POOL_LOCKED_DEFAULTS = {
   client_system_policy: 'prepend_pool' as ClientSystemPolicy,
   jev_profile: 'inherit_global' as JevProfile,
   cache_inject_mode: 'always' as CacheInjectMode,
+  cache_ttl: 'inherit_global' as PoolCacheTtl,
 } as const
 
 export const SYSTEM_PROMPT_MAX_BYTES = 64 * 1024 // 64 KiB 非 v3 CRAG 预检上限
@@ -180,6 +182,12 @@ export const CACHE_INJECT_MODE_LABELS: Record<CacheInjectMode, string> = {
   passthrough: '下游没传则不缓存',
 }
 
+export const POOL_CACHE_TTL_LABELS: Record<PoolCacheTtl, string> = {
+  inherit_global: '跟随全局（默认）',
+  '5m': '5 分钟',
+  '1h': '1 小时',
+}
+
 export const NODE_TYPE_LABELS: Record<PoolNodeType, string> = {
   claude_vm: 'Claude VM',
   codex_vm: 'Codex VM',
@@ -258,6 +266,7 @@ export function createDefaultPoolDraft(
     client_system_policy: POOL_LOCKED_DEFAULTS.client_system_policy,
     jev_profile: POOL_LOCKED_DEFAULTS.jev_profile,
     cache_inject_mode: POOL_LOCKED_DEFAULTS.cache_inject_mode,
+    cache_ttl: POOL_LOCKED_DEFAULTS.cache_ttl,
   }
   const merged: SchedulerPoolDraft = {
     ...base,
@@ -326,6 +335,7 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     client_system_policy: pool.client_system_policy || 'prepend_pool',
     jev_profile: pool.jev_profile || 'inherit_global',
     cache_inject_mode: (pool.cache_inject_mode as CacheInjectMode) || 'always',
+    cache_ttl: (pool.cache_ttl as PoolCacheTtl) || 'inherit_global',
   }
 }
 
@@ -490,6 +500,7 @@ export function buildPoolPayload(
     client_system_policy: draft.client_system_policy,
     jev_profile: draft.jev_profile,
     cache_inject_mode: draft.cache_inject_mode,
+    cache_ttl: draft.cache_ttl,
   }
 }
 

@@ -3,6 +3,7 @@ import type {
   CacheInjectMode,
   IntraTierStrategy,
   JevProfile,
+  PoolCacheTtl,
   PoolRole,
   ProviderScope,
   SchedulerPool,
@@ -46,6 +47,7 @@ import {
   INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   JEV_PROFILE_LABELS,
+  POOL_CACHE_TTL_LABELS,
   MACHINE_TTL_MAX_SECONDS,
   MACHINE_TTL_MIN_SECONDS,
   POOL_LOCKED_DEFAULTS,
@@ -94,6 +96,7 @@ const JEV_PROFILES: JevProfile[] = [
   'bypass_trusted',
 ]
 const CACHE_INJECT_MODES: CacheInjectMode[] = ['always', 'passthrough']
+const POOL_CACHE_TTLS: PoolCacheTtl[] = ['inherit_global', '5m', '1h']
 
 export function PoolFormDialog({
   mode,
@@ -358,6 +361,36 @@ export function PoolFormDialog({
                   下游带了 cache_control
                   时一律原样透传；此项只决定下游没带时网关是否补断点（cli-node
                   内核）。
+                </p>
+              </div>
+
+              <div className='space-y-1.5'>
+                <Label htmlFor='pool-form-cache-ttl'>缓存默认时长</Label>
+                <Select
+                  value={draft.cache_ttl}
+                  disabled={pending}
+                  onValueChange={(v) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      cache_ttl: v as PoolCacheTtl,
+                    }))
+                  }
+                >
+                  <SelectTrigger id='pool-form-cache-ttl'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {POOL_CACHE_TTLS.map((ttl) => (
+                      <SelectItem key={ttl} value={ttl}>
+                        {POOL_CACHE_TTL_LABELS[ttl]}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className='text-xs text-muted-foreground'>
+                  仅 /v1/messages：下游 cache_control 没写 ttl
+                  时、以及网关补的断点按此时长；请求头 x-kin-cache-ttl
+                  或下游显式写的 ttl 优先。同一会话已定的时长在缓存过期前不变。
                 </p>
               </div>
 

@@ -126,6 +126,7 @@ import {
   isPoolZeroInjectMode,
   requestedPoolIdFromHeaders,
   resolvePoolCacheInjectMode,
+  resolvePoolCacheTtl,
   resolvePoolSystemPromptPolicy,
 } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
@@ -3054,6 +3055,8 @@ export function createHandleProtocol(deps) {
         body: apiNonAnthropic ? inbound : ctx.body,
         routing: routingForCacheTtl,
         routingFile: routingConfigPath,
+        // Pool default TTL only applies to the Anthropic Messages entrance.
+        poolTtl: protocol === 'anthropic.messages' ? resolvePoolCacheTtl(effectivePool) : null,
       }),
     )
     let cacheTtl = requestedCacheTtl

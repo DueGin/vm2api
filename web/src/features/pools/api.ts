@@ -115,6 +115,9 @@ function normalizePool(raw: Record<string, unknown>): SchedulerPool {
     cache_inject_mode:
       (raw.cache_inject_mode as SchedulerPool['cache_inject_mode']) ||
       POOL_LOCKED_DEFAULTS.cache_inject_mode,
+    cache_ttl:
+      (raw.cache_ttl as SchedulerPool['cache_ttl']) ||
+      POOL_LOCKED_DEFAULTS.cache_ttl,
     config_version:
       raw.config_version != null ? Number(raw.config_version) : undefined,
     created_at: raw.created_at ? String(raw.created_at) : undefined,

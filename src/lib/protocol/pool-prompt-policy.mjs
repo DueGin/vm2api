@@ -136,6 +136,19 @@ export function resolvePoolCacheInjectMode(effectivePool = null) {
   return POOL_CACHE_INJECT_MODES.includes(raw) ? raw : 'always'
 }
 
+export const POOL_CACHE_TTLS = Object.freeze(['inherit_global', '5m', '1h'])
+
+/**
+ * Per-pool default cache TTL for markers that omit `ttl`: '5m' | '1h', or
+ * null when the pool follows the global setting (`compatibility.cache_ttl`).
+ */
+export function resolvePoolCacheTtl(effectivePool = null) {
+  const raw = String(effectivePool?.cache_ttl ?? '')
+    .trim()
+    .toLowerCase()
+  return raw === '5m' || raw === '1h' ? raw : null
+}
+
 /**
  * True when the request carries at least one cache_control field anywhere:
  * top-level automatic cache, tools, system blocks, message blocks, or blocks
