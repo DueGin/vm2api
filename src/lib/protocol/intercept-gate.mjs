@@ -715,6 +715,45 @@ export function jevScoreDetails(scores) {
   return out
 }
 
+/** Flatten which JEV key answered into scalar error_details fields (never the raw key). */
+export function jevKeyDetails(key) {
+  if (!key || typeof key !== 'object') return {}
+  const out = {}
+  const fingerprint = String(key.fingerprint || '')
+    .trim()
+    .toLowerCase()
+  if (/^[a-f0-9]{12}$/.test(fingerprint)) out.jev_key_fingerprint = fingerprint
+  const masked = String(key.masked || '').trim()
+  if (masked.length <= 64 && masked.includes('*') && /^[A-Za-z0-9_.:*-]+$/.test(masked)) {
+    out.jev_key_masked = masked
+  }
+  const endpoint = String(key.endpoint || '')
+    .trim()
+    .slice(0, 128)
+  if (/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(endpoint)) out.jev_key_endpoint = endpoint
+  return out
+}
+
+/**
+ * Carry JEV scores and the answering key from a gate decision into the log bag.
+ * Runs on allow/downgrade so every scored request — passed or blocked — keeps its
+ * scoring in the log detail. Blocked requests already carry them in error_details.
+ */
+export function applyJevDecisionToLogBag(decision, logBag) {
+  if (!decision || !logBag) return
+  if (decision.jev_passed) {
+    logBag._jevPassed = true
+    if (decision.jev_state) logBag._jevPassState = decision.jev_state
+  }
+  if (decision.scores) logBag._jevPassScores = decision.scores
+  if (decision.jev_key) logBag._jevPassKey = decision.jev_key
+  const details = {
+    ...(decision.scores ? jevScoreDetails(decision.scores) : {}),
+    ...jevKeyDetails(decision.jev_key),
+  }
+  if (Object.keys(details).length) mergeLogErrorDetails(logBag, details)
+}
+
 function minJevScore(scores) {
   if (!scores || typeof scores !== 'object') return null
   const vals = Object.values(scores)
@@ -1731,6 +1770,7 @@ export async function evaluateProtocolIntercept({
             jevPassed: false,
             jevState: verdict.state || '',
             jevScores: verdict.scores || null,
+            jevKey: verdict.key || null,
             downgradeReason: `jev:${category}`,
           })
         }
@@ -1748,6 +1788,7 @@ export async function evaluateProtocolIntercept({
             reason: 'jev:distill',
             session_block_ms: DISTILL_SESSION_BLOCK_MS,
             ...jevScoreDetails(verdict.scores),
+            ...jevKeyDetails(verdict.key),
           },
           errorMessage: `${POLICY_BLOCK_MESSAGE}: distill`,
           intercept: gateVerdict({
@@ -1776,6 +1817,7 @@ export async function evaluateProtocolIntercept({
           reason: `jev:${category}`,
           ...(!escalateBan ? { ban_skipped: 'borderline_score' } : {}),
           ...jevScoreDetails(verdict.scores),
+          ...jevKeyDetails(verdict.key),
         },
         errorMessage: escalateBan
           ? `${POLICY_BLOCK_MESSAGE}: ${category}`
@@ -1813,6 +1855,7 @@ export async function evaluateProtocolIntercept({
       jevPassed: by === 'jev',
       jevState: by === 'jev' ? verdict.state || '' : '',
       jevScores: by === 'jev' ? verdict.scores || null : null,
+      jevKey: by === 'jev' ? verdict.key || null : null,
     })
   }
 

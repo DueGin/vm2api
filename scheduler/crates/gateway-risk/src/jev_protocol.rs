@@ -351,6 +351,8 @@ struct NormalizedJevRuntimeConfig {
     base_url: String,
     model: Option<String>,
     api_keys: Vec<String>,
+    /// Fingerprints (sha256 hex, first 12) of keys the operator switched off.
+    disabled_keys: HashSet<String>,
     safety_threshold: f64,
     block_if_below: bool,
     timeout_ms: u64,
@@ -589,13 +591,23 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
             }
         }
 
-        let active_targets: Vec<&JevTarget> = all_targets
+        // Switched-off keys never take live traffic; keyless hosts always stay.
+        let enabled_targets: Vec<JevTarget> = all_targets
+            .iter()
+            .filter(|t| !is_key_disabled(&cfg, t))
+            .cloned()
+            .collect();
+        if enabled_targets.is_empty() {
+            return Ok(JevClassification::unavailable("密钥全部停用"));
+        }
+
+        let active_targets: Vec<&JevTarget> = enabled_targets
             .iter()
             .filter(|t| !self.is_key_paused(&t.id, now))
             .collect();
         if active_targets.is_empty() {
             return Ok(JevClassification::unavailable(
-                self.paused_unavailable_detail(&all_targets, now),
+                self.paused_unavailable_detail(&enabled_targets, now),
             ));
         }
 
@@ -692,7 +704,7 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
             "网络异常".to_owned()
         } else {
             first_http_err
-                .unwrap_or_else(|| self.paused_unavailable_detail(&all_targets, Instant::now()))
+                .unwrap_or_else(|| self.paused_unavailable_detail(&enabled_targets, Instant::now()))
         };
         Ok(JevClassification::unavailable(detail))
     }
@@ -772,6 +784,17 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
             }
         }
     }
+    let disabled_keys: HashSet<String> = cfg
+        .get("disabled_key_fingerprints")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     if api_keys.is_empty() {
         if let Some(single) = cfg
             .get("api_key")
@@ -907,6 +930,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         base_url,
         model,
         api_keys,
+        disabled_keys,
         safety_threshold,
         block_if_below,
         timeout_ms,
@@ -931,6 +955,21 @@ fn split_key_line(line: &str) -> (&str, &str) {
         }
     }
     ("", trimmed)
+}
+
+/// Same fingerprint the panel shows and stores: sha256 hex, first 12 chars.
+fn jev_key_fingerprint(api_key: &str) -> String {
+    let mut hex = hex::encode(Sha256::digest(api_key.as_bytes()));
+    hex.truncate(12);
+    hex
+}
+
+fn is_key_disabled(cfg: &NormalizedJevRuntimeConfig, target: &JevTarget) -> bool {
+    !target.api_key.is_empty()
+        && !cfg.disabled_keys.is_empty()
+        && cfg
+            .disabled_keys
+            .contains(&jev_key_fingerprint(&target.api_key))
 }
 
 fn build_jev_targets(cfg: &NormalizedJevRuntimeConfig) -> Vec<JevTarget> {
@@ -1414,6 +1453,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.action, JevAction::Pass);
+        assert_eq!(transport.recorded_calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn systemone_skips_switched_off_keys_and_reports_unavailable_when_all_are_off() {
+        let ok_body = serde_json::to_vec(&json!({
+            "answers": { "usage_policy": { "noul": 0.95 } }
+        }))
+        .unwrap();
+        let transport = Arc::new(MockTransport::new(vec![
+            Ok(JevHttpResponse {
+                status: 200,
+                body: ok_body.clone(),
+            }),
+            Ok(JevHttpResponse {
+                status: 200,
+                body: ok_body,
+            }),
+        ]));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+        assert_eq!(jev_key_fingerprint("jev-key-1"), "f2cd9f796a5d");
+
+        // Key 1 off (stored upper-case to prove the match is case-insensitive).
+        let one_off = json!({
+            "enabled": true,
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["jev-key-1", "jev-key-2"],
+            "disabled_key_fingerprints": ["F2CD9F796A5D"],
+            "dedup_sec": 0
+        });
+        for id in ["req_a", "req_b"] {
+            let res = classifier
+                .classify("plain question", &one_off, id)
+                .await
+                .unwrap();
+            assert_eq!(res.action, JevAction::Pass);
+        }
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            let auth = call
+                .headers
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(auth, Some("Bearer jev-key-2"));
+        }
+
+        // Every key off: no keyless fallback call, just "unavailable".
+        let all_off = json!({
+            "enabled": true,
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["jev-key-1", "https://backup.example jev-key-2"],
+            "disabled_key_fingerprints": ["f2cd9f796a5d", "671f4b141a76"],
+            "dedup_sec": 0
+        });
+        let res = classifier
+            .classify("plain question", &all_off, "req_c")
+            .await
+            .unwrap();
+        assert!(res.unavailable);
+        assert_eq!(res.detail.as_deref(), Some("密钥全部停用"));
         assert_eq!(transport.recorded_calls().len(), 2);
     }
 

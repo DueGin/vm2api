@@ -148,6 +148,7 @@ import {
   riskPrincipal,
 } from '../core/refusal-guard.mjs'
 import {
+  applyJevDecisionToLogBag,
   invalidateRiskBanCache,
   observeUpstreamRisk,
   recordGeminiUpstream429Risk,
@@ -8228,11 +8229,7 @@ export function createGeminiPublicHandler({
       )
     }
     if (gateDecision?.intercept && !logBag.intercept) logBag.intercept = gateDecision.intercept
-    if (gateDecision?.jev_passed) {
-      logBag._jevPassed = true
-      if (gateDecision.jev_state) logBag._jevPassState = gateDecision.jev_state
-      if (gateDecision.scores) logBag._jevPassScores = gateDecision.scores
-    }
+    applyJevDecisionToLogBag(gateDecision, logBag)
 
     if (!globalProbeDefaultEnabled && tryServeGeminiHealthProbe()) {
       return

@@ -594,6 +594,7 @@ export function defaultJevConfig() {
     base_url: '',
     api_key: '',
     api_keys: [],
+    disabled_key_fingerprints: [],
     model: '',
     timeout_ms: TIMEOUT_DEFAULT,
     safety_instruction: '',
@@ -1072,6 +1073,24 @@ function normalizeKeys(raw) {
   return list
 }
 
+/**
+ * Keys the operator switched off, by fingerprint. Only fingerprints of keys
+ * still saved survive, so removing a key drops its switch and adding it back
+ * starts enabled.
+ */
+function normalizeDisabledKeys(raw, apiKeys) {
+  if (!Array.isArray(raw) || !raw.length || !apiKeys.length) return []
+  const saved = new Set(apiKeys.map((line) => jevKeyFingerprint(splitKeyLine(line).apiKey)).filter(Boolean))
+  const out = []
+  for (const item of raw) {
+    const fp = String(item || '')
+      .trim()
+      .toLowerCase()
+    if (saved.has(fp) && !out.includes(fp)) out.push(fp)
+  }
+  return out
+}
+
 function normalizePrescreenConfig(raw) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const timeout = Number(src.timeout_ms)
@@ -1138,6 +1157,7 @@ export function normalizeJevConfig(raw) {
       .slice(0, 300),
     api_key: apiKeys[0] || '',
     api_keys: apiKeys,
+    disabled_key_fingerprints: normalizeDisabledKeys(raw.disabled_key_fingerprints, apiKeys),
     model: String(raw.model || '')
       .trim()
       .slice(0, 120),
@@ -1164,6 +1184,10 @@ export function publicJevConfig(cfg) {
   const c = normalizeJevConfig(cfg)
   const endpoints = publicJevEndpoints(c)
   const keyCount = endpoints.reduce((sum, endpoint) => sum + endpoint.keys.length, 0)
+  const disabledCount = endpoints.reduce(
+    (sum, endpoint) => sum + endpoint.keys.filter((key) => key.enabled === false).length,
+    0,
+  )
   return {
     enabled: c.enabled,
     hard_regex_enabled: c.hard_regex_enabled,
@@ -1179,6 +1203,7 @@ export function publicJevConfig(cfg) {
     timeout_ms: c.timeout_ms,
     api_key_set: keyCount > 0,
     api_key_count: keyCount,
+    disabled_key_count: disabledCount,
     endpoints,
     safety_instruction: c.safety_instruction,
     question_ids: [...c.question_ids],
@@ -1364,6 +1389,16 @@ export function validateJevPatch(body = {}) {
           }
         }
       }
+    }
+  }
+  if (Object.hasOwn(body, 'disabled_key_fingerprints')) {
+    const list = body.disabled_key_fingerprints
+    if (
+      !Array.isArray(list) ||
+      list.length > KEY_MAX ||
+      list.some((item) => typeof item !== 'string' || !/^[a-f0-9]{12}$/i.test(item.trim()))
+    ) {
+      problems.push('disabled_key_fingerprints 必须是 12 位十六进制指纹数组')
     }
   }
   if (Object.hasOwn(body, 'endpoints')) {
@@ -2733,6 +2768,19 @@ function maskKey(apiKey) {
   return text.length >= 12 ? `${text.slice(0, 4)}********${text.slice(-4)}` : '********'
 }
 
+/** Which configured key/host answered a check; safe to persist on log rows (never the raw key). */
+function jevKeyMeta(apiKey, url) {
+  let endpoint = ''
+  try {
+    endpoint = new URL(String(url || '')).host
+  } catch {}
+  return {
+    fingerprint: jevKeyFingerprint(apiKey),
+    masked: apiKey ? maskKey(apiKey) : '',
+    endpoint,
+  }
+}
+
 function endpointBase(value) {
   return String(value || '')
     .trim()
@@ -2762,7 +2810,21 @@ function jevTargets(config) {
   return out
 }
 
-function publicKeyRow(target, number, now = Date.now()) {
+function disabledKeySet(config) {
+  return new Set(config.disabled_key_fingerprints || [])
+}
+
+function isKeyDisabled(target, disabled) {
+  return Boolean(target.apiKey) && disabled.has(jevKeyFingerprint(target.apiKey))
+}
+
+/** Targets live traffic may call: switched-off keys are left out, keyless hosts always stay. */
+function enabledJevTargets(config, all = jevTargets(config)) {
+  const disabled = disabledKeySet(config)
+  return disabled.size ? all.filter((target) => !isKeyDisabled(target, disabled)) : all
+}
+
+function publicKeyRow(target, number, now = Date.now(), enabled = true) {
   const pause = activePause(target.id, now)
   const paused_reason = pause?.reason ?? null
   const seconds_left = pause?.until != null ? Math.max(0, Math.ceil((pause.until - now) / 1000)) : null
@@ -2772,6 +2834,7 @@ function publicKeyRow(target, number, now = Date.now()) {
     number,
     masked_key: maskKey(target.apiKey),
     key_fingerprint: jevKeyFingerprint(target.apiKey),
+    enabled,
     retired,
     paused_reason,
     seconds_left,
@@ -2798,12 +2861,13 @@ export function publicJevEndpoints(config, now = Date.now()) {
     return row
   }
   touch(normalized.base_url)
+  const disabled = disabledKeySet(normalized)
   let number = 0
   for (const target of jevTargets(normalized)) {
     const row = touch(target.sourceBase || normalized.base_url)
     if (!row || !target.apiKey) continue
     number += 1
-    row.keys.push(publicKeyRow(target, number, now))
+    row.keys.push(publicKeyRow(target, number, now, !isKeyDisabled(target, disabled)))
   }
   return groups
 }
@@ -2811,10 +2875,11 @@ export function publicJevEndpoints(config, now = Date.now()) {
 /** Current configuration only; expose masked labels, never full credentials or URLs. */
 export function publicJevKeys(config, now = Date.now()) {
   return publicJevEndpoints(config, now).flatMap((endpoint) =>
-    endpoint.keys.map(({ number, masked_key, key_fingerprint, retired, paused_reason, seconds_left }) => ({
+    endpoint.keys.map(({ number, masked_key, key_fingerprint, enabled, retired, paused_reason, seconds_left }) => ({
       number,
       masked_key,
       key_fingerprint,
+      enabled,
       retired,
       paused_reason,
       seconds_left,
@@ -2825,7 +2890,14 @@ export function publicJevKeys(config, now = Date.now()) {
 /** Pure in-memory health snapshot for the notify monitor. Never performs network I/O or exposes raw keys. */
 export function jevHealthSnapshot(config, now = Date.now()) {
   const normalized = normalizeJevConfig(config)
-  const targets = jevTargets(normalized).filter((target) => target.apiKey)
+  const keyed = jevTargets(normalized).filter((target) => target.apiKey)
+  const disabledSet = disabledKeySet(normalized)
+  // Switched-off keys are neither active nor paused; the monitor must not read
+  // "disabled while cooling" as a recovery.
+  const disabled = [
+    ...new Set(keyed.filter((target) => isKeyDisabled(target, disabledSet)).map((t) => jevKeyFingerprint(t.apiKey))),
+  ]
+  const targets = keyed.filter((target) => !isKeyDisabled(target, disabledSet))
   const paused = []
   let active = 0
   for (const target of targets) {
@@ -2848,6 +2920,8 @@ export function jevHealthSnapshot(config, now = Date.now()) {
     enabled: !!normalized.enabled,
     total_keys: targets.length,
     active_keys: active,
+    disabled_keys: disabled.length,
+    disabled,
     paused,
     http_400: http400Summary(now),
   }
@@ -2879,6 +2953,26 @@ export function resumeJevKeys(config, fingerprint = '', now = Date.now(), { cach
 /** Alias for `resumeJevKeys` (sync/async compatible: clears local map + Redis pause keys). */
 export function resumePausedJevKeys(config, fingerprint = '', now = Date.now(), options = {}) {
   return resumeJevKeys(config, fingerprint, now, options)
+}
+
+/**
+ * Switch one saved key on or off for live traffic, by fingerprint. Every copy
+ * of that key (on any host) follows. Probes still reach a switched-off key.
+ */
+export function setJevKeyEnabled(settings, fingerprint, enabled) {
+  const fp = String(fingerprint || '')
+    .trim()
+    .toLowerCase()
+  if (!/^[a-f0-9]{12}$/.test(fp)) return { ok: false, code: 'invalid_key_fingerprint', message: '无效的密钥指纹' }
+  if (typeof enabled !== 'boolean') return { ok: false, code: 'invalid_enabled', message: 'enabled 必须是布尔' }
+  const current = normalizeJevConfig(settings.get(JEV_SETTING, null))
+  const known = jevTargets(current).some((target) => target.apiKey && jevKeyFingerprint(target.apiKey) === fp)
+  if (!known) return { ok: false, code: 'unknown_key', message: '没有这把审核密钥' }
+  const off = current.disabled_key_fingerprints.filter((item) => item !== fp)
+  if (!enabled) off.push(fp)
+  const next = normalizeJevConfig({ ...current, disabled_key_fingerprints: off })
+  settings.set(JEV_SETTING, next)
+  return { ok: true, config: publicJevConfig(next) }
 }
 
 /** Rearm all configured live JEV keys (clears local map + Redis pause keys + cross-instance broadcast). */
@@ -3119,7 +3213,13 @@ export async function probePolicyBaseline({
   if (!picked.decision || typeof fetchImpl !== 'function') {
     throw Object.assign(new Error('先填模型地址'), { code: 'base_url_required' })
   }
-  const chosen = model === undefined ? resolvedPolicyModel(picked.normalized) : String(model || '').trim()
+  // A blank model box means the provider default, as on live traffic: official
+  // Typesafe rejects a body without `model` (422) instead of choosing one.
+  const typed = model === undefined ? '' : String(model || '').trim()
+  const chosen =
+    model === undefined
+      ? resolvedPolicyModel(picked.normalized)
+      : typed || providerOf(picked.normalized.provider).default_model
   const wait = clampTimeout(timeoutMs ?? picked.normalized.timeout_ms)
   const keys = picked.keys.length ? picked.keys : ['']
   const results = []
@@ -3387,6 +3487,7 @@ async function classifyPrescreen(document, config, fetchImpl, now, cacheOverride
     attemptUsage.outcome = 'success'
     const safetyScore = Math.max(0, Math.min(1, Math.round((1 - decision.would_refuse) * 1000) / 1000))
     const blockReason = decision.reason === 'unavailable' ? 'prescreen' : decision.reason
+    const keyMeta = jevKeyMeta(config.prescreen.api_key, url)
     const verdict = decision.blocked
       ? {
           action: 'block',
@@ -3398,6 +3499,7 @@ async function classifyPrescreen(document, config, fetchImpl, now, cacheOverride
           reason: blockReason,
           state: document,
           scores: { [decision.category]: decision.would_refuse },
+          key: keyMeta,
         }
       : {
           action: 'pass',
@@ -3405,6 +3507,7 @@ async function classifyPrescreen(document, config, fetchImpl, now, cacheOverride
           state: document,
           score: safetyScore,
           scores: { [decision.category]: decision.would_refuse },
+          key: keyMeta,
         }
     if (windowMs > 0) writeCachedVerdict(key, verdict, now, windowMs, cacheOverride)
     return verdict
@@ -3449,7 +3552,8 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
   }
   const payload = { state: document, questions: questionsFor(config) }
   if (model) payload.model = model
-  const all = jevTargets(config)
+  const all = enabledJevTargets(config)
+  if (!all.length) return unavailable(config, '密钥全部停用')
   await syncPausedJevKeysFromRedis(all, now, cacheOverride)
   const targets = all.filter((target) => !isPaused(target.id, now))
   if (!targets.length) return unavailable(config, pausedUnavailableDetail(all, now))
@@ -3501,6 +3605,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
       if (!decision) return unavailable(config, '审核评分无效')
       attemptUsage.outcome = 'success'
       clearPausedKeyById(target.id, cacheOverride)
+      const keyMeta = jevKeyMeta(target.apiKey, target.url)
       const verdict = decision.hits.length
         ? {
             action: 'block',
@@ -3510,6 +3615,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
             hits: decision.hits,
             state: document,
             scores: decision.scores,
+            key: keyMeta,
           }
         : {
             action: 'pass',
@@ -3518,6 +3624,7 @@ export async function classifyJev(text, cfg, fetchImpl = globalThis.fetch, now =
             score: decision.score,
             margin: decision.margin,
             scores: decision.scores,
+            key: keyMeta,
           }
       if (windowMs > 0) writeCachedVerdict(key, verdict, now, windowMs, cacheOverride)
       return verdict

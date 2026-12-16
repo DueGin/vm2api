@@ -383,6 +383,7 @@ export function toGateDecision(rawDecision, { requestId = '', backend = '' } = {
         route,
         jev_state: rawDecision.jevState || '',
         scores: rawDecision.jevScores || null,
+        jev_key: rawDecision.jevKey || null,
         audit_id: String(requestId || ''),
         intercept: rawDecision.intercept || null,
         jev_passed: rawDecision.jevPassed === true,
@@ -394,6 +395,7 @@ export function toGateDecision(rawDecision, { requestId = '', backend = '' } = {
       ...(decisionBackend ? { backend: decisionBackend } : {}),
       jev_state: rawDecision?.jevState || '',
       scores: rawDecision?.jevScores || null,
+      jev_key: rawDecision?.jevKey || null,
       audit_id: String(requestId || ''),
       intercept: rawDecision?.intercept || null,
       jev_passed: rawDecision?.jevPassed === true,
@@ -414,6 +416,7 @@ export function toGateDecision(rawDecision, { requestId = '', backend = '' } = {
     final_state: rawDecision.final_state || 'policy_blocked',
     intercept: rawDecision.intercept || null,
     jev_state: rawDecision.jevState || null,
+    jev_key: rawDecision.jevKey || null,
     error_details: rawDecision.errorDetails || null,
     raw: rawDecision,
   })

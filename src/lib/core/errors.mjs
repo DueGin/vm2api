@@ -1097,6 +1097,16 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   if (subCategory) out.sub_category = subCategory
   const rootCause = sanitizeErrorSummary(src.root_cause, 200)
   if (rootCause) out.root_cause = rootCause
+  const jevKeyFingerprint =
+    typeof src.jev_key_fingerprint === 'string' ? src.jev_key_fingerprint.trim().toLowerCase() : ''
+  if (/^[a-f0-9]{12}$/.test(jevKeyFingerprint)) out.jev_key_fingerprint = jevKeyFingerprint
+  const jevKeyMasked = typeof src.jev_key_masked === 'string' ? src.jev_key_masked.trim() : ''
+  // A mask must still contain its stars; a raw key accidentally passed here is dropped.
+  if (jevKeyMasked.length <= 64 && jevKeyMasked.includes('*') && /^[A-Za-z0-9_.:*-]+$/.test(jevKeyMasked)) {
+    out.jev_key_masked = jevKeyMasked
+  }
+  const jevKeyEndpoint = typeof src.jev_key_endpoint === 'string' ? src.jev_key_endpoint.trim() : ''
+  if (/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(jevKeyEndpoint)) out.jev_key_endpoint = jevKeyEndpoint
   for (const [key, value] of Object.entries(src)) {
     if (!/^jev_score_[a-z][a-z0-9_-]{0,31}$/.test(key)) continue
     const num = Number(value)
@@ -1129,8 +1139,14 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
       'tool',
       'upstream_400_category',
       'upstream_400_action',
+      'jev_key_fingerprint',
+      'jev_key_masked',
+      'jev_key_endpoint',
     ]) {
       if (Object.hasOwn(out, key)) compact[key] = out[key]
+    }
+    for (const key of Object.keys(out)) {
+      if (key.startsWith('jev_score_')) compact[key] = out[key]
     }
     if (Buffer.byteLength(JSON.stringify(compact), 'utf8') > ERROR_DETAILS_MAX_BYTES && compact.root_cause) {
       compact.root_cause = sanitizeErrorSummary(compact.root_cause, 96)

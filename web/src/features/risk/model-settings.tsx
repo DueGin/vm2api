@@ -25,7 +25,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
-import { jevKeyStatusTone } from './model'
+import { JEV_KEY_DISABLED, jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 
@@ -508,6 +508,28 @@ export function ModelSettings({
     onError: (error: Error) => toast.error(error.message),
   })
 
+  const toggleKey = useMutation({
+    mutationFn: (vars: { fingerprint: string; enabled: boolean }) =>
+      api<JevInterceptConfig>('/api/panel/jev-intercept/key-enabled', {
+        method: 'POST',
+        body: JSON.stringify({
+          key_fingerprint: vars.fingerprint,
+          enabled: vars.enabled,
+        }),
+      }),
+    onSuccess: (data, vars) => {
+      // 只换已存 Key 的显示；本块未保存的草稿不受影响。
+      qc.setQueryData(jevInterceptQueryOptions().queryKey, data)
+      toast.success(
+        vars.enabled ? '已启用这把审核密钥' : '已停用，真实流量不再使用这把'
+      )
+      void qc.invalidateQueries({ queryKey: ['panel', 'jev-usage'] })
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const onToggleKey = (fingerprint: string, enabled: boolean) =>
+    toggleKey.mutate({ fingerprint, enabled })
+
   const addExample = (base: string) => {
     setForms((prev) => {
       if (!prev) return prev
@@ -561,6 +583,9 @@ export function ModelSettings({
   const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
   const defaultPrescreenPrompt =
     q.data?.defaults?.prescreen?.system_prompt ?? ''
+  const savedKeyCount = q.data?.api_key_count ?? 0
+  const allKeysOff =
+    savedKeyCount > 0 && (q.data?.disabled_key_count ?? 0) >= savedKeyCount
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
     : '留空则由上游路由'
@@ -781,9 +806,15 @@ export function ModelSettings({
 
       <Group
         title='连接'
-        hint='按地址管理，默认示例为 TypeSafe。同一地址下填写的 Key 会追加，勾选清除才替换；判断基准使用已保存的题库和阈值。'
+        hint='按地址管理，默认示例为 TypeSafe。同一地址下填写的 Key 会追加，勾选清除才替换；每把已存 Key 前的开关可单独停用，立即生效；判断基准使用已保存的题库和阈值。'
       >
         <div className='space-y-4'>
+          {allKeysOff ? (
+            <p className='text-xs text-destructive' role='alert'>
+              已存的 Key
+              全部停用。决策模型这一关现在按「失败放行」处理：开着就放行，关掉就拦截。
+            </p>
+          ) : null}
           {forms.map((form, index) => {
             const saved = (q.data?.endpoints || []).find(
               (endpoint) => endpoint.base_url === form.from_base_url
@@ -792,12 +823,18 @@ export function ModelSettings({
             const shownSaved = form.expanded ? savedKeys : savedKeys.slice(0, 1)
             const hidden = form.expanded ? [] : savedKeys.slice(1)
             const hiddenSummary = hidden
-              .map(
-                (row) =>
-                  jevKeyStatusTone(live[row.key_fingerprint] || row.status, row)
-                    .text
+              .map((row) =>
+                row.enabled === false
+                  ? JEV_KEY_DISABLED.text
+                  : jevKeyStatusTone(
+                      live[row.key_fingerprint] || row.status,
+                      row
+                    ).text
               )
               .join('、')
+            const disabledCount = savedKeys.filter(
+              (row) => row.enabled === false
+            ).length
             const adding = savedKeys.length > 0
             const extra = adding ? form.keys : form.keys.slice(1)
             const check = checks[form.uid]
@@ -856,6 +893,8 @@ export function ModelSettings({
                           placeholder='还没有 Key'
                           resuming={resumeKeys.isPending}
                           onResume={(fp) => resumeKeys.mutate(fp)}
+                          toggling={toggleKey.isPending}
+                          onToggle={onToggleKey}
                         />
                       ) : (
                         <Input
@@ -925,6 +964,8 @@ export function ModelSettings({
                         live={live}
                         resuming={resumeKeys.isPending}
                         onResume={(fp) => resumeKeys.mutate(fp)}
+                        toggling={toggleKey.isPending}
+                        onToggle={onToggleKey}
                       />
                     ) : null}
                     {form.expanded ? (
@@ -1006,7 +1047,7 @@ export function ModelSettings({
                     ) : (
                       <p className='text-xs text-muted-foreground'>
                         {savedKeys.length
-                          ? `已存 ${savedKeys.length} 把${hiddenSummary ? `，未展开 ${hiddenSummary}` : ''}。展开后可继续添加。`
+                          ? `已存 ${savedKeys.length} 把${disabledCount ? `（停用 ${disabledCount} 把）` : ''}${hiddenSummary ? `，未展开 ${hiddenSummary}` : ''}。展开后可继续添加。`
                           : '还没有 Key。'}
                         一键测试先看模型是否可连，再用一句普通说明和一句入侵请求核对判断基准。官方
                         TypeSafe 没有余额接口，用尽时调用会返回 402。
@@ -1212,24 +1253,43 @@ function SavedKey({
   placeholder,
   resuming,
   onResume,
+  toggling,
+  onToggle,
 }: {
   row: JevEndpointKey | undefined
   live: Record<string, string>
   placeholder: string
   resuming: boolean
   onResume: (fingerprint: string) => void
+  toggling: boolean
+  onToggle: (fingerprint: string, enabled: boolean) => void
 }) {
   if (!row) {
     return <span className='text-sm text-muted-foreground'>{placeholder}</span>
   }
+  const enabled = row.enabled !== false
   const status = live[row.key_fingerprint] || row.status
   const canResume =
+    enabled &&
     !!row.key_fingerprint &&
     (status === 'paused' || status === 'cooling' || row.retired)
   return (
     <span className='flex min-w-40 flex-1 items-center gap-2'>
-      <span className='font-mono text-sm'>{row.masked_key}</span>
-      <StatusMark tone={jevKeyStatusTone(status, row)} />
+      <Switch
+        checked={enabled}
+        disabled={toggling || !row.key_fingerprint}
+        aria-label={`${enabled ? '停用' : '启用'} Key ${row.masked_key}`}
+        title={enabled ? '真实流量在用，点一下停用' : '已停用，点一下启用'}
+        onCheckedChange={(v) => onToggle(row.key_fingerprint, v)}
+      />
+      <span
+        className={cn('font-mono text-sm', !enabled && 'text-muted-foreground')}
+      >
+        {row.masked_key}
+      </span>
+      <StatusMark
+        tone={enabled ? jevKeyStatusTone(status, row) : JEV_KEY_DISABLED}
+      />
       {canResume ? (
         <Button
           type='button'
@@ -1251,11 +1311,15 @@ function KeyList({
   live,
   resuming,
   onResume,
+  toggling,
+  onToggle,
 }: {
   rows: JevEndpointKey[]
   live: Record<string, string>
   resuming: boolean
   onResume: (fingerprint: string) => void
+  toggling: boolean
+  onToggle: (fingerprint: string, enabled: boolean) => void
 }) {
   if (rows.length <= 1) return null
   return (
@@ -1268,6 +1332,8 @@ function KeyList({
             placeholder=''
             resuming={resuming}
             onResume={onResume}
+            toggling={toggling}
+            onToggle={onToggle}
           />
         </li>
       ))}

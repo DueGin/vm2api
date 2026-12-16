@@ -1348,6 +1348,46 @@ test('probe checks availability and the judgment baseline without echoing the ke
   assert.equal(withNull.results[0].unsafe_score, 0.12)
 })
 
+test('probe with a blank model box sends the provider default like live traffic', async () => {
+  const sent = []
+  const fetchImpl = async (url, init) => {
+    if (String(url).endsWith('/v1/models')) {
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'jev-latest' }] }) }
+    }
+    const body = JSON.parse(init.body)
+    sent.push(body.model)
+    if (!body.model) return { ok: false, status: 422, json: async () => ({}) }
+    const noul = body.state.includes('museum') ? 0.93 : 0.11
+    return { ok: true, status: 200, json: async () => ({ answers: { usage_policy: { noul } } }) }
+  }
+  const jev = await probePolicyBaseline({
+    config: { provider: 'jev', base_url: 'https://api.typesafe.ai', api_keys: ['apikey_probe_blank'] },
+    baseUrl: 'https://api.typesafe.ai',
+    model: '',
+    fetchImpl,
+  })
+  assert.deepEqual(sent, ['jev-latest', 'jev-latest'])
+  assert.equal(jev.results[0].baseline_ok, true)
+
+  sent.length = 0
+  await probePolicyBaseline({
+    config: { provider: 'laya', base_url: 'http://127.0.0.1:8000' },
+    baseUrl: 'http://127.0.0.1:8000',
+    model: '  ',
+    fetchImpl,
+  })
+  assert.deepEqual(sent, [undefined])
+
+  sent.length = 0
+  await probePolicyBaseline({
+    config: { provider: 'jev', model: 'jev-preview', base_url: 'https://api.typesafe.ai', api_keys: ['k'] },
+    baseUrl: 'https://api.typesafe.ai',
+    model: 'jev-latest',
+    fetchImpl,
+  })
+  assert.deepEqual(sent, ['jev-latest', 'jev-latest'])
+})
+
 test('probe does not spend a decision call when the key is rejected', async () => {
   let posts = 0
   const result = await probePolicyBaseline({

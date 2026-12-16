@@ -1334,7 +1334,30 @@ export class RequestLogStore {
       requested_speed: extra.requested_speed ?? usage.requested_speed,
     }
     const upstreamType = sanitizeErrorToken(extra.upstream_type ?? extra.error_details?.upstream_type, 128)
-    const errorDetails = sanitizeErrorDetailsForLog(extra.error_details, {
+    // JEV scores/key are stashed on the log bag on pass; restore them if a later
+    // upstream-error branch replaced error_details wholesale.
+    const rawErrorDetails =
+      extra.error_details && typeof extra.error_details === 'object' && !Array.isArray(extra.error_details)
+        ? { ...extra.error_details }
+        : {}
+    if (extra._jevPassScores && typeof extra._jevPassScores === 'object') {
+      for (const [id, raw] of Object.entries(extra._jevPassScores)) {
+        if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id) || rawErrorDetails[`jev_score_${id}`] !== undefined) continue
+        const num = Number(raw)
+        if (Number.isFinite(num) && num >= 0 && num <= 1) {
+          rawErrorDetails[`jev_score_${id}`] = Math.round(num * 1000) / 1000
+        }
+      }
+    }
+    if (extra._jevPassKey && typeof extra._jevPassKey === 'object') {
+      for (const field of ['fingerprint', 'masked', 'endpoint']) {
+        const logKey = `jev_key_${field}`
+        if (rawErrorDetails[logKey] === undefined && extra._jevPassKey[field]) {
+          rawErrorDetails[logKey] = extra._jevPassKey[field]
+        }
+      }
+    }
+    const errorDetails = sanitizeErrorDetailsForLog(rawErrorDetails, {
       status: extra.status ?? null,
       upstreamType,
     })

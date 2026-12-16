@@ -59,6 +59,7 @@ import {
   publicJevKeys,
   readJevConfig,
   resumePausedJevKeys,
+  setJevKeyEnabled,
 } from '../protocol/jev-intercept.mjs'
 import { invalidateRiskBanCache } from '../protocol/intercept-gate.mjs'
 import { JevUsageRepo } from '../db/repos/jev-usage-repo.mjs'
@@ -11435,6 +11436,30 @@ export function createPanelHandler(ctx) {
             },
           })
         }
+      }
+      if (req.method === 'POST' && p === '/api/panel/jev-intercept/key-enabled') {
+        if (panelIdentity(req).role !== 'admin') {
+          return json(res, 403, {
+            ok: false,
+            error: { type: 'permission_error', code: 'forbidden', message: '仅管理员可开关审核密钥' },
+          })
+        }
+        const body = await readBody(req, 8192).catch(() => ({}))
+        const toggled = setJevKeyEnabled(new SettingsRepo(), body?.key_fingerprint, body?.enabled)
+        if (!toggled.ok) {
+          return json(res, toggled.code === 'unknown_key' ? 404 : 400, {
+            ok: false,
+            error: { type: 'invalid_request_error', code: toggled.code, message: toggled.message },
+          })
+        }
+        return json(
+          res,
+          200,
+          panel.ok({
+            ...withJevEndpointStatus(toggled.config),
+            account_scope: await jevScopeInventory(toggled.config.account_platform_plans),
+          }),
+        )
       }
       if (req.method === 'POST' && p === '/api/panel/jev-intercept/resume') {
         if (panelIdentity(req).role !== 'admin') {

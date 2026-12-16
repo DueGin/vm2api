@@ -92,6 +92,13 @@ export const JEV_KEY_STATUS: Record<string, StatusTone> = {
   unsupported: { key: 'caution', cls: 'caution', text: '无余额接口' },
 }
 
+/** 操作员手动关掉的 key，和上游状态无关。 */
+export const JEV_KEY_DISABLED: StatusTone = {
+  key: 'off',
+  cls: 'off',
+  text: '已停用',
+}
+
 const UNKNOWN_KEY_STATUS: StatusTone = {
   key: 'caution',
   cls: 'caution',

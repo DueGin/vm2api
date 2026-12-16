@@ -261,6 +261,8 @@ export type JevEndpointKey = {
   number: number
   masked_key: string
   key_fingerprint: string
+  /** 关掉后真实流量不再用这把；检测仍可测。旧版后端不返回，按开启处理。 */
+  enabled?: boolean
   retired: boolean
   paused_reason?: 'auth' | 'rate_limited' | 'overloaded' | null
   seconds_left?: number | null
@@ -328,6 +330,7 @@ export type JevInterceptConfig = {
   timeout_ms: number
   api_key_set: boolean
   api_key_count: number
+  disabled_key_count?: number
   endpoints?: JevEndpoint[]
   safety_instruction: string
   question_ids: string[]

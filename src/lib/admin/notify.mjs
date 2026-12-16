@@ -1000,8 +1000,10 @@ export function detectPoolNotifyEvents(prev, next, cfg = DEFAULT_NOTIFY) {
       }
     }
     if (ev.jev_resumed && prevJev) {
+      // A key switched off while cooling leaves the paused list without recovering.
+      const switchedOff = new Set(nextJev.disabled || [])
       for (const row of prevPaused.values()) {
-        if (!nextPaused.has(row.key_fingerprint)) {
+        if (!nextPaused.has(row.key_fingerprint) && !switchedOff.has(row.key_fingerprint)) {
           events.push({
             type: 'jev_resumed',
             title: EVENT_TITLES.jev_resumed,

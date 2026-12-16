@@ -149,6 +149,42 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('sess-audit-01')
   })
 
+  it('renders JEV scores and answering key for a passed record in the log detail card', () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorMessage: null,
+            via: 'go-worker-pool',
+            intercept: { kind: 'pass', by: 'jev', keyword: 'safe' },
+            errorDetails: {
+              jev_score_usage_policy: 0.97,
+              jev_key_masked: 'sk-t********ef42',
+              jev_key_fingerprint: '2848e3cd6094',
+              jev_key_endpoint: 'api.typesafe.ai',
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(html).toContain('风控与审核裁决')
+    expect(html).toContain('已放行')
+    expect(html).toContain('使用政策: 0.97')
+    expect(html).toContain('JEV Key')
+    expect(html).toContain('sk-t********ef42')
+    expect(html).toContain('2848e3cd6094')
+    expect(html).toContain('api.typesafe.ai')
+    expect(html).not.toContain('jev_key_masked=')
+    expect(html).not.toContain('jev_key_fingerprint=')
+    expect(html).not.toContain('jev_key_endpoint=')
+    expect(html).not.toContain('jev_score_usage_policy=')
+  })
+
   it('renders upstream 400 classification category and action badges in risk audit card while keeping non-risk errorDetails', () => {
     const html = renderToStaticMarkup(
       <TooltipProvider>

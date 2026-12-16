@@ -32,6 +32,7 @@ type KeyUsage = {
   masked_key: string
   number: number
   key_fingerprint: string
+  enabled?: boolean
   retired: boolean
   paused_reason?: 'auth' | 'rate_limited' | 'overloaded' | null
   seconds_left?: number | null
@@ -183,6 +184,7 @@ export function JevUsagePanel({
                           key.status !== 'cooling'
                             ? '（已暂停轮询）'
                             : ''}
+                          {key.enabled === false ? '（已停用）' : ''}
                         </td>
                         <td className='p-2'>
                           {tokens(key.requests)} / {tokens(key.successful)}

@@ -6,7 +6,7 @@ import { codexViewOfResponsesHistory } from './responses-replay.mjs'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { maxAccountsPerRequest, resolveStreamIdleTimeoutMs } from '../core/config.mjs'
-import { upstreamRiskClientError } from './intercept-gate.mjs'
+import { applyJevDecisionToLogBag, upstreamRiskClientError } from './intercept-gate.mjs'
 import { buildAnthropicSseError } from './stream-truncation.mjs'
 import { isClientStream, fromClaudeToOpenAIChat, fromClaudeToOpenAICompletions } from './convert.mjs'
 import { getVm, listVms, markUnschedulable, persistCodexUsage } from '../vm/vm-registry.mjs'
@@ -972,11 +972,7 @@ export async function handleCodexProtocol({
     if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
       logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
     }
-    if (decision.jev_passed) {
-      logBag._jevPassed = true
-      if (decision.jev_state) logBag._jevPassState = decision.jev_state
-      if (decision.scores) logBag._jevPassScores = decision.scores
-    }
+    applyJevDecisionToLogBag(decision, logBag)
   }
 
   const preCheck = validateCodexPreconditions({

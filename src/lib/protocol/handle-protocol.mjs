@@ -30,6 +30,7 @@ import { getCacheRuntime } from '../cache/index.mjs'
 import { deriveCredentialKey } from '../stats/credential-lifecycle-tracker.mjs'
 import { makeApiKeyGateError } from '../admin/api-keys.mjs'
 import {
+  applyJevDecisionToLogBag,
   invalidateRiskBanCache,
   mergeLogErrorDetails,
   observeUpstreamRisk,
@@ -992,11 +993,7 @@ export function createHandleProtocol(deps) {
     if (decision.action === 'downgrade' && decision.jev_downgrade_pool_id) {
       logBag.jev_downgrade_pool_id = decision.jev_downgrade_pool_id
     }
-    if (decision.jev_passed) {
-      logBag._jevPassed = true
-      if (decision.jev_state) logBag._jevPassState = decision.jev_state
-      if (decision.scores) logBag._jevPassScores = decision.scores
-    }
+    applyJevDecisionToLogBag(decision, logBag)
   }
 
   function writeGateBlockResponse(decision, { res, logBag }) {

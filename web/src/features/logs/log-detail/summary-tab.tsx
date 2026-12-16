@@ -144,6 +144,9 @@ const RISK_AUDIT_DETAIL_KEYS = new Set([
   'upstream_400_category',
   'upstream_400_action',
   'gate_miss',
+  'jev_key_fingerprint',
+  'jev_key_masked',
+  'jev_key_endpoint',
 ])
 
 function isRiskAuditDetailKey(key: string) {
@@ -206,10 +209,25 @@ function extractJevScores(details: UsageLogRow['errorDetails']) {
   return items
 }
 
+function extractJevKey(details: UsageLogRow['errorDetails']) {
+  if (!details) return null
+  const masked =
+    typeof details.jev_key_masked === 'string' ? details.jev_key_masked : ''
+  const fingerprint =
+    typeof details.jev_key_fingerprint === 'string'
+      ? details.jev_key_fingerprint
+      : ''
+  const endpoint =
+    typeof details.jev_key_endpoint === 'string' ? details.jev_key_endpoint : ''
+  if (!masked && !fingerprint && !endpoint) return null
+  return { masked, fingerprint, endpoint }
+}
+
 function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const details = row.errorDetails || {}
   const clientSession = clientSessionLabel(row)
   const jevScores = extractJevScores(details)
+  const jevKey = extractJevKey(details)
   const riskVia = [
     'jev',
     'hard-regex',
@@ -235,7 +253,8 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     !!riskBucket ||
     !!u400Category ||
     !!u400Action ||
-    jevScores.length > 0
+    jevScores.length > 0 ||
+    !!jevKey
   if (!hasRisk) return null
   const disguised429 =
     row.statusCode === 429 && (row.via === 'jev' || row.via === 'refusal-guard')
@@ -302,6 +321,30 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
             </span>
           ) : null}
         </div>
+        {jevKey ? (
+          <div className='flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-muted/30 px-2.5 py-1.5 text-[11px]'>
+            <span className='text-[var(--text-tertiary)]'>JEV Key</span>
+            <code className='font-mono text-foreground'>
+              {jevKey.masked || '无密钥'}
+            </code>
+            {jevKey.fingerprint ? (
+              <span className='text-[var(--text-tertiary)]'>
+                指纹{' '}
+                <code className='font-mono text-foreground'>
+                  {jevKey.fingerprint}
+                </code>
+              </span>
+            ) : null}
+            {jevKey.endpoint ? (
+              <span className='text-[var(--text-tertiary)]'>
+                端点{' '}
+                <code className='font-mono text-foreground'>
+                  {jevKey.endpoint}
+                </code>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
         {jevScores.length > 0 ? (
           <div className='space-y-2'>
             <p className='text-[11px] text-[var(--text-tertiary)]'>
