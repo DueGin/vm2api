@@ -149,7 +149,10 @@ func Run(args []string, stdin io.Reader, stdout io.Writer) int {
 			kinoauth.CLIHeader{Name: "User-Agent", Value: kinoauth.CLIAxiosUserAgent},
 		)
 	case "models":
-		response, err = client.CLIRequest(ctx, http.MethodGet, "/v1/models?limit=1000", nil, kinoauth.OrderRead, cliReadHeaders(cliUserAgent(cfg, claudeCliUserAgent(cfg)))...)
+		// /v1/models rejects requests without anthropic-version, even on the OAuth surface.
+		response, err = client.CLIRequest(ctx, http.MethodGet, "/v1/models?limit=1000", nil, kinoauth.OrderRead,
+			append(cliReadHeaders(cliUserAgent(cfg, claudeCliUserAgent(cfg))),
+				kinoauth.CLIHeader{Name: "anthropic-version", Value: "2023-06-01"})...)
 	case "count-tokens":
 		var input countTokensInput
 		if err = decodeCountTokens(stdin, &input); err == nil {

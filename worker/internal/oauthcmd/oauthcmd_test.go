@@ -527,6 +527,39 @@ func TestUsageSendsCapturedCLIHeaders(t *testing.T) {
 	}
 }
 
+func TestModelsSendsCapturedCLIHeaders(t *testing.T) {
+	var got http.Header
+	var gotPath, gotQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		got, gotPath, gotQuery = request.Header.Clone(), request.URL.Path, request.URL.RawQuery
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"data":[{"id":"claude-test"}]}`))
+	}))
+	defer server.Close()
+	configPath, credPath := testConfig(t, server.URL, server.URL+"/oauth/token", nil)
+	saveCredential(t, credPath, credential.Credential{AccessToken: "access-live", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()})
+	var output bytes.Buffer
+	if code := Run([]string{"models", "--config", configPath}, strings.NewReader(""), &output); code != 0 {
+		t.Fatalf("exit code = %d, output = %s", code, output.String())
+	}
+	if gotPath != "/v1/models" || gotQuery != "limit=1000" {
+		t.Fatalf("path = %q?%s", gotPath, gotQuery)
+	}
+	if got.Get("User-Agent") != "claude-cli/2.1.337 (external, cli)" {
+		t.Fatalf("user-agent = %q", got.Get("User-Agent"))
+	}
+	if got.Get("anthropic-beta") != "oauth-2025-04-20" {
+		t.Fatalf("anthropic-beta = %q", got.Get("anthropic-beta"))
+	}
+	if got.Get("Authorization") != "Bearer access-live" {
+		t.Fatalf("authorization = %q", got.Get("Authorization"))
+	}
+	// Anthropic's /v1/models now rejects requests without anthropic-version.
+	if got.Get("Anthropic-Version") != "2023-06-01" {
+		t.Fatalf("anthropic-version = %q, want 2023-06-01", got.Get("Anthropic-Version"))
+	}
+}
+
 func TestProfileSendsCapturedCLIHeaders(t *testing.T) {
 	var got http.Header
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
