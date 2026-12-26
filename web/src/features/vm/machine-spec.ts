@@ -77,7 +77,7 @@ export const MAC_OUI_RE = /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2}$/
 
 export const TCG_WARNING = '当前为 TCG 软件模拟，速度很慢，仅供测试。'
 
-export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'macos'
+export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'linux'
 
 export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   default_platform: 'anthropic',

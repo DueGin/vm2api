@@ -364,6 +364,10 @@ pub struct Computer {
     pub arch: String,
     /// `identity.json` `home_dir` (e.g. `/Users/<user>` on a macOS computer).
     pub home_dir: String,
+    /// `identity.json` `uuid` (RFC 4122 SMBIOS/hardware UUID).
+    pub uuid: String,
+    /// `identity.json` `hardware` object (DMI/CPU/RAM/disk/MAC for Linux/PC computers).
+    pub hardware: Option<JsValue>,
     /// `identity.json` `macos_persona`, else the directory's `macos_persona.json`.
     pub macos_persona: Option<JsValue>,
     pub created: bool,
@@ -444,6 +448,16 @@ fn apply_extras(c: &mut Computer, data: Option<&JsObject>) {
     if home.starts_with('/') && !home.contains("..") {
         c.home_dir = home;
     }
+    let uuid = js_trim(&js_str(d.get("uuid"))).to_lowercase();
+    if is_rfc4122_uuid(&uuid) {
+        c.uuid = uuid;
+    }
+    if let Some(hw) = d
+        .get("hardware")
+        .filter(|v| matches!(v, JsValue::Object(_)))
+    {
+        c.hardware = Some(hw.clone());
+    }
     if let Some(p) = d
         .get("macos_persona")
         .filter(|v| matches!(v, JsValue::Object(_)))
@@ -516,6 +530,101 @@ pub fn macos_persona_summary(c: &Computer) -> Option<JsObject> {
         out.set("computer_username", c.username.as_str());
     }
     Some(out)
+}
+
+/// The Linux PC facts a slot record keeps (`fingerprint.linux_persona`) so its `linux`
+/// machine profile aligns 1:1 with the physical workstation `kin-computer` stamped
+/// (hostname, username, guest machine-id, distro, kernel release, hardware/DMI, MAC).
+pub fn linux_persona_summary(c: &Computer) -> Option<JsObject> {
+    if c.macos_persona.is_some()
+        || matches!(c.target_guest_os.as_str(), "macos" | "windows")
+    {
+        return None;
+    }
+    if c.os_release.is_none() && c.kernel_profile.is_none() && c.hardware.is_none() {
+        return None;
+    }
+    let mut out = JsObject::new();
+    let pick_from = |obj: &JsObject, keys: &[&str]| -> Option<JsValue> {
+        keys.iter().find_map(|k| match obj.get(k) {
+            Some(v @ JsValue::String(s)) if !js_trim(s).is_empty() => Some(v.clone()),
+            Some(v @ JsValue::Number(n)) if n.is_finite() && *n > 0.0 => Some(v.clone()),
+            _ => None,
+        })
+    };
+    if is_hostname(&c.hostname) {
+        out.set("computer_hostname", c.hostname.as_str());
+    }
+    if is_valid_slot_username(&JsValue::from(c.username.as_str())) {
+        out.set("computer_username", c.username.as_str());
+    }
+    if is_machine_id(&c.guest_machine_id) {
+        out.set("guest_machine_id", c.guest_machine_id.as_str());
+    }
+    if matches!(c.arch.as_str(), "x64" | "arm64") {
+        out.set("arch", c.arch.as_str());
+    }
+    if let Some(JsValue::Object(osr)) = c.os_release.as_ref() {
+        for (dst, srcs) in [
+            ("os_id", &["id"][..]),
+            ("os_version_id", &["version_id"][..]),
+            ("os_pretty", &["pretty_name", "name"][..]),
+            ("os_id_like", &["id_like"][..]),
+        ] {
+            if let Some(v) = pick_from(osr, srcs) {
+                out.set(dst, v);
+            }
+        }
+    }
+    if let Some(JsValue::Object(kp)) = c.kernel_profile.as_ref() {
+        if let Some(v) = pick_from(kp, &["release"]) {
+            out.set("kernel_release", v);
+        }
+    }
+    if let Some(JsValue::Object(hw)) = c.hardware.as_ref() {
+        for (dst, srcs) in [
+            ("model_id", &["model_identifier", "model_id"][..]),
+            (
+                "model_name",
+                &["marketing_name", "model_name", "model_identifier"][..],
+            ),
+            (
+                "manufacturer",
+                &["sys_vendor", "manufacturer", "board_vendor"][..],
+            ),
+            (
+                "cpu_model",
+                &["cpu_brand", "cpu_model_id", "cpu_model"][..],
+            ),
+            ("cpu_cores", &["logical_cpus", "physical_cores"][..]),
+            ("ram_gb", &["ram_gb"][..]),
+            ("root_disk", &["disk_model", "root_disk"][..]),
+            (
+                "serial",
+                &["serial_number_12", "chassis_serial", "serial"][..],
+            ),
+            ("board_name", &["board_id", "board_name"][..]),
+            ("board_serial", &["mlb_serial_17", "board_serial"][..]),
+            ("bios_version", &["boot_rom_version", "bios_version"][..]),
+            ("hardware_uuid", &["hardware_uuid"][..]),
+            ("family", &["marketing_name", "family"][..]),
+            ("mac", &["en0_mac", "mac"][..]),
+        ] {
+            if let Some(v) = pick_from(hw, srcs) {
+                out.set(dst, v);
+            }
+        }
+    }
+    if !c.mac.is_empty() {
+        out.set("mac", c.mac.as_str());
+    }
+    if !out.contains_key("cpu_model") && !c.cpu_model_id.is_empty() {
+        out.set("cpu_model", c.cpu_model_id.as_str());
+    }
+    if !out.contains_key("hardware_uuid") && is_rfc4122_uuid(&c.uuid) {
+        out.set("hardware_uuid", c.uuid.as_str());
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// `linuxComputer(dir)` (KVM): `identity.json` + a non-empty `qemu-smbios.args`.
@@ -1420,12 +1529,15 @@ pub fn assign_computer_fingerprint(
     }
     if let Some(summary) = macos_persona_summary(&computer) {
         out.set("macos_persona", summary);
+    } else if let Some(summary) = linux_persona_summary(&computer) {
+        out.set("linux_persona", summary);
     }
     Ok((out, computer, argv))
 }
 
 /// `rememberComputer(projectRoot, vm, computer)`: point the record at the
-/// computer (hostname / `computer_hostname`, machine-id, a first username).
+/// computer (hostname / `computer_hostname`, machine-id, a first username,
+/// and persona summary when present).
 /// Mutates `vm`; returns the patch for `vms/<id>.json` (`None` = no change),
 /// which the caller applies to the on-disk record together with `updated_at`.
 pub fn remember_computer(
@@ -1461,9 +1573,21 @@ pub fn remember_computer(
     } else {
         fp.get("hostname").and_then(JsValue::as_str) == Some(computer.hostname.as_str())
     };
+    let next_macos_persona = macos_persona_summary(computer).filter(|sum| {
+        fp.get("macos_persona") != Some(&JsValue::Object(sum.clone()))
+    });
+    let next_linux_persona = if next_macos_persona.is_none() && computer.macos_persona.is_none() {
+        linux_persona_summary(computer).filter(|sum| {
+            fp.get("linux_persona") != Some(&JsValue::Object(sum.clone()))
+        })
+    } else {
+        None
+    };
     let same = host_matches
         && js_trim(&js_str(fp.get("guest_machine_id"))).to_lowercase() == computer.guest_machine_id
-        && next_user.is_none();
+        && next_user.is_none()
+        && next_macos_persona.is_none()
+        && next_linux_persona.is_none();
     if same {
         return None;
     }
@@ -1472,6 +1596,8 @@ pub fn remember_computer(
         guest_machine_id: computer.guest_machine_id.clone(),
         username: next_user,
         guest_ids,
+        macos_persona: next_macos_persona,
+        linux_persona: next_linux_persona,
     };
     let mut next = fp;
     patch.apply(&mut next, has_profile);
@@ -1520,12 +1646,14 @@ pub fn remember_computer_in_project(
 }
 
 /// The fingerprint patch of [`remember_computer`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RememberPatch {
     pub hostname: String,
     pub guest_machine_id: String,
     pub username: Option<String>,
     pub guest_ids: bool,
+    pub macos_persona: Option<JsObject>,
+    pub linux_persona: Option<JsObject>,
 }
 
 impl RememberPatch {
@@ -1543,6 +1671,12 @@ impl RememberPatch {
         if self.guest_ids {
             fp.set("guest_uid", 1000.0);
             fp.set("guest_gid", 1000.0);
+        }
+        if let Some(p) = &self.macos_persona {
+            fp.set("macos_persona", p.clone());
+        }
+        if let Some(p) = &self.linux_persona {
+            fp.set("linux_persona", p.clone());
         }
     }
 
@@ -2278,6 +2412,110 @@ pub(crate) mod tests {
         assert_eq!(sum.get("physical_cores"), Some(&JsValue::Number(8.0)));
         assert_eq!(s(&sum, "disk_model").as_deref(), Some("APPLE SSD AP0256Z"));
         assert_eq!(s(&sum, "serial_number").as_deref(), Some("C02XL0GHJGH5"));
+    }
+
+    #[test]
+    fn linux_persona_aligns_machine_profile_and_projected_mac() {
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+        let ident = jsjson::parse(
+            r#"{
+                "target_guest_os": "linux",
+                "uuid": "7f787ddc-5a7c-4110-a30f-939e962f542a",
+                "hostname": "precision-3660-73010f",
+                "machine_id": "73010fa7c0a6e4994d97bad5da744fe2",
+                "username": "gsalazar44",
+                "os_release": {
+                    "id": "ubuntu",
+                    "version_id": "22.04",
+                    "pretty_name": "Ubuntu 22.04.5 LTS",
+                    "id_like": "debian"
+                },
+                "kernel_profile": {
+                    "release": "6.8.0-52-generic"
+                },
+                "hardware": {
+                    "model_identifier": "Precision 3660",
+                    "marketing_name": "Precision",
+                    "sys_vendor": "Dell Inc.",
+                    "cpu_brand": "13th Gen Intel(R) Core(TM) i7-13700K",
+                    "logical_cpus": 24,
+                    "ram_gb": 64,
+                    "disk_model": "PM9A1 NVMe Samsung 1024GB",
+                    "serial_number_12": "P3L5T01",
+                    "board_id": "0PR88G",
+                    "mlb_serial_17": "/00PR88G/CNCMK00E4NA4AD/",
+                    "boot_rom_version": "2.12.1",
+                    "hardware_uuid": "7f787ddc-5a7c-4110-a30f-939e962f542a",
+                    "en0_mac": "d0:94:66:ea:64:3e"
+                }
+            }"#,
+        )
+        .unwrap();
+        let JsValue::Object(ident_obj) = ident else {
+            panic!("ident must be object");
+        };
+        let mut c = Computer {
+            hostname: "precision-3660-73010f".into(),
+            guest_machine_id: "73010fa7c0a6e4994d97bad5da744fe2".into(),
+            mac: "d0:94:66:ea:64:3e".into(),
+            ..Computer::default()
+        };
+        apply_extras(&mut c, Some(&ident_obj));
+        let sum = linux_persona_summary(&c).expect("linux_persona_summary");
+        assert_eq!(s(&sum, "os_id").as_deref(), Some("ubuntu"));
+        assert_eq!(s(&sum, "os_pretty").as_deref(), Some("Ubuntu 22.04.5 LTS"));
+        assert_eq!(s(&sum, "kernel_release").as_deref(), Some("6.8.0-52-generic"));
+        assert_eq!(s(&sum, "computer_username").as_deref(), Some("gsalazar44"));
+        assert_eq!(s(&sum, "mac").as_deref(), Some("d0:94:66:ea:64:3e"));
+
+        let mut vm = JsObject::new()
+            .with("id", "vm-01")
+            .with("computer_os", "linux")
+            .with("target_computer_os", "linux")
+            .with(
+                "fingerprint",
+                JsObject::new()
+                    .with("hostname", "precision-3660-73010f")
+                    .with("guest_machine_id", "73010fa7c0a6e4994d97bad5da744fe2")
+                    .with("username", "gsalazar44")
+                    .with(
+                        "hardware",
+                        JsObject::new().with("mac", "04:42:1a:69:71:99"),
+                    )
+                    .with("linux_persona", sum),
+            );
+        let ensured = super::super::profile::ensure_vm_slot_machine_profile(
+            &mut vm,
+            &JsValue::Object(JsObject::new()),
+            &JsValue::Object(JsObject::new()),
+            "test-pepper",
+            &SlotEnv::empty(),
+        );
+        let mp = ensured.profile.expect("machine_profile");
+        assert_eq!(s(&mp, "os_id").as_deref(), Some("ubuntu"));
+        assert_eq!(s(&mp, "linux_distro_id").as_deref(), Some("ubuntu"));
+        assert_eq!(s(&mp, "linux_distro_version").as_deref(), Some("22.04"));
+        assert_eq!(s(&mp, "os_pretty").as_deref(), Some("Ubuntu 22.04.5 LTS"));
+        assert_eq!(s(&mp, "package_managers").as_deref(), Some("apt,npm"));
+        assert_eq!(s(&mp, "kernel_release").as_deref(), Some("6.8.0-52-generic"));
+        assert_eq!(s(&mp, "hostname").as_deref(), Some("precision-3660-73010f"));
+        assert_eq!(s(&mp, "display_hostname").as_deref(), Some("precision-3660-73010f"));
+        assert_eq!(s(&mp, "username").as_deref(), Some("gsalazar44"));
+        assert_eq!(s(&mp, "machine_home").as_deref(), Some("/home/gsalazar44"));
+        assert_eq!(s(&mp, "work_root").as_deref(), Some("/home/gsalazar44/work"));
+        let mp_hw = mp.get("hardware").and_then(JsValue::as_object).unwrap();
+        assert_eq!(s(mp_hw, "manufacturer").as_deref(), Some("Dell Inc."));
+        assert_eq!(s(mp_hw, "model_id").as_deref(), Some("Precision 3660"));
+        assert_eq!(s(mp_hw, "mac").as_deref(), Some("d0:94:66:ea:64:3e"));
+        assert_eq!(mp_hw.get("cpu_cores"), Some(&JsValue::Number(24.0)));
+        assert_eq!(mp_hw.get("memory_gb"), Some(&JsValue::Number(64.0)));
+        // Projected `fingerprint.hardware.mac` must adopt the real computer MAC, not stale random MAC.
+        let fp_hw = vm
+            .get("fingerprint")
+            .and_then(|f| f.get("hardware"))
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(s(fp_hw, "mac").as_deref(), Some("d0:94:66:ea:64:3e"));
     }
 
     // ------------------------------------------------------------- user spec / corpus input

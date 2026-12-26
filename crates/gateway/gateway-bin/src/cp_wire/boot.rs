@@ -1657,6 +1657,16 @@ impl LocalSlots {
                     proc_cpuinfo,
                     proc_meminfo,
                     host_alias: !computer.hostname.trim().is_empty(),
+                    managed_settings_d: etc_dir
+                        .join("claude-code")
+                        .join("managed-settings.d")
+                        .is_dir(),
+                    claude_code_spec: is_reg(
+                        &self
+                            .project_root
+                            .join("config")
+                            .join("claude-code-spec.json"),
+                    ),
                 }
             } else {
                 vm2_slot::spec::PhysicalPersonaFacts::default()

@@ -683,6 +683,10 @@ pub struct SlotFacts {
     pub physical_persona: PhysicalPersonaFacts,
 }
 
+/// Read-only guest mount path for `config/claude-code-spec.json` inside Docker slots
+/// (consumed by `cli-node`'s `getOfficialClaudeCodeSpec()` via `KIN_CLAUDE_CODE_SPEC_PATH`).
+pub const CLAUDE_CODE_SPEC_GUEST_PATH: &str = "/etc/kin-claude-code-spec.json";
+
 /// Which physical-machine persona files/dirs exist and should be mounted read-only into a Docker slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PhysicalPersonaFacts {
@@ -692,6 +696,8 @@ pub struct PhysicalPersonaFacts {
     pub proc_cpuinfo: bool,
     pub proc_meminfo: bool,
     pub host_alias: bool,
+    pub managed_settings_d: bool,
+    pub claude_code_spec: bool,
 }
 
 fn read_trimmed(path: &std::path::Path) -> Option<String> {
@@ -1420,7 +1426,8 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         )));
     }
     // cragCustomOsDockerMountArgs (custom OS — not used in production)
-    if is_v4_custom_os_docker_slot(vm, routing, caps, env) {
+    let is_custom_os = is_v4_custom_os_docker_slot(vm, routing, caps, env);
+    if is_custom_os {
         a.push(RunArg::Tmpfs {
             path: CUSTOM_OS_BRIDGE_TMPFS_DIR.into(),
             opts: CUSTOM_OS_BRIDGE_TMPFS_OPTS.into(),
@@ -1446,6 +1453,25 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 target: CUSTOM_OS_MANAGED_SETTINGS_D.into(),
                 readonly: true,
             });
+        }
+    }
+    // Standard Docker Claude slots also bind-mount `managed-settings.d` (for `10-slot-preset.json`)
+    // and the live `claude-code-spec.json` so `cli-node` / Official CC always see current slot preset
+    // and spec defaults instead of falling back to bundled 2.1.337 constants.
+    if !is_codex_vm(vm) {
+        if !(is_custom_os && s.custom.managed_settings) && s.physical_persona.managed_settings_d {
+            let dir = jspath::join(&[
+                &computer_dir,
+                "system",
+                "etc",
+                "claude-code",
+                "managed-settings.d",
+            ]);
+            a.push(vol(h.host_of(&dir), CUSTOM_OS_MANAGED_SETTINGS_D, true));
+        }
+        if s.physical_persona.claude_code_spec {
+            let spec_file = jspath::join(&[&h.project_root, "config", "claude-code-spec.json"]);
+            a.push(vol(h.host_of(&spec_file), CLAUDE_CODE_SPEC_GUEST_PATH, true));
         }
     }
     // The macOS projection: `/Users/<user>` (same host dir as the Linux home), read-only
@@ -1502,6 +1528,11 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Env(format!("USER={user}")));
     a.push(RunArg::Env(format!("LOGNAME={user}")));
     a.push(RunArg::Env(format!("CLAUDE_CONFIG_DIR={claude_dir}")));
+    if !is_codex_vm(vm) && s.physical_persona.claude_code_spec {
+        a.push(RunArg::Env(format!(
+            "KIN_CLAUDE_CODE_SPEC_PATH={CLAUDE_CODE_SPEC_GUEST_PATH}"
+        )));
+    }
     let locale = {
         let fp = vm.get("fingerprint");
         let mp = vm.get("machine_profile");
@@ -2299,6 +2330,8 @@ mod tests {
                 proc_cpuinfo: true,
                 proc_meminfo: true,
                 host_alias: true,
+                managed_settings_d: true,
+                claude_code_spec: true,
             },
             ..SlotFacts::default()
         };
@@ -2334,6 +2367,57 @@ mod tests {
                 "missing ro bind for {target}"
             );
         }
+        // Codex slots do not mount Claude-only managed-settings.d or claude-code-spec.json.
+        assert!(!spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::Volume { target, .. } if target == CUSTOM_OS_MANAGED_SETTINGS_D || target == CLAUDE_CODE_SPEC_GUEST_PATH
+        )));
+        assert!(!spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::Env(e) if e.starts_with("KIN_CLAUDE_CODE_SPEC_PATH=")
+        )));
+
+        // Standard Docker Claude slots DO mount `managed-settings.d` and `claude-code-spec.json`
+        // + `KIN_CLAUDE_CODE_SPEC_PATH` so `cli-node` / Official CC always use live spec & preset.
+        let claude_vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-01")
+                .with("platform", "anthropic")
+                .with("family", "claude")
+                .with("dataplane", "wrap")
+                .with("runtime_type", "docker")
+                .with("kernel", "ubuntu")
+                .with(
+                    "proxy",
+                    JsObject::new().with("id", "px-1").with("kind", "local"),
+                ),
+        );
+        let claude_spec = build_spec(&SpecInput {
+            vm: &claude_vm,
+            routing: &routing,
+            env: &env,
+            host: &host,
+            slot: &slot,
+            zone: "Asia/Tokyo",
+            image: ImageChoice {
+                image: "ghcr.io/dofastted/kin-os-ubuntu:24.04".into(),
+                source: ImageSource::Catalog,
+            },
+        })
+        .unwrap();
+        for target in [CUSTOM_OS_MANAGED_SETTINGS_D, CLAUDE_CODE_SPEC_GUEST_PATH] {
+            assert!(
+                claude_spec.args.iter().any(|a| matches!(
+                    a,
+                    RunArg::Volume { target: t, readonly: true, .. } if t == target
+                )),
+                "Claude Docker slot missing ro bind for {target}"
+            );
+        }
+        assert!(claude_spec.args.iter().any(|a| matches!(
+            a,
+            RunArg::Env(e) if e == "KIN_CLAUDE_CODE_SPEC_PATH=/etc/kin-claude-code-spec.json"
+        )));
         assert!(spec.args.iter().any(|a| matches!(
             a,
             RunArg::AddHost(h) if h == "deskmini-x300-series-149b50:127.0.1.1"

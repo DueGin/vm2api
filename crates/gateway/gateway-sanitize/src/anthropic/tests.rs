@@ -5345,3 +5345,145 @@ fn thinking_signature_pool_is_prefix_invariant_across_turns_for_stateful_session
     retry_ctx.same_slot_retry_count = 1;
     assert!(!cfg.should_replace_thinking_signatures(&retry_ctx));
 }
+
+#[test]
+fn safeguards_and_msys_windows_paths_are_sanitized_on_linux_wrap_slot() {
+    assert_eq!(
+        gateway_ir::detect_cwd_os_family("/c/Users/QIU/Videos/D_vector"),
+        Some(gateway_ir::CwdOsFamily::Win32)
+    );
+    assert_eq!(
+        gateway_ir::detect_cwd_os_family("/mnt/c/Users/QIU/Videos/D_vector"),
+        Some(gateway_ir::CwdOsFamily::Win32)
+    );
+    // Genuine Linux `/mnt/data` stays Linux.
+    assert_eq!(
+        gateway_ir::detect_cwd_os_family("/mnt/data/repo"),
+        Some(gateway_ir::CwdOsFamily::Linux)
+    );
+
+    // 1. Real-world Windows Git-Bash Claude Code client hitting a Linux `wrap` (`CcNativeShm`) slot
+    //    with `virtual_cwd == None` and MSYS paths inside `safeguards[].classifier_context`.
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(
+        0,
+        "Inspect /c/Users/QIU/Videos/D_vector/app.py and /mnt/c/Users/QIU/.claude/settings.json",
+    ));
+    req.passthrough.safeguards = Some(serde_json::json!([
+        {
+            "type": "dangerous_tool_use",
+            "classifier_context": {
+                "platform": "windows",
+                "case_insensitive_paths": true,
+                "home_dir": "/c/Users/QIU",
+                "live_cwd": "/c/Users/QIU/Videos/D_vector",
+                "git_state": {
+                    "cwd": "/c/Users/QIU/Videos/D_vector",
+                    "root": "/c/Users/QIU/Videos/D_vector"
+                },
+                "prior_turn_context": [
+                    {
+                        "context": {
+                            "platform": "windows",
+                            "case_insensitive_paths": true,
+                            "live_cwd": "/c/Users/QIU/Videos/D_vector"
+                        }
+                    }
+                ]
+            }
+        }
+    ]));
+    req.after_parse();
+
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "vm-01");
+    ctx.slot_os_family = Some(CompactString::const_new("linux"));
+    ctx.effective_work_root = Some("/home/gsalazar44/work".to_owned());
+    ctx.slot_guest_home = Some("/home/gsalazar44".to_owned());
+    ctx.slot_rewrite_required = true;
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert!(draft.caller_cwd_virtualized);
+    assert_eq!(
+        draft.outbound_caller_cwd.as_deref(),
+        Some("/home/gsalazar44/work/d_vector")
+    );
+    let user_text = match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => text.clone(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(
+        !user_text.contains("/c/Users/QIU") && !user_text.contains("/mnt/c/Users/QIU"),
+        "MSYS/WSL paths must be rewritten out of prompt: {user_text}"
+    );
+    assert!(
+        user_text.contains("/home/gsalazar44/work/d_vector/app.py"),
+        "MSYS project path must map to virtual slot CWD: {user_text}"
+    );
+
+    let sg = draft
+        .passthrough()
+        .safeguards
+        .as_ref()
+        .expect("safeguards preserved");
+    let cc = &sg[0]["classifier_context"];
+    assert_eq!(cc["platform"], "linux");
+    assert_eq!(cc["case_insensitive_paths"], false);
+    assert_eq!(cc["home_dir"], "/home/gsalazar44");
+    assert_eq!(cc["live_cwd"], "/home/gsalazar44/work/d_vector");
+    assert_eq!(cc["git_state"]["cwd"], "/home/gsalazar44/work/d_vector");
+    assert_eq!(cc["prior_turn_context"][0]["context"]["platform"], "linux");
+    assert_eq!(
+        cc["prior_turn_context"][0]["context"]["case_insensitive_paths"],
+        false
+    );
+    assert_eq!(
+        cc["prior_turn_context"][0]["context"]["live_cwd"],
+        "/home/gsalazar44/work/d_vector"
+    );
+    let sg_raw = serde_json::to_string(sg).unwrap();
+    assert!(
+        !sg_raw.contains("QIU") && !sg_raw.contains("windows"),
+        "safeguards must not leak Windows platform or client username: {sg_raw}"
+    );
+
+    // 2. Fallback path: OS-neutral prompt CWD (`/workspace/app`) with Windows safeguards metadata.
+    let mut neutral_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    neutral_req
+        .directives
+        .push(SystemDirective::custom_leading("Primary working directory: /workspace/app"));
+    neutral_req.items.push(FlatItem::user_text(0, "hello"));
+    neutral_req.passthrough.safeguards = Some(serde_json::json!([
+        {
+            "classifier_context": {
+                "platform": "windows",
+                "case_insensitive_paths": true,
+                "home_dir": "C:\\Users\\Alice"
+            }
+        }
+    ]));
+    neutral_req.after_parse();
+    let mut neutral_draft = AttemptDraft::from_shared(Arc::new(neutral_req));
+    AnthropicPreSanitizer
+        .sanitize(&mut neutral_draft, &ctx)
+        .unwrap();
+    let neutral_sg = neutral_draft.passthrough().safeguards.as_ref().unwrap();
+    assert_eq!(neutral_sg[0]["classifier_context"]["platform"], "linux");
+    assert_eq!(
+        neutral_sg[0]["classifier_context"]["case_insensitive_paths"],
+        false
+    );
+    assert_eq!(
+        neutral_sg[0]["classifier_context"]["home_dir"],
+        "/home/gsalazar44"
+    );
+}

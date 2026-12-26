@@ -222,9 +222,33 @@ impl CwdOsFamily {
     }
 }
 
+/// True for MSYS/Git-Bash (`/c/Users/...`) or WSL (`/mnt/c/Users/...`) Windows user-profile paths.
+fn is_msys_or_wsl_win_users_path(path: &str) -> bool {
+    let rest = if let Some(after_mnt) = path
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("/mnt/"))
+        .map(|_| &path[5..])
+    {
+        after_mnt
+    } else if let Some(after_slash) = path.strip_prefix('/') {
+        after_slash
+    } else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    if b.len() < 7 || !b[0].is_ascii_alphabetic() || b[1] != b'/' {
+        return false;
+    }
+    rest[2..].eq_ignore_ascii_case("users")
+        || rest
+            .get(2..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("users/"))
+}
+
 /// Detects the unmistakable OS path family of a validated working directory path.
 ///
-/// - Windows drive (`C:\...`, `C:/...`) or UNC (`\\server\share...`) -> `Some(CwdOsFamily::Win32)`
+/// - Windows drive (`C:\...`, `C:/...`), UNC (`\\server\share...`), MSYS/Git-Bash
+///   (`/c/Users/...`), or WSL (`/mnt/c/Users/...`) -> `Some(CwdOsFamily::Win32)`
 /// - macOS paths (`/Users/...`, `/Volumes/...`, `/Applications/...`, `/Library/...`,
 ///   `/private/var/...`, `/private/tmp/...`) -> `Some(CwdOsFamily::Darwin)`
 /// - Linux paths (`/home/...`, `/root`, `/srv/...`, `/mnt/...`, `/proc/...`, `/sys/...`) ->
@@ -240,7 +264,7 @@ pub fn detect_cwd_os_family(path: &str) -> Option<CwdOsFamily> {
     {
         return Some(CwdOsFamily::Win32);
     }
-    if normalized.starts_with(r"\\") {
+    if normalized.starts_with(r"\\") || is_msys_or_wsl_win_users_path(&normalized) {
         return Some(CwdOsFamily::Win32);
     }
     let is_darwin_users = normalized.eq_ignore_ascii_case("/users")

@@ -173,17 +173,66 @@ impl SlotIdentity {
         vm: &mut JsObject,
     ) -> Result<(Computer, Option<String>), ComputerError> {
         let computer = self.ensure_computer(&JsValue::Object(vm.clone()))?;
+        let now = self.now_iso();
         super::computer::remember_computer_in_project(
             &self.project_root,
             vm,
             &computer,
             &self.env,
-            &self.now_iso(),
+            &now,
         )
         .map_err(|e| ComputerError {
             code: None,
             message: e.to_string(),
         })?;
+        // Reconcile `machine_profile` + projected `fingerprint` against the computer's stamped
+        // persona (e.g. aligning existing Linux slots onto `fingerprint.linux_persona`) while
+        // keeping `device_id`, seeds, and account binding untouched.
+        let has_profile = matches!(
+            vm.get("machine_profile"),
+            Some(JsValue::Object(_) | JsValue::Array(_))
+        );
+        let has_persona = vm.get("fingerprint").is_some_and(|fp| {
+            fp.get("linux_persona").is_some() || fp.get("macos_persona").is_some()
+        });
+        if has_profile && has_persona {
+            let ensured = self.ensure_profile(
+                vm,
+                &JsValue::Object(JsObject::new()),
+                &JsValue::Object(JsObject::new()),
+            );
+            if ensured.changed {
+                if let Some(id) = vm.get("id").and_then(JsValue::as_str).filter(|s| !s.is_empty())
+                {
+                    let path = crate::jscompat_local::path::join(&[
+                        &self.project_root,
+                        "vms",
+                        &format!("{id}.json"),
+                    ]);
+                    let next_profile = vm.get("machine_profile").cloned();
+                    let next_fp = vm.get("fingerprint").cloned();
+                    let _: std::io::Result<()> = crate::vm_file::with_record_lock(&path, || {
+                        if !std::path::Path::new(&path).exists() {
+                            return Ok(());
+                        }
+                        let text = std::fs::read_to_string(&path)?;
+                        let mut disk = match crate::jscompat_local::json::parse(&text) {
+                            Ok(JsValue::Object(o)) => o,
+                            _ => return Ok(()),
+                        };
+                        if let Some(mp) = next_profile.clone() {
+                            disk.set("machine_profile", mp);
+                        }
+                        if let Some(fp) = next_fp.clone() {
+                            disk.set("fingerprint", fp);
+                        }
+                        disk.set("updated_at", now.as_str());
+                        crate::vm_file::write_record_keep_exit(&path, &disk, Some(0o600))?;
+                        Ok(())
+                    });
+                }
+            }
+        }
         let _ = super::projection::sync_slot_identity_timezone_and_preset(
             &self.project_root,
             &JsValue::Object(vm.clone()),

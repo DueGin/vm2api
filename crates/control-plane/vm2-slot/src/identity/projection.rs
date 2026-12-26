@@ -221,6 +221,38 @@ pub fn sync_slot_identity_timezone_and_preset(
             let _ = write_file_atomic_mode_644(&mac_path, next_raw.as_bytes());
         }
     }
+    // Keep `slot-hardware-manifest.json`'s `slot_preset` in sync with timezone/locale/telemetry
+    // updates so the manifest never carries stale creation-time defaults (e.g. America/Los_Angeles).
+    let manifest_path = jspath::join(&[&comp, "slot-hardware-manifest.json"]);
+    if let Ok(manifest_raw) = fs::read_to_string(&manifest_path) {
+        if let Ok(JsValue::Object(mut manifest)) = jsjson::parse(&manifest_raw) {
+            if let Some(JsValue::Object(mut sp)) = manifest.get("slot_preset").cloned() {
+                let mut sp_changed = false;
+                if sp.get("timezone").and_then(JsValue::as_str) != Some(zone.as_str()) {
+                    sp.set("timezone", zone.as_str());
+                    sp_changed = true;
+                }
+                if sp.get("locale").and_then(JsValue::as_str) != Some(locale.as_str()) {
+                    sp.set("locale", locale.as_str());
+                    sp_changed = true;
+                }
+                if let Some(tel) = telemetry {
+                    if sp.get("telemetry_enabled") != Some(&JsValue::Bool(tel)) {
+                        sp.set("telemetry_enabled", tel);
+                        sp_changed = true;
+                    }
+                }
+                if sp_changed {
+                    manifest.set("slot_preset", sp);
+                    let updated = format!(
+                        "{}\n",
+                        jsjson::stringify_pretty(&JsValue::Object(manifest))
+                    );
+                    let _ = write_file_atomic_mode_644(&manifest_path, updated.as_bytes());
+                }
+            }
+        }
+    }
     let zoneinfo = opts
         .zoneinfo_root
         .clone()
@@ -614,6 +646,27 @@ mod runtime_etc_tests {
                 .unwrap()
                 .contains("Asia/Tokyo")
         );
+
+        // `slot-hardware-manifest.json`'s `slot_preset` stays synced with timezone/locale/telemetry.
+        let manifest_path = jspath::join(&[&comp, "slot-hardware-manifest.json"]);
+        fs::write(
+            &manifest_path,
+            r#"{"schema_version":1,"slot_preset":{"timezone":"America/Los_Angeles","locale":"en_US.UTF-8","telemetry_enabled":false}}"#,
+        )
+        .unwrap();
+        let vm_tel = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("timezone", "Asia/Tokyo")
+                .with("locale", "ja_JP.UTF-8")
+                .with("seed_policy", JsObject::new().with("telemetry_disabled", false)),
+        );
+        sync_slot_identity_timezone_and_preset(&root_s, &vm_tel, &opts);
+        let manifest = jsjson::parse(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let sp = manifest.get("slot_preset").unwrap();
+        assert_eq!(sp.get("timezone"), Some(&JsValue::from("Asia/Tokyo")));
+        assert_eq!(sp.get("locale"), Some(&JsValue::from("ja_JP.UTF-8")));
+        assert_eq!(sp.get("telemetry_enabled"), Some(&JsValue::Bool(true)));
         let _ = fs::remove_dir_all(&root);
     }
 }

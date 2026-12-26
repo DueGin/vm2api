@@ -135,6 +135,7 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         "timezone",
         "locale",
         "macos_persona",
+        "linux_persona",
     ] {
         put(&mut next, k, generated.get(k));
     }

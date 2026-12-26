@@ -92,10 +92,18 @@ pub fn project_profile_to_vm_fingerprint(
     for (k, v) in spread(profile.get("hardware").filter(|v| is_object_like(Some(v)))).iter() {
         hw.set(k, v.clone());
     }
-    if let Some(JsValue::String(mac)) = prev_hw.get("mac") {
-        let t = js_trim(mac);
-        if !t.is_empty() {
-            hw.set("mac", t);
+    let has_computer_persona =
+        prev.contains_key("linux_persona") || prev.contains_key("macos_persona");
+    let profile_has_mac = matches!(
+        hw.get("mac"),
+        Some(JsValue::String(mac)) if !js_trim(mac).is_empty()
+    );
+    if !has_computer_persona || !profile_has_mac {
+        if let Some(JsValue::String(mac)) = prev_hw.get("mac") {
+            let t = js_trim(mac);
+            if !t.is_empty() {
+                hw.set("mac", t);
+            }
         }
     }
     let mut next = prev.clone();
@@ -427,10 +435,184 @@ pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObje
     *profile != before
 }
 
-/// [`merge_macos_persona_into_profile`] with the record's `fingerprint.macos_persona`.
+fn linux_package_managers_for_distro(os_id: &str, id_like: &str) -> &'static str {
+    let lower = os_id.to_ascii_lowercase();
+    let like = id_like.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "ubuntu" | "debian" | "pop" | "linuxmint" | "kali" | "elementary" | "zorin"
+    ) || like.contains("debian")
+        || like.contains("ubuntu")
+    {
+        "apt,npm"
+    } else if matches!(
+        lower.as_str(),
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux"
+    ) || like.contains("fedora")
+        || like.contains("rhel")
+    {
+        "dnf,npm"
+    } else if matches!(lower.as_str(), "arch" | "manjaro" | "endeavouros") || like.contains("arch")
+    {
+        "pacman,npm"
+    } else if lower.contains("suse") || like.contains("suse") {
+        "zypper,npm"
+    } else if lower == "alpine" {
+        "apk,npm"
+    } else {
+        ""
+    }
+}
+
+/// Align a `linux` machine profile with the physical PC `kin-computer` stamped
+/// (`vm.fingerprint.linux_persona`, see `computer::linux_persona_summary`), so the
+/// profile, `kernel.json`, and container identity tell one consistent story: distro,
+/// kernel, hostname, username, guest machine-id, MAC, and DMI/hardware.
+pub fn merge_linux_persona_into_profile(profile: &mut JsObject, persona: &JsObject) -> bool {
+    if profile.get("os_family").and_then(JsValue::as_str) != Some("linux") {
+        return false;
+    }
+    let before = profile.clone();
+    let text = |o: &JsObject, keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| match o.get(k) {
+                Some(JsValue::String(s)) if !js_trim(s).is_empty() => Some(js_trim(s).to_string()),
+                Some(JsValue::Number(n)) if *n > 0.0 => Some(js_number_to_string(*n)),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let kernel = text(persona, &["kernel_release"]);
+    if !kernel.is_empty() {
+        profile.set("kernel_release", kernel.as_str());
+        profile.set("linux_kernel", kernel.as_str());
+        profile.set("os_version", format!("Linux {kernel}"));
+    }
+    let os_id = text(persona, &["os_id"]).to_ascii_lowercase();
+    let os_id_like = text(persona, &["os_id_like"]);
+    if !os_id.is_empty() {
+        profile.set("os_id", os_id.as_str());
+        profile.set("linux_distro_id", os_id.as_str());
+        let pm = linux_package_managers_for_distro(&os_id, &os_id_like);
+        if !pm.is_empty() {
+            profile.set("package_managers", pm);
+        }
+    }
+    let os_ver_id = text(persona, &["os_version_id"]);
+    if !os_ver_id.is_empty() {
+        profile.set("linux_distro_version", os_ver_id.as_str());
+    }
+    let os_pretty = text(persona, &["os_pretty"]);
+    if !os_pretty.is_empty() {
+        profile.set("os_pretty", os_pretty.as_str());
+    }
+    let arch = text(persona, &["arch"]);
+    if matches!(arch.as_str(), "x64" | "arm64") {
+        profile.set("arch", arch.as_str());
+        profile.set("stainless_arch", arch.as_str());
+    }
+    let host = text(persona, &["computer_hostname"]);
+    if super::workstation::is_hostname(&host) {
+        profile.set("hostname", host.as_str());
+        profile.set("display_hostname", host.as_str());
+    }
+    let user = text(persona, &["computer_username"]);
+    if crate::kind::is_valid_slot_username(&JsValue::from(user.as_str())) {
+        let home = format!("/home/{user}");
+        profile.set("username", user.as_str());
+        profile.set("ls_owner", user.as_str());
+        profile.set("ls_group", user.as_str());
+        profile.set("claude_config_dir", format!("{home}/.claude"));
+        profile.set("work_root", format!("{home}/work"));
+        profile.set("machine_home", home);
+    }
+    let gmid = text(persona, &["guest_machine_id"]).to_ascii_lowercase();
+    if super::workstation::is_machine_id(&gmid) {
+        profile.set("guest_machine_id", gmid.as_str());
+    }
+    let mut hw = match profile.get("hardware") {
+        Some(JsValue::Object(h)) => h.clone(),
+        _ => JsObject::new(),
+    };
+    let mut dmi = match hw.get("dmi") {
+        Some(JsValue::Object(d)) => d.clone(),
+        _ => JsObject::new(),
+    };
+    for (hk, pk) in [
+        ("model_id", &["model_id", "model_identifier"][..]),
+        ("model_name", &["model_name", "marketing_name", "model_id"][..]),
+        ("manufacturer", &["manufacturer", "sys_vendor"][..]),
+        ("cpu_model", &["cpu_model", "cpu_brand", "cpu_model_id"][..]),
+        ("root_disk", &["root_disk", "disk_model"][..]),
+        ("serial", &["serial", "serial_number_12"][..]),
+        ("board_name", &["board_name", "board_id"][..]),
+        ("board_serial", &["board_serial", "mlb_serial_17"][..]),
+        ("bios_version", &["bios_version", "boot_rom_version"][..]),
+        ("hardware_uuid", &["hardware_uuid"][..]),
+    ] {
+        let v = text(persona, pk);
+        if !v.is_empty() {
+            hw.set(hk, v.as_str());
+        }
+    }
+    if let Some(n) = persona
+        .get("cpu_cores")
+        .and_then(JsValue::as_f64)
+        .filter(|n| *n > 0.0)
+    {
+        hw.set("cpu_cores", n);
+    }
+    if let Some(gb) = persona
+        .get("ram_gb")
+        .and_then(JsValue::as_f64)
+        .filter(|n| *n > 0.0)
+    {
+        hw.set("memory_gb", gb);
+        hw.set("memory_bytes", gb * 1024f64.powi(3));
+    }
+    let mac = text(persona, &["mac", "en0_mac"]).to_ascii_lowercase();
+    if !mac.is_empty() {
+        hw.set("mac", mac);
+    }
+    if super::workstation::is_machine_id(&gmid) {
+        hw.set("machine_id", gmid.as_str());
+    }
+    if let Some(pm) = profile.get("package_managers").cloned() {
+        hw.set("package_managers", pm);
+    }
+    for (dk, hk) in [
+        ("manufacturer", "manufacturer"),
+        ("product", "model_id"),
+        ("version", "model_name"),
+        ("serial", "serial"),
+        ("uuid", "hardware_uuid"),
+    ] {
+        if let Some(v) = hw.get(hk).cloned() {
+            dmi.set(dk, v);
+        }
+    }
+    let family = text(persona, &["family"]);
+    if !family.is_empty() {
+        dmi.set("family", family.as_str());
+    }
+    hw.set("dmi", dmi);
+    profile.set("hardware", hw);
+    *profile != before
+}
+
+/// Align `profile` with the slot computer's stamped persona (`fingerprint.macos_persona`
+/// for `darwin`, `fingerprint.linux_persona` for `linux`).
 fn merge_record_persona(vm: &JsObject, profile: &mut JsObject) -> bool {
-    match vm.get("fingerprint").and_then(|f| f.get("macos_persona")) {
-        Some(JsValue::Object(p)) => merge_macos_persona_into_profile(profile, p),
+    let fp = vm.get("fingerprint");
+    match profile.get("os_family").and_then(JsValue::as_str) {
+        Some("darwin") => match fp.and_then(|f| f.get("macos_persona")) {
+            Some(JsValue::Object(p)) => merge_macos_persona_into_profile(profile, p),
+            _ => false,
+        },
+        Some("linux") => match fp.and_then(|f| f.get("linux_persona")) {
+            Some(JsValue::Object(p)) => merge_linux_persona_into_profile(profile, p),
+            _ => false,
+        },
         _ => false,
     }
 }
