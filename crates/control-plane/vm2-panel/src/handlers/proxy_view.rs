@@ -15,7 +15,7 @@ pub const LATENCY_KIND_DIRECT: &str = "direct";
 pub const LATENCY_TARGET_DEFAULT: &str = "https://www.gstatic.com/generate_204";
 const BIND_LIMIT_MIN: f64 = 1.0;
 const BIND_LIMIT_MAX: f64 = 32.0;
-const MAX_VMS_PER_PROXY: f64 = 5.0;
+const MAX_VMS_PER_PROXY: f64 = 1.0;
 
 /// Facts about the slots the view needs (`vmNodeOf`, owners from `listVms`).
 pub struct SlotFacts<'a> {

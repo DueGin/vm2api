@@ -2353,6 +2353,16 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             // the prefix cache: a cached pre-strip turn would otherwise restore the dropped blob.
             let advisor_strip = slot_ctx.needs_advisor_strip
                 || gateway_sanitize::anthropic::advisor_history_needs_strip(draft, slot_ctx);
+            let slot_shape_digest = compute_policy_digest(&serde_json::json!({
+                "virtual_cwd": slot_ctx.virtual_cwd,
+                "tool_id_seed": slot_ctx.tool_id_seed,
+                "slot_os_family": slot_ctx.slot_os_family,
+                "effective_work_root": slot_ctx.effective_work_root,
+                "slot_guest_home": slot_ctx.slot_guest_home,
+                "crag_caller_paths_verbatim": slot_ctx.crag_caller_paths_verbatim,
+                "crag_memory_aligns_to_caller_cwd": slot_ctx.crag_memory_aligns_to_caller_cwd,
+            }));
+            let slot_shape_tag = &slot_shape_digest[..slot_shape_digest.len().min(16)];
             let scoped_key = session_seed
                 .filter(|s| !s.is_empty() && !slot_ctx.slot_switched && !advisor_strip)
                 .map(|seed| {
@@ -2389,41 +2399,14 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                         ""
                     };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}:sh{slot_shape_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
                 .unwrap_or_default();
             let mut pol_value = anthropic_cfg.prefix_cache_policy_value();
             if let Some(obj) = pol_value.as_object_mut() {
-                obj.insert(
-                    "__virtual_cwd".to_owned(),
-                    serde_json::json!(slot_ctx.virtual_cwd),
-                );
-                obj.insert(
-                    "__tool_id_seed".to_owned(),
-                    serde_json::json!(slot_ctx.tool_id_seed),
-                );
-                obj.insert(
-                    "__slot_os_family".to_owned(),
-                    serde_json::json!(slot_ctx.slot_os_family),
-                );
-                obj.insert(
-                    "__effective_work_root".to_owned(),
-                    serde_json::json!(slot_ctx.effective_work_root),
-                );
-                obj.insert(
-                    "__slot_guest_home".to_owned(),
-                    serde_json::json!(slot_ctx.slot_guest_home),
-                );
-                obj.insert(
-                    "__crag_caller_paths_verbatim".to_owned(),
-                    serde_json::json!(slot_ctx.crag_caller_paths_verbatim),
-                );
-                obj.insert(
-                    "__crag_memory_aligns_to_caller_cwd".to_owned(),
-                    serde_json::json!(slot_ctx.crag_memory_aligns_to_caller_cwd),
-                );
+                obj.insert("__slot_shape_digest".to_owned(), serde_json::json!(slot_shape_digest));
             }
             let pol_digest = compute_policy_digest(&pol_value);
             Some((ch, "anthropic", scoped_key, pol_digest))

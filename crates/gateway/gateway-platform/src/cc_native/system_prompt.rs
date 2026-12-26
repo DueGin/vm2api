@@ -300,6 +300,29 @@ fn cc_memory_directory(slot_cwd: &str) -> String {
     } else if !slug.starts_with('-') {
         slug.insert(0, '-');
     }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let rest = &trimmed[3..];
+        if let Some(after_users) = rest
+            .strip_prefix("Users\\")
+            .or_else(|| rest.strip_prefix("Users/"))
+            .or_else(|| rest.strip_prefix("users\\"))
+            .or_else(|| rest.strip_prefix("users/"))
+        {
+            if let Some(user) = after_users
+                .split(['\\', '/'])
+                .next()
+                .filter(|u| !u.is_empty())
+            {
+                let drive = (bytes[0] as char).to_ascii_uppercase();
+                return format!("{drive}:\\Users\\{user}\\.claude\\projects\\{slug}\\memory\\");
+            }
+        }
+    }
     let home = if let Some(rest) = trimmed.strip_prefix("/Users/") {
         rest.split('/')
             .next()

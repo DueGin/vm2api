@@ -767,6 +767,13 @@ fn stainless_os_for_slot(slot_os_family: Option<&str>) -> &'static str {
     }
 }
 
+fn stainless_arch_for_slot(slot_arch: Option<&str>) -> &'static str {
+    match slot_arch.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("arm64") || s.eq_ignore_ascii_case("aarch64") => "arm64",
+        _ => "x64",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_cc_2_1_337_wire_headers_full(
     active_betas: &[String],
@@ -781,6 +788,7 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     telemetry: &CcSubagentTelemetry,
     spec: &ClaudeCodeSpec,
     slot_os_family: Option<&str>,
+    slot_arch: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::with_capacity(30);
     let cli_version = if spec.claude_version.trim().is_empty() {
@@ -829,7 +837,10 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     // 5. X-Claude-Code-Session-Id
     headers.push(("X-Claude-Code-Session-Id".to_owned(), session_id.to_owned()));
     // 6-13. X-Stainless-*
-    headers.push(("X-Stainless-Arch".to_owned(), "x64".to_owned()));
+    headers.push((
+        "X-Stainless-Arch".to_owned(),
+        stainless_arch_for_slot(slot_arch).to_owned(),
+    ));
     headers.push(("X-Stainless-Lang".to_owned(), "js".to_owned()));
     headers.push((
         "X-Stainless-OS".to_owned(),

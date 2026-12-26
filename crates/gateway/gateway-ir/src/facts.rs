@@ -241,6 +241,9 @@ pub struct SlotContext {
     /// KVM profiles when configured, defaulting to `"linux"` for legacy KVM slots).
     #[serde(default)]
     pub slot_os_family: Option<CompactString>,
+    /// Effective slot CPU arch (`"x64" | "arm64"`) for `X-Stainless-Arch` coherence.
+    #[serde(default)]
+    pub slot_arch: Option<CompactString>,
     /// Target slot's effective workspace root (e.g. `/home/<user>/work`, `/Users/<user>/work`,
     /// `C:\Users\<user>\work`), used to auto-derive `<effective_work_root>/<project_slug>`
     /// when a cross-OS `caller_cwd` arrives without an explicit `virtual_cwd`.
@@ -292,6 +295,7 @@ impl Default for SlotContext {
             tool_id_seed: None,
             virtual_cwd: None,
             slot_os_family: None,
+            slot_arch: None,
             effective_work_root: None,
             slot_guest_home: None,
             crag_memory_aligns_to_caller_cwd: false,

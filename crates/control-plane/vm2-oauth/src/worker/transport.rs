@@ -257,14 +257,14 @@ impl Client {
         }
         headers.push(("Content-Type", "application/json".into()));
         headers.push(("User-Agent", ua.to_owned()));
-        if cred.scheme == mode::AUTH_SCHEME_X_API_KEY {
-            headers.push(("X-Api-Key", cred.access));
-        }
         if op != WorkerOp::Profile {
             headers.push(("anthropic-beta", CLI_OAUTH_BETA.into()));
         }
         if op == WorkerOp::Models {
             headers.push(("anthropic-version", CLI_ANTHROPIC_VERSION.into()));
+        }
+        if cred.scheme == mode::AUTH_SCHEME_X_API_KEY {
+            headers.push(("x-api-key", cred.access));
         }
         if reset {
             headers.push(("x-app", "cli".into()));

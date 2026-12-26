@@ -3,7 +3,7 @@
 
 use crate::slot::jscompat_local::json::{self as jsjson, JsObject, JsValue};
 
-pub const MAX_VMS_PER_PROXY: f64 = 5.0;
+pub const MAX_VMS_PER_PROXY: f64 = 1.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 

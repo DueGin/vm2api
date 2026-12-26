@@ -1434,6 +1434,7 @@ fn cc_native_fingerprint_hardening_device_id_retry_os_diagnostics_and_betas() {
     ctx.attempt = 4; // global attempt 4 after failover
     ctx.same_slot_retry_count = 0; // fresh slot
     ctx.slot_os_family = Some(CompactString::const_new("darwin"));
+    ctx.slot_arch = Some(CompactString::const_new("arm64"));
     ctx.previous_message_id = Some("msg_gw_tracked_123".to_owned());
     let out = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
 
@@ -1449,11 +1450,17 @@ fn cc_native_fingerprint_hardening_device_id_retry_os_diagnostics_and_betas() {
             .and_then(|v| v.to_str().ok()),
         Some("MacOS")
     );
+    assert_eq!(
+        out.headers
+            .get("x-stainless-arch")
+            .and_then(|v| v.to_str().ok()),
+        Some("arm64")
+    );
     // CRAG diagnostics must prefer gateway-tracked previous_message_id over untrusted caller value.
     let diag = out.payload.diagnostics.as_ref().unwrap();
     assert_eq!(diag["previous_message_id"], "msg_gw_tracked_123");
     assert_eq!(diag["custom_diag_key"], 7);
-    // Conditional betas paired with speed, request_tags, mcp_servers.
+    // Conditional betas paired with speed=="fast", request_tags, mcp_servers.
     let betas = out
         .headers
         .get("anthropic-beta")
@@ -1462,6 +1469,55 @@ fn cc_native_fingerprint_hardening_device_id_retry_os_diagnostics_and_betas() {
     assert!(betas.contains("fast-mode-2026-02-01"), "betas={betas}");
     assert!(betas.contains("request-tags-2026-08-21"), "betas={betas}");
     assert!(betas.contains("mcp-client-2025-11-20"), "betas={betas}");
+
+    // 2b. `speed: "standard"` must NOT emit `fast-mode-2026-02-01` and survives fast-mode rejection;
+    //     invalid `speed` values are stripped.
+    let mut req_std = NormalizedFlatRequest::default();
+    req_std.facts.requested_model = "claude-sonnet-4-6".to_owned();
+    req_std.items.push(FlatItem::user_text(0, "hello"));
+    req_std
+        .passthrough
+        .extra_fields
+        .insert("speed".to_owned(), json!("standard"));
+    let mut ctx_no_fast = ctx.clone();
+    ctx_no_fast.sticky_rejected_betas = vec!["fast-mode-2026-02-01".to_owned()];
+    let out_std = CcNativeBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req_std)), &ctx_no_fast)
+        .unwrap();
+    assert_eq!(out_std.payload.speed, Some(json!("standard")));
+    let std_betas = out_std
+        .headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(!std_betas.contains("fast-mode-2026-02-01"));
+
+    let mut req_bad_speed = NormalizedFlatRequest::default();
+    req_bad_speed.facts.requested_model = "claude-sonnet-4-6".to_owned();
+    req_bad_speed.items.push(FlatItem::user_text(0, "hello"));
+    req_bad_speed
+        .passthrough
+        .extra_fields
+        .insert("speed".to_owned(), json!("turbo"));
+    let out_bad_speed = CcNativeBuilder::new()
+        .fill(&AttemptDraft::from_shared(Arc::new(req_bad_speed)), &ctx)
+        .unwrap();
+    assert!(out_bad_speed.payload.speed.is_none());
+
+    // 2c. System guidance memory directory preserves macOS /Users and Windows C:\Users homes.
+    let mac_guidance = crate::cc_native::build_cc_2_1_337_system_3_guidance(
+        "claude-sonnet-4-6",
+        "/Users/alice/work/app",
+    );
+    assert!(mac_guidance.contains("/Users/alice/.claude/projects/"));
+    let win_guidance = crate::cc_native::build_cc_2_1_337_system_3_guidance(
+        "claude-sonnet-4-6",
+        r"C:\Users\bob\proj",
+    );
+    assert!(
+        win_guidance.contains(r"C:\Users\bob\.claude\projects\"),
+        "win_guidance missing Windows home"
+    );
 
     // 3. When conditional betas are sticky-rejected, paired fields are stripped atomically.
     let mut ctx_rej = ctx.clone();

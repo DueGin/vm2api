@@ -1360,6 +1360,13 @@ pub fn parse_vm_runtime_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     };
+    let slot_arch = mp_str("stainless_arch")
+        .or_else(|| mp_str("arch"))
+        .and_then(|raw| match raw.to_ascii_lowercase().as_str() {
+            "arm64" | "aarch64" => Some(CompactString::const_new("arm64")),
+            "x64" | "x86_64" | "amd64" => Some(CompactString::const_new("x64")),
+            _ => None,
+        });
     let candidate_work_root = mp_str("effective_work_root")
         .or_else(|| mp_str("work_root"))
         .map(str::to_owned)
@@ -1491,6 +1498,7 @@ pub fn parse_vm_runtime_record(
         is_kvm,
         virtual_cwd,
         slot_os_family,
+        slot_arch,
         slot_work_root,
         slot_guest_home,
         slot_timezone: slot_setting("timezone", 128),

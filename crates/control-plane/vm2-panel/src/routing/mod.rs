@@ -1688,7 +1688,7 @@ mod tests {
         let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
         assert_eq!(
             rt.view().await["data"]["vm"]["default_computer_os"],
-            "macos"
+            "linux"
         );
         for (sent, stored) in [
             ("linux", "linux"),

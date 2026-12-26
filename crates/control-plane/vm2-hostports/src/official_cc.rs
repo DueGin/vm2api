@@ -270,13 +270,18 @@ fn resolve_official_cc_exec_user(vm: &Value, env: &SlotEnv, uid: u32, gid: u32) 
     format!("{uid}:{gid}")
 }
 
+fn official_cc_telemetry_enabled(vm: &Value) -> bool {
+    vm.pointer("/seed_policy/telemetry_disabled") == Some(&Value::Bool(false))
+}
+
 fn official_cc_common_env(
     user_home: &str,
     user_name: &str,
     timezone: &str,
     locale: &str,
+    telemetry_enabled: bool,
 ) -> Vec<String> {
-    vec![
+    let mut env = vec![
         format!("HOME={user_home}"),
         format!("USER={user_name}"),
         format!("LOGNAME={user_name}"),
@@ -290,12 +295,17 @@ fn official_cc_common_env(
         "USER_TYPE=external".to_owned(),
         "CLAUDE_CODE_USE_BEDROCK=0".to_owned(),
         "CLAUDE_CODE_USE_VERTEX=0".to_owned(),
-        "DISABLE_TELEMETRY=1".to_owned(),
-        "DO_NOT_TRACK=1".to_owned(),
+    ];
+    if !telemetry_enabled {
+        env.push("DISABLE_TELEMETRY=1".to_owned());
+        env.push("DO_NOT_TRACK=1".to_owned());
+    }
+    env.extend([
         "ANTHROPIC_BASE_URL=".to_owned(),
         "ANTHROPIC_API_KEY=".to_owned(),
         "ANTHROPIC_AUTH_TOKEN=".to_owned(),
-    ]
+    ]);
+    env
 }
 
 fn vm_timezone(vm: &Value) -> String {
@@ -385,7 +395,13 @@ pub fn build_official_cc_docker_args(
     let locale = vm_locale(vm);
     let opts = SlotExecOpts {
         user: Some(exec_u),
-        env: official_cc_common_env(&user_home, &user_name, &tz, &locale),
+        env: official_cc_common_env(
+            &user_home,
+            &user_name,
+            &tz,
+            &locale,
+            official_cc_telemetry_enabled(vm),
+        ),
         workdir: Some(user_home),
         interactive: false,
         tty: false,
@@ -1212,7 +1228,13 @@ pub(crate) fn build_official_cc_resident_argv(
         &wrap_official_cc_no_core_cmd(std::slice::from_ref(&bin)),
         &SlotExecOpts {
             user: Some(exec_u),
-            env: official_cc_common_env(&user_home, &user_name, &tz, &locale),
+            env: official_cc_common_env(
+                &user_home,
+                &user_name,
+                &tz,
+                &locale,
+                official_cc_telemetry_enabled(vm),
+            ),
             workdir: Some(user_home),
             interactive: true,
             tty: true,
@@ -1346,4 +1368,28 @@ pub async fn finalize_official_cc_telemetry(deps: &ExecDeps, vm_id: &str) -> Val
         "state": res.get("state").filter(|v| truthy(Some(v))).cloned().unwrap_or(Value::Null),
         "error": err,
     })
+}
+
+#[cfg(test)]
+mod official_cc_env_tests {
+    use super::*;
+
+    #[test]
+    fn official_cc_env_respects_slot_telemetry_policy() {
+        let off_env = official_cc_common_env("/home/u", "u", "UTC", "en_US.UTF-8", false);
+        assert!(off_env.iter().any(|e| e == "DISABLE_TELEMETRY=1"));
+        assert!(off_env.iter().any(|e| e == "DO_NOT_TRACK=1"));
+
+        let on_env = official_cc_common_env("/home/u", "u", "UTC", "en_US.UTF-8", true);
+        assert!(!on_env.iter().any(|e| e.starts_with("DISABLE_TELEMETRY=")));
+        assert!(!on_env.iter().any(|e| e.starts_with("DO_NOT_TRACK=")));
+
+        assert!(official_cc_telemetry_enabled(
+            &json!({ "seed_policy": { "telemetry_disabled": false } })
+        ));
+        assert!(!official_cc_telemetry_enabled(
+            &json!({ "seed_policy": { "telemetry_disabled": true } })
+        ));
+        assert!(!official_cc_telemetry_enabled(&json!({})));
+    }
 }

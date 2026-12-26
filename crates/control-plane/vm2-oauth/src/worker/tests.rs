@@ -499,7 +499,7 @@ async fn api_key_bearer_gzip_safe_headers_utf8_limit_and_no_redirect() {
     fx.write(json!({"anthropicApiKey":{"api_key":"fixture-key"}}));
     let server = async {
         let (mut socket, req) = fx.accept().await;
-        assert!(req.contains("X-Api-Key: fixture-key\r\n") && !req.contains("Authorization:"));
+        assert!(req.contains("x-api-key: fixture-key\r\n") && !req.contains("Authorization:"));
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gzip.write_all(br#"{"used":1}"#).unwrap();
         respond(&mut socket,200,"Content-Encoding: gzip\r\nSet-Cookie: hidden\r\nAuthorization: hidden\r\nX-Api-Key: hidden\r\nX-Test: a\r\nX-Test: b\r\n",&gzip.finish().unwrap()).await;
@@ -509,7 +509,7 @@ async fn api_key_bearer_gzip_safe_headers_utf8_limit_and_no_redirect() {
     assert_eq!(out["headers"], json!({"x-test":"a, b"}));
     fx.write(json!({"auth_scheme":"bearer","anthropicApiKey":{"apiKey":"fixture-key"}}));
     let (out, req) = tokio::join!(query(), fx.reply(302, "{}"));
-    assert!(!req.contains("X-Api-Key:") && req.contains("Authorization: Bearer fixture-key\r\n"));
+    assert!(!req.contains("x-api-key:") && req.contains("Authorization: Bearer fixture-key\r\n"));
     assert_eq!(out["status"], 302);
     let text = format!("{}界", "x".repeat(299));
     let (out, _) = tokio::join!(query(), fx.reply(200, &text));

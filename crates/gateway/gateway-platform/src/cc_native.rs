@@ -1297,9 +1297,14 @@ impl CcNativeBuilder {
             .params()
             .speed
             .as_deref()
-            .map(|s| Value::String(s.to_owned()))
-            .or_else(|| extra.get("speed").filter(|v| !v.is_null()).cloned())
-            .filter(|_| !gateway_proto::is_claude_56_model_id(&model_lower));
+            .map(str::trim)
+            .or_else(|| extra.get("speed").and_then(Value::as_str).map(str::trim))
+            .filter(|_| !is_count_tokens && !gateway_proto::is_claude_56_model_id(&model_lower))
+            .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                "fast" => Some(Value::String("fast".to_owned())),
+                "standard" => Some(Value::String("standard".to_owned())),
+                _ => None,
+            });
         let service_tier = extra
             .get("service_tier")
             .filter(|v| !v.is_null())
@@ -1349,7 +1354,8 @@ impl CcNativeBuilder {
             }
             true
         };
-        if !ensure_or_strip_beta(BETA_FAST_MODE, speed.is_some()) {
+        let speed_is_fast = speed.as_ref().and_then(Value::as_str) == Some("fast");
+        if speed_is_fast && !ensure_or_strip_beta(BETA_FAST_MODE, true) {
             speed = None;
         }
         if !ensure_or_strip_beta(
@@ -1444,6 +1450,7 @@ impl CcNativeBuilder {
             &subagent_telemetry,
             &spec,
             ctx.slot_os_family.as_deref(),
+            ctx.slot_arch.as_deref(),
         );
         let header_map = wire_headers_to_headermap(&ordered_wire_headers)?;
 

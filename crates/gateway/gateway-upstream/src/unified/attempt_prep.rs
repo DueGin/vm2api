@@ -897,6 +897,7 @@ impl FailoverRunner {
                 .and_then(|v| v.fingerprint_machine_id.clone()),
             virtual_cwd,
             slot_os_family,
+            slot_arch: vm_rec.as_ref().and_then(|v| v.slot_arch.clone()),
             effective_work_root,
             slot_guest_home,
             crag_memory_aligns_to_caller_cwd,

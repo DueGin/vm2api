@@ -803,6 +803,9 @@ pub struct VmRuntimeRecord {
     /// non-Linux profiles on KVM slots, defaulting to `"linux"` for legacy KVM slots).
     #[serde(default)]
     pub slot_os_family: Option<CompactString>,
+    /// Effective slot CPU architecture (`"x64" | "arm64"`) from `machine_profile` / `fingerprint`.
+    #[serde(default)]
+    pub slot_arch: Option<CompactString>,
     /// Effective slot workspace root (`machine_profile.work_root` / `<machine_home>/work`),
     /// filtered to match `slot_os_family`.
     #[serde(default)]
