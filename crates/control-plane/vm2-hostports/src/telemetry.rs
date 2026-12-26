@@ -1926,10 +1926,9 @@ pub async fn apply_native_telemetry(
         );
 
         let js_record = from_serde(&record);
-        if node_id(&record).is_none()
-            && is_kvm_runtime(&js_record)
-            && is_custom_kvm_mode(&js_record, &ModeOpts::default(), &deps.env)
-        {
+        if node_id(&record).is_none() {
+            let is_local_custom_kvm = is_kvm_runtime(&js_record)
+                && is_custom_kvm_mode(&js_record, &ModeOpts::default(), &deps.env);
             let preset = sync_slot_identity_timezone_and_preset(
                 &root_str,
                 &js_record,
@@ -1939,25 +1938,27 @@ pub async fn apply_native_telemetry(
                 },
             );
             let preset_ok = preset.get("ok") == Some(&JsValue::Bool(true));
-            let pushed = preset_ok
-                && (!retired_running || {
-                    let r = push_live_slot_timezone_sync_with(
-                        &deps.project_root,
-                        &js_record,
-                        Some(&preset),
-                        &deps.env,
-                        &AgentConnOverrides::default(),
-                        true,
-                        Some(timeout_ms),
-                        None,
-                    )
-                    .await;
-                    r.get("ok") == Some(&JsValue::Bool(true))
-                });
-            if !pushed {
-                result.insert("code".into(), json!("telemetry_preset_publish_failed"));
-                result.insert("error".into(), json!("KVM 客体托管遥测策略尚未确认发布"));
-                return Value::Object(result);
+            if is_local_custom_kvm {
+                let pushed = preset_ok
+                    && (!retired_running || {
+                        let r = push_live_slot_timezone_sync_with(
+                            &deps.project_root,
+                            &js_record,
+                            Some(&preset),
+                            &deps.env,
+                            &AgentConnOverrides::default(),
+                            true,
+                            Some(timeout_ms),
+                            None,
+                        )
+                        .await;
+                        r.get("ok") == Some(&JsValue::Bool(true))
+                    });
+                if !pushed {
+                    result.insert("code".into(), json!("telemetry_preset_publish_failed"));
+                    result.insert("error".into(), json!("KVM 客体托管遥测策略尚未确认发布"));
+                    return Value::Object(result);
+                }
             }
         }
 

@@ -320,11 +320,18 @@ impl AnthropicSanitizerConfig {
     }
 
     /// True when inbound Anthropic thinking signatures should be replaced from the pool on `ctx`.
-    /// Respects explicit forced-strip retries (`ctx.needs_signature_strip` on non-switch/non-purified
-    /// turns) so direct callers setting `needs_signature_strip = true` never re-inject pool entries.
+    /// Respects explicit forced-strip retries (`ctx.needs_signature_strip` on same-slot retries or
+    /// non-switch/non-purified turns) so forced strips never re-inject failing pool entries.
     pub fn should_replace_thinking_signatures(&self, ctx: &SlotContext) -> bool {
-        self.is_thinking_signature_replace_active()
-            && !(ctx.needs_signature_strip && !ctx.slot_switched && !ctx.session_purified)
+        if !self.is_thinking_signature_replace_active() {
+            return false;
+        }
+        if ctx.needs_signature_strip
+            && (ctx.same_slot_retry_count > 0 || (!ctx.slot_switched && !ctx.session_purified))
+        {
+            return false;
+        }
+        true
     }
 
     /// Compact policy projection for sanitizer prefix cache digests (avoids serializing a large
@@ -3030,6 +3037,14 @@ fn draft_has_anthropic_thinking_signature(draft: &AttemptDraft) -> bool {
 struct SplitMix64(u64);
 
 impl SplitMix64 {
+    fn from_seed(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        })
+    }
+
     fn seeded() -> Self {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
@@ -3039,11 +3054,7 @@ impl SplitMix64 {
         let mut hasher = RandomState::new().build_hasher();
         hasher.write_u64(n);
         let seed = hasher.finish() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        Self(if seed == 0 {
-            0x9e37_79b9_7f4a_7c15
-        } else {
-            seed
-        })
+        Self::from_seed(seed)
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -3087,6 +3098,15 @@ impl<'a> RandomSignaturePicker<'a> {
         }
     }
 
+    fn from_seed(pool: &'a [String], seed: u64) -> Self {
+        Self {
+            pool,
+            order: Vec::new(),
+            cursor: 0,
+            rng: SplitMix64::from_seed(seed),
+        }
+    }
+
     fn next(&mut self) -> &'a str {
         debug_assert!(!self.pool.is_empty());
         if self.pool.len() == 1 {
@@ -3118,14 +3138,41 @@ impl<'a> RandomSignaturePicker<'a> {
     }
 }
 
+fn thinking_pool_session_seed(draft: &AttemptDraft, ctx: &SlotContext) -> Option<u64> {
+    let session_key = draft
+        .facts()
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(b"cc-sig-pool-v1");
+    feed(ctx.slot_id.as_bytes());
+    feed(ctx.account_id.as_bytes());
+    feed(session_key.as_bytes());
+    feed(&ctx.reset_generation.to_le_bytes());
+    Some(h)
+}
+
 impl AnthropicPreSanitizer {
     pub fn new() -> Self {
         Self
     }
 
-    /// Replaces every non-empty Anthropic `thinking.signature` in `draft` with a randomly drawn
-    /// signature from `pool`. Never creates thinking blocks, never adds signatures to unsigned
-    /// thinking blocks, never modifies `redacted_thinking`, and ignores foreign-vendor signatures.
+    /// Replaces every non-empty Anthropic `thinking.signature` in `draft` with an entry drawn from
+    /// `pool`. For stateful sessions (`session_key` present), uses a prefix-invariant deterministic
+    /// permutation keyed by `(slot_id, account_id, session_key, reset_generation)` so historical
+    /// turns never mutate signatures across turns (preserving prompt cache and consistency). Never
+    /// creates thinking blocks, never adds signatures to unsigned thinking blocks, never modifies
+    /// `redacted_thinking`, and ignores foreign-vendor signatures.
     pub fn replace_thinking_signatures_in_draft(
         draft: &mut AttemptDraft,
         ctx: &SlotContext,
@@ -3153,6 +3200,27 @@ impl AnthropicPreSanitizer {
         let target_owner = (!ctx.account_id.is_empty()).then(|| ctx.account_id.clone());
         let pool_len = pool.signatures.len();
         let mut replaced = 0usize;
+
+        // Deterministic prefix-invariant sequence for multi-turn sessions so Turn 1..k keep the
+        // exact same replaced signatures on Turn k+1 (preventing prompt-cache invalidation and
+        // mutating-signature tamper fingerprints).
+        if let Some(session_seed) = thinking_pool_session_seed(draft, ctx) {
+            let mut picker = RandomSignaturePicker::from_seed(&pool.signatures, session_seed);
+            for item in draft.items_mut().iter_mut() {
+                if let FlatBlock::Thinking {
+                    signature: Some(sig),
+                    ..
+                } = &mut item.block
+                {
+                    if sig.proto == VendorProto::Anthropic && !sig.raw_signature.is_empty() {
+                        sig.raw_signature = picker.next().to_owned();
+                        sig.origin_account_id = target_owner.clone();
+                        replaced += 1;
+                    }
+                }
+            }
+            return replaced;
+        }
 
         // O(1) zero-allocation fast path when only a single signature needs replacement (or 1-entry pool).
         if replaceable_count == 1 || pool_len == 1 {
@@ -3252,7 +3320,13 @@ impl AnthropicPreSanitizer {
     ) -> Result<(), SanitizeError> {
         let sig_policy = cfg.thinking_signature_policy(ctx);
         let replace_active = cfg.should_replace_thinking_signatures(ctx);
-        self.strip_incompatible_signatures_with_options(draft, ctx, sig_policy, replace_active);
+        self.strip_incompatible_signatures_with_options(
+            draft,
+            ctx,
+            sig_policy,
+            replace_active,
+            cfg.preserve_thinking_signatures_on_switch,
+        );
         if apply_signature_pool && replace_active {
             Self::replace_thinking_signatures_in_draft(draft, ctx, &cfg.thinking_signature_pool);
         }
@@ -3345,7 +3419,7 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         policy: ThinkingSignaturePolicy,
     ) {
-        self.strip_incompatible_signatures_with_options(draft, ctx, policy, false);
+        self.strip_incompatible_signatures_with_options(draft, ctx, policy, false, false);
     }
 
     fn strip_incompatible_signatures_with_options(
@@ -3354,6 +3428,7 @@ impl AnthropicPreSanitizer {
         ctx: &SlotContext,
         policy: ThinkingSignaturePolicy,
         preserve_replaced_thinking_sigs: bool,
+        allow_cross_account_sigs: bool,
     ) {
         let target_acct = ctx.account_id.as_str();
         let is_api_direct = ctx.is_exempt_api_direct();
@@ -3371,7 +3446,13 @@ impl AnthropicPreSanitizer {
                 return true;
             }
             match policy {
-                ThinkingSignaturePolicy::PreserveAll => true,
+                ThinkingSignaturePolicy::PreserveAll => {
+                    allow_cross_account_sigs
+                        || sig
+                            .origin_account_id
+                            .as_deref()
+                            .is_none_or(|origin| target_acct.is_empty() || origin == target_acct)
+                }
                 ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                     !target_acct.is_empty() && sig.origin_account_id.as_deref() == Some(target_acct)
                 }
@@ -3389,7 +3470,12 @@ impl AnthropicPreSanitizer {
                         return false;
                     }
                     match policy {
-                        ThinkingSignaturePolicy::PreserveAll => true,
+                        ThinkingSignaturePolicy::PreserveAll => {
+                            allow_cross_account_sigs
+                                || origin_account_id.as_deref().is_none_or(|origin| {
+                                    target_acct.is_empty() || origin == target_acct
+                                })
+                        }
                         ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                             !target_acct.is_empty()
                                 && origin_account_id.as_deref() == Some(target_acct)
@@ -4058,6 +4144,15 @@ impl AnthropicPreSanitizer {
         } else {
             None
         };
+        let caller_cwd_is_cross_os = detected_cwd
+            .as_deref()
+            .and_then(gateway_ir::detect_cwd_os_family)
+            .is_some_and(|src_os| src_os != target_os);
+        let client_mem_is_cross_os = client_memory_dir
+            .as_deref()
+            .and_then(gateway_ir::detect_cwd_os_family)
+            .is_some_and(|src_os| src_os != target_os);
+        let skip_cross_os_virtualization = crag_paths_verbatim && !caller_cwd_is_cross_os;
         if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
             let rewrote = self.apply_virtual_cwd_rewrite(
                 draft,
@@ -4076,7 +4171,7 @@ impl AnthropicPreSanitizer {
             } else {
                 outbound_cwd = None;
             }
-        } else if !ctx.is_exempt_api_direct() && !crag_paths_verbatim {
+        } else if !ctx.is_exempt_api_direct() && !skip_cross_os_virtualization {
             if let Some(ref caller_cwd) = detected_cwd {
                 if !is_protected_system_root(caller_cwd) {
                     if let Some(auto_vcwd) = gateway_ir::derive_cross_os_virtual_cwd(
@@ -4098,14 +4193,12 @@ impl AnthropicPreSanitizer {
                 }
             }
         }
-        // A `caller_paths_verbatim_v1` worker writes `# Memory` (`system[3]`) as exactly the
-        // forwarded client directory, whatever OS the gateway resolved for the slot, so nothing
-        // needs restoring and no slot path is guessed (vm2api#4806).
-        // Older CRAG writes its own `# Memory` directory from the cwd it receives and the slot
-        // home (`crag#124`), or from the slot `effective_work_root` / KVM guest HOME / bare home
-        // (6.0.33 / 6.0.34, or `crag#124` when `caller_cwd` is absent). Record reverse-only
-        // aliases back to the client's memory directory whenever CRAG's path can differ.
-        if crag_paths_verbatim {
+        // Only forward client `# Memory` verbatim when the slot OS matches the client path OS;
+        // cross-OS pairings (e.g. macOS `/Users/...` or Windows `C:\...` on a Linux slot) still
+        // project OS-coherent slot paths and restore via `draft.id_map` so headers and prompt paths
+        // never contradict each other.
+        if crag_paths_verbatim && !virtualized && !caller_cwd_is_cross_os && !client_mem_is_cross_os
+        {
             draft.outbound_client_memory_dir = client_memory_dir;
         } else if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();

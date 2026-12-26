@@ -723,7 +723,10 @@ pub fn default_seed_policy(partial: Option<&JsObject>) -> JsObject {
     let disabled = p.get("telemetry_disabled") != Some(&JsValue::Bool(false));
     let mut o = JsObject::new();
     o.set("telemetry_disabled", disabled);
-    o.set("disable_nonessential_traffic", !disabled);
+    o.set(
+        "disable_nonessential_traffic",
+        p.get("disable_nonessential_traffic") == Some(&JsValue::Bool(true)),
+    );
     o.set("grove_enabled", false);
     o.set("do_not_track", disabled);
     o.set(
@@ -755,7 +758,7 @@ pub fn default_seed_policy(partial: Option<&JsObject>) -> JsObject {
                 let t = s.replace("\r\n", "\n").replace('\r', "\n");
                 JsValue::from(t.trim_end_matches('\n').to_string())
             }
-            _ => JsValue::from("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"),
+            _ => JsValue::from(""),
         },
     );
     o.set(

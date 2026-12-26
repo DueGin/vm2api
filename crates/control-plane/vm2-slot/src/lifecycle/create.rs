@@ -2323,15 +2323,15 @@ pub(crate) mod codex_lifecycle_tests {
             .unwrap();
         assert_eq!(s(&built.record, "region").as_deref(), Some("us"));
 
-        // Default (`routing.vm.default_computer_os` unset) is macOS.
+        // Default (`routing.vm.default_computer_os` unset) is Linux (coherent with Linux container slots).
         let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
-        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
         assert_eq!(
             s(&built.record, "target_computer_os").as_deref(),
-            Some("macos")
+            Some("linux")
         );
         let probe = env.probes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("macos"));
+        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("linux"));
 
         // The routing default applies when the body names none; the body wins over it.
         let routing = JsValue::Object(

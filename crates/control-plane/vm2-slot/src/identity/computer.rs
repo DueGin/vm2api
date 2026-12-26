@@ -2087,7 +2087,8 @@ pub(crate) mod tests {
         };
 
         for (body_os, family) in [
-            (None, "darwin"),
+            (None, "linux"),
+            (Some("macos"), "darwin"),
             (Some("windows"), "win32"),
             (Some("linux"), "linux"),
         ] {
@@ -2119,8 +2120,13 @@ pub(crate) mod tests {
             assert_eq!(telemetry_platform(&cfg).as_deref(), Some(family));
         }
 
-        // The macOS computer's persona shapes the darwin profile (default create).
-        let mac = create(JsObject::new().with("runtime_type", "docker")).await;
+        // An explicit macOS computer's persona shapes the darwin profile.
+        let mac = create(
+            JsObject::new()
+                .with("runtime_type", "docker")
+                .with("computer_os", "macos"),
+        )
+        .await;
         let mp = mac
             .get("machine_profile")
             .and_then(JsValue::as_object)

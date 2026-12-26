@@ -201,6 +201,10 @@ pub struct SlotContext {
     pub account_id: CompactString,
     /// 1-based attempt number in `FailoverRunner` (`attempt > 1` forbids `RawFastPath`, C1).
     pub attempt: u32,
+    /// 0-based retry count within the current slot/account only (reset to `0` when failing over
+    /// to a fresh slot so `X-Stainless-Retry-Count` never leaks cross-slot failover counts).
+    #[serde(default)]
+    pub same_slot_retry_count: u32,
     /// True when sticky binding switched slots or recovered from reset (forbids `RawFastPath`, C1).
     pub slot_switched: bool,
     /// True when this session has switched accounts or reset (`slot_switched || sticky_generation > 1 || reset_generation > 0`),
@@ -274,6 +278,7 @@ impl Default for SlotContext {
             slot_id: CompactString::default(),
             account_id: CompactString::default(),
             attempt: 1,
+            same_slot_retry_count: 0,
             slot_switched: false,
             session_purified: false,
             reset_generation: 0,

@@ -43,6 +43,10 @@ pub(super) const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15"
 pub(super) const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
 pub(super) const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 pub(super) const BETA_DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+pub(super) const BETA_FAST_MODE: &str = "fast-mode-2026-02-01";
+pub(super) const BETA_MESSAGE_THREADS: &str = "message-threads-2026-08-12";
+pub(super) const BETA_REQUEST_TAGS: &str = "request-tags-2026-08-21";
+pub(super) const BETA_MCP_CLIENT: &str = "mcp-client-2025-11-20";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -609,7 +613,7 @@ pub fn build_ordered_anthropic_betas_full(
     let base_slice: &[&str] = if is_auto_model {
         AUTO_14_BETAS
     } else if is_legacy_haiku {
-        &[BETA_CLAUDE_CODE, BETA_OAUTH, BETA_INTERLEAVED_THINKING]
+        &[BETA_OAUTH, BETA_INTERLEAVED_THINKING]
     } else if is_haiku_4_5 {
         HAIKU_4_5_11_BETAS
     } else if model_lower.contains("haiku") {
@@ -753,20 +757,57 @@ pub(super) fn count_human_prompt_turns(draft: &AttemptDraft) -> usize {
     count.max(1)
 }
 
+fn stainless_os_for_slot(slot_os_family: Option<&str>) -> &'static str {
+    match slot_os_family.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("darwin") || s.eq_ignore_ascii_case("macos") => "MacOS",
+        Some(s) if s.eq_ignore_ascii_case("win32") || s.eq_ignore_ascii_case("windows") => {
+            "Windows"
+        }
+        _ => "Linux",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_cc_2_1_337_wire_headers_full(
     active_betas: &[String],
     session_id: &str,
     prompt_id: &str,
     client_request_id: &str,
-    attempt: u32,
+    retry_count: u32,
     prev_tool_executions: &[(String, u32)],
     cumulative_sandy_plover: &[String],
     bearer_token: Option<&str>,
     _entrypoint: &str,
     telemetry: &CcSubagentTelemetry,
+    spec: &ClaudeCodeSpec,
+    slot_os_family: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::with_capacity(30);
+    let cli_version = if spec.claude_version.trim().is_empty() {
+        CC_NATIVE_VERSION
+    } else {
+        spec.claude_version.trim()
+    };
+    let stainless_pkg = if spec.wire_defaults.stainless_package.trim().is_empty() {
+        "0.128.0"
+    } else {
+        spec.wire_defaults.stainless_package.trim()
+    };
+    let stainless_runtime_ver = if spec
+        .wire_defaults
+        .stainless_runtime_version
+        .trim()
+        .is_empty()
+    {
+        "v26.12.1"
+    } else {
+        spec.wire_defaults.stainless_runtime_version.trim()
+    };
+    let anthropic_version = if spec.wire_defaults.anthropic_version.trim().is_empty() {
+        "2023-06-01"
+    } else {
+        spec.wire_defaults.anthropic_version.trim()
+    };
     // 1. Accept
     headers.push(("Accept".to_owned(), "application/json".to_owned()));
     // 2. Authorization (when provided; otherwise filled by upstream credential transport)
@@ -780,29 +821,29 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     }
     // 3. Content-Type
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    // 4. User-Agent (locked exclusively to interactive `cli` mode)
+    // 4. User-Agent (locked exclusively to interactive `cli` mode, following SpecRegistry)
     headers.push((
         "User-Agent".to_owned(),
-        format!("claude-cli/{CC_NATIVE_VERSION} (external, cli)"),
+        format!("claude-cli/{cli_version} (external, cli)"),
     ));
     // 5. X-Claude-Code-Session-Id
     headers.push(("X-Claude-Code-Session-Id".to_owned(), session_id.to_owned()));
     // 6-13. X-Stainless-*
     headers.push(("X-Stainless-Arch".to_owned(), "x64".to_owned()));
     headers.push(("X-Stainless-Lang".to_owned(), "js".to_owned()));
-    headers.push(("X-Stainless-OS".to_owned(), "Linux".to_owned()));
+    headers.push((
+        "X-Stainless-OS".to_owned(),
+        stainless_os_for_slot(slot_os_family).to_owned(),
+    ));
     headers.push((
         "X-Stainless-Package-Version".to_owned(),
-        "0.128.0".to_owned(),
+        stainless_pkg.to_owned(),
     ));
-    headers.push((
-        "X-Stainless-Retry-Count".to_owned(),
-        attempt.saturating_sub(1).to_string(),
-    ));
+    headers.push(("X-Stainless-Retry-Count".to_owned(), retry_count.to_string()));
     headers.push(("X-Stainless-Runtime".to_owned(), "node".to_owned()));
     headers.push((
         "X-Stainless-Runtime-Version".to_owned(),
-        "v26.12.1".to_owned(),
+        stainless_runtime_ver.to_owned(),
     ));
     headers.push(("X-Stainless-Timeout".to_owned(), "600".to_owned()));
     // 14. anthropic-beta
@@ -815,7 +856,7 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
         "true".to_owned(),
     ));
     // 16. anthropic-version
-    headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
+    headers.push(("anthropic-version".to_owned(), anthropic_version.to_owned()));
     // 17. x-app
     headers.push(("x-app".to_owned(), "cli".to_owned()));
     // 18. x-claude-1p-request-class
@@ -1011,8 +1052,19 @@ pub(super) fn collect_cc_tool_telemetry(
                 .into_iter()
                 .map(|(name, cid)| {
                     let u = uuid_from_seed(&format!("dur:{session_id}:{cid}:{name}"));
-                    let byte_val = u8::from_str_radix(&u.as_str()[..2], 16).unwrap_or(14);
-                    let ms = 11 + ((byte_val as u32) % 68);
+                    let hex_bytes = u32::from_str_radix(&u.as_str()[..8], 16).unwrap_or(0x1428);
+                    // Realistic tool-class duration ranges so slow tools (Bash, WebFetch, Agent)
+                    // no longer fall inside a uniform 11..=78ms synthetic band.
+                    let (min_ms, span_ms) = match name.as_str() {
+                        "Agent" | "Task" | "Workflow" => (1200u32, 12_800u32),
+                        "WebFetch" | "WebSearch" | "WebBrowser" => (450u32, 3_350u32),
+                        "Bash" | "PowerShell" | "REPL" => (120u32, 3_080u32),
+                        "Grep" | "Glob" | "LS" | "LSP" | "ToolSearch" => (35u32, 385u32),
+                        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => (18u32, 242u32),
+                        _ if name.starts_with("mcp__") => (85u32, 1_415u32),
+                        _ => (45u32, 605u32),
+                    };
+                    let ms = min_ms + (hex_bytes % span_ms);
                     (name, ms)
                 })
                 .collect()

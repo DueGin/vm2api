@@ -827,11 +827,12 @@ pub async fn probe_vm_usage(
         out.insert("probed_at".into(), json!(iso_now(ports)));
         return Value::Object(out);
     }
+    // Run usage before profile sequentially so CRAG's in-slot `/api/oauth/usage` and the
+    // gateway's `/api/oauth/profile` never hit `api.anthropic.com` in the same millisecond with
+    // mismatched TLS stacks on the same OAuth bearer token.
+    let usage_res = call_usage_get(ports, exec, timeout_ms).await;
     let profile_started_at = ports.now_ms();
-    let (usage_res, profile_res) = tokio::join!(
-        call_usage_get(ports, exec, timeout_ms),
-        ports.slot_oauth(exec, "profile", timeout_ms)
-    );
+    let profile_res = ports.slot_oauth(exec, "profile", timeout_ms).await;
     let profile_ok = truthy(js::get(Some(&profile_res), "ok"));
     let profile_body = js::get(Some(&profile_res), "body")
         .cloned()

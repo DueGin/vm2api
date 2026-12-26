@@ -915,7 +915,8 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
 /// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
 pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
 /// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
+/// Defaults to `linux` so Docker/KVM slots stay coherent with the real Linux runtime/TLS stack.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
 /// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
@@ -982,7 +983,7 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
     let mac_oui = if mac_oui_ok(g("mac_oui")) {
         js_lower(js_trim(&to_js_string(g("mac_oui"))))
     } else {
-        "52:54:00".to_owned()
+        "a4:bb:6d".to_owned()
     };
     let allow_tcg = match g("allow_tcg") {
         Some(Value::Bool(b)) => *b,
@@ -1291,17 +1292,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_linux() {
         let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
-        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
-        assert_eq!(pick(json!({})), "macos");
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "linux");
+        assert_eq!(pick(json!({})), "linux");
         assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
         assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
         assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
         assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
         assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
-        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
-        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "linux");
     }
 
     #[test]

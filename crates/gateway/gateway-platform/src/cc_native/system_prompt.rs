@@ -52,20 +52,34 @@ pub(super) const CONTINUE_FALLBACK_TEXT: &str = "Continue.";
 // Fixed `system[0..3]` & `# Environment` Templates (`2.1.337`)
 // ============================================================================
 
-fn format_cc_billing_header(fp3: &str, entrypoint: &str, is_subagent: bool) -> String {
+fn format_cc_billing_header(
+    cli_version: &str,
+    fp3: &str,
+    entrypoint: &str,
+    is_subagent: bool,
+) -> String {
+    let ver = if cli_version.trim().is_empty() {
+        CC_NATIVE_VERSION
+    } else {
+        cli_version.trim()
+    };
     if is_subagent {
         format!(
-            "x-anthropic-billing-header: cc_version={CC_NATIVE_VERSION}.{fp3}; cc_entrypoint={entrypoint}; cch=00000; cc_is_subagent=true;"
+            "x-anthropic-billing-header: cc_version={ver}.{fp3}; cc_entrypoint={entrypoint}; cch=00000; cc_is_subagent=true;"
         )
     } else {
         format!(
-            "x-anthropic-billing-header: cc_version={CC_NATIVE_VERSION}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;"
+            "x-anthropic-billing-header: cc_version={ver}.{fp3}; cc_entrypoint={entrypoint}; cch=00000;"
         )
     }
 }
 
-pub(super) fn build_cc_2_1_337_minimal_official_blocks(fp3: &str, is_subagent: bool) -> Vec<Value> {
-    let billing = format_cc_billing_header(fp3, "cli", is_subagent);
+pub(super) fn build_cc_2_1_337_minimal_official_blocks(
+    cli_version: &str,
+    fp3: &str,
+    is_subagent: bool,
+) -> Vec<Value> {
+    let billing = format_cc_billing_header(cli_version, fp3, "cli", is_subagent);
     vec![
         json!({
             "type": "text",
@@ -122,6 +136,7 @@ pub(super) fn build_custom_or_zero_system_blocks(
 }
 
 pub(super) fn build_cc_2_1_337_fixed_system_blocks_with_options(
+    cli_version: &str,
     fp3: &str,
     model_lower: &str,
     slot_cwd: Option<&str>,
@@ -130,7 +145,7 @@ pub(super) fn build_cc_2_1_337_fixed_system_blocks_with_options(
     _entrypoint: &str,
     is_subagent: bool,
 ) -> Vec<Value> {
-    let billing = format_cc_billing_header(fp3, "cli", is_subagent);
+    let billing = format_cc_billing_header(cli_version, fp3, "cli", is_subagent);
 
     let mut cc_global = Map::new();
     cc_global.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
@@ -271,8 +286,9 @@ pub fn build_cc_2_1_337_system_3_guidance(model_lower: &str, slot_cwd: &str) -> 
 }
 
 fn cc_memory_directory(slot_cwd: &str) -> String {
+    let trimmed = slot_cwd.trim_end_matches(['/', '\\']);
     let mut slug = String::new();
-    for ch in slot_cwd.trim_end_matches(['/', '\\']).chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' {
             slug.push(ch);
         } else {
@@ -284,7 +300,21 @@ fn cc_memory_directory(slot_cwd: &str) -> String {
     } else if !slug.starts_with('-') {
         slug.insert(0, '-');
     }
-    format!("/home/user/.claude/projects/{slug}/memory/")
+    let home = if let Some(rest) = trimmed.strip_prefix("/Users/") {
+        rest.split('/')
+            .next()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("/Users/{u}"))
+    } else if let Some(rest) = trimmed.strip_prefix("/home/") {
+        rest.split('/')
+            .next()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("/home/{u}"))
+    } else {
+        None
+    };
+    let home_prefix = home.as_deref().unwrap_or("/home/user");
+    format!("{home_prefix}/.claude/projects/{slug}/memory/")
 }
 
 fn render_cc_session_guidance(model_lower: &str, slot_cwd: Option<&str>) -> String {

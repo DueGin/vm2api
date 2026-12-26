@@ -79,7 +79,7 @@
     "stream_idle_timeout_ms": 180000,
     "queue_keepalive_delay_ms": 50000,
     "eager_tool_streaming": true,
-    "signature_repair": false
+    "signature_repair": true
   },
   "websocket": {
     "enabled": true
@@ -400,6 +400,7 @@
   },
   "vm": {
     "default_runtime": "docker",
+    "default_computer_os": "linux",
     "memory": "512m",
     "vcpus": 2,
     "disk_gb": 1,
@@ -410,7 +411,7 @@
       "version": "1.0",
       "family": "OptiPlex"
     },
-    "mac_oui": "52:54:00",
+    "mac_oui": "a4:bb:6d",
     "allow_tcg": false
   }
 }

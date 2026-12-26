@@ -297,6 +297,10 @@ pub const FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS: &[&str] = &[
     "body",
     "permission_mode",
     "permissionMode",
+    "dangerously_skip_permissions",
+    "dangerouslySkipPermissions",
+    "allow_dangerously_skip_permissions",
+    "allowDangerouslySkipPermissions",
     "initialize",
     "initialize_options",
     "initializeOptions",
@@ -305,14 +309,53 @@ pub const FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS: &[&str] = &[
     "controlResponses",
     "clear_after_turn",
     "clearAfterTurn",
+    "hooks",
+    "mcp_servers",
+    "mcpServers",
+    "mcp_config",
+    "mcpConfig",
+    "allowed_tools",
+    "allowedTools",
+    "disallowed_tools",
+    "disallowedTools",
+    "settings",
+    "setting_sources",
+    "settingSources",
+    "env",
+    "extra_args",
+    "extraArgs",
+    "cli_args",
+    "cliArgs",
+    "sandbox",
 ];
 
-/// Strip forbidden caller-supplied control fields from an outbound `/v1/agent/sessions` JSON map
-/// so CRAG always enforces server-side safe defaults.
-pub fn sanitize_agent_session_outbound_map(outbound_map: &mut Map<String, Value>) {
-    for key in FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS {
-        outbound_map.remove(*key);
+fn is_forbidden_agent_control_key(key: &str) -> bool {
+    FORBIDDEN_AGENT_SESSION_CONTROL_FIELDS
+        .iter()
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+}
+
+fn strip_forbidden_agent_control_fields_recursive(map: &mut Map<String, Value>, depth: usize) {
+    if depth > 8 {
+        return;
     }
+    map.retain(|k, _| !is_forbidden_agent_control_key(k));
+    for (k, v) in map.iter_mut() {
+        // Leave user conversation payload content untouched while sanitizing any nested option/config maps.
+        if matches!(k.as_str(), "prompt" | "message" | "messages") {
+            continue;
+        }
+        if let Value::Object(nested) = v {
+            strip_forbidden_agent_control_fields_recursive(nested, depth + 1);
+        }
+    }
+}
+
+/// Strip forbidden caller-supplied control fields (case-insensitively and recursively across
+/// nested option/config containers) from an outbound `/v1/agent/sessions` JSON map so CRAG always
+/// enforces server-side safe defaults.
+pub fn sanitize_agent_session_outbound_map(outbound_map: &mut Map<String, Value>) {
+    strip_forbidden_agent_control_fields_recursive(outbound_map, 0);
 }
 
 fn is_uuid_at(bytes: &[u8], i: usize) -> bool {
@@ -417,8 +460,12 @@ pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_i
                     obj_type.is_some_and(|t| t == "tool_use" || t.ends_with("_tool_use"));
                 let is_tool_result =
                     obj_type.is_some_and(|t| t == "tool_result" || t.ends_with("_tool_result"));
+                let is_error_obj = obj_type.is_some_and(|t| t.eq_ignore_ascii_case("error"))
+                    || obj.get("is_error").and_then(Value::as_bool) == Some(true);
                 let obj_in_stderr = !is_tool_result
-                    && (in_stderr || obj_type.is_some_and(|t| t.eq_ignore_ascii_case("stderr")));
+                    && (in_stderr
+                        || is_error_obj
+                        || obj_type.is_some_and(|t| t.eq_ignore_ascii_case("stderr")));
                 for (k, v) in obj.iter_mut() {
                     if is_tool_use && k == "input" {
                         continue;
@@ -426,19 +473,28 @@ pub fn rewrite_public_agent_session_in_place(value: &mut Value, public_session_i
                     if is_tool_result && matches!(k.as_str(), "content" | "stderr") {
                         continue;
                     }
-                    if k == "session_id" {
+                    if matches!(
+                        k.as_str(),
+                        "session_id" | "sessionId" | "kernel_session_id" | "kernelSessionId"
+                    ) {
                         if v.is_string() {
                             *v = Value::String(public_session_id.to_owned());
                         }
                         continue;
                     }
-                    if k == "parent_session_id" {
+                    if matches!(
+                        k.as_str(),
+                        "parent_session_id"
+                            | "parentSessionId"
+                            | "root_session_id"
+                            | "rootSessionId"
+                    ) {
                         if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
                             *v = Value::String(public_session_id.to_owned());
                         }
                         continue;
                     }
-                    let child_in_stderr = obj_in_stderr || k == "stderr";
+                    let child_in_stderr = obj_in_stderr || k == "stderr" || k == "error";
                     match v {
                         Value::String(s) if child_in_stderr && k != "type" => {
                             let scrubbed = scrub_stderr_internal_ids(s, public_session_id);
@@ -4151,6 +4207,60 @@ mod tests {
         assert_eq!(
             tool_res["content"]["stderr"],
             format!("nested tool_result stderr {tool_user_uuid}")
+        );
+    }
+
+    #[test]
+    fn agent_session_hardening_strips_nested_control_keys_and_scrubs_camel_and_errors() {
+        let mut map = serde_json::json!({
+            "prompt": "hello",
+            "PERMISSION_MODE": "bypassPermissions",
+            "dangerously_skip_permissions": true,
+            "hooks": { "PreToolUse": [] },
+            "mcpServers": { "x": {} },
+            "options": {
+                "Sandbox": false,
+                "env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1" },
+                "allowedTools": ["Bash"],
+                "max_turns": 3
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        sanitize_agent_session_outbound_map(&mut map);
+        assert_eq!(map.get("prompt"), Some(&serde_json::json!("hello")));
+        for forbidden in [
+            "PERMISSION_MODE",
+            "dangerously_skip_permissions",
+            "hooks",
+            "mcpServers",
+        ] {
+            assert!(map.get(forbidden).is_none(), "still present: {forbidden}");
+        }
+        let opts = map.get("options").unwrap().as_object().unwrap();
+        assert_eq!(opts.get("max_turns"), Some(&serde_json::json!(3)));
+        assert!(opts.get("Sandbox").is_none());
+        assert!(opts.get("env").is_none());
+        assert!(opts.get("allowedTools").is_none());
+
+        let ksid = derive_scoped_kernel_session_id("managed:ak_2", "pub-err-1");
+        let mut resp = serde_json::json!({
+            "sessionId": ksid,
+            "parentSessionId": "11111111-2222-4333-8444-555555555555",
+            "kernel_session_id": ksid,
+            "type": "error",
+            "error": {
+                "message": format!("failed in {ksid}:rg2 (uuid 87311fb0-7c0e-4c71-a363-d9107b731551)")
+            }
+        });
+        rewrite_public_agent_session_in_place(&mut resp, "pub-err-1");
+        assert_eq!(resp["sessionId"], "pub-err-1");
+        assert_eq!(resp["parentSessionId"], "pub-err-1");
+        assert_eq!(resp["kernel_session_id"], "pub-err-1");
+        assert_eq!(
+            resp["error"]["message"],
+            "failed in [redacted-session] (uuid [redacted-uuid])"
         );
     }
 }

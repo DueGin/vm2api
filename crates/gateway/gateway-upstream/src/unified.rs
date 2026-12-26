@@ -1851,6 +1851,12 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
+                slot_ctx.same_slot_retry_count = (node_attempt_counts
+                    .get(&node.node_key)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    + hop_in_slot.saturating_sub(1)) as u32;
                 // An acquire happens once per lease, not once per retry. Silent repairs and
                 // transport fallbacks reuse the lease unlogged; only a logged pre-commit
                 // failure consumes the lease's timings before the final row, after which

@@ -58,8 +58,9 @@ use cache::{apply_cc_2_1_337_rolling_cache_and_repair, extract_sanitized_top_lev
 use headers::{
     BETA_ADVANCED_TOOL_USE, BETA_CACHE_DIAGNOSIS, BETA_CACHING_SCOPE, BETA_COMPACT_20260112,
     BETA_COMPACT_20260904, BETA_CONTEXT_MGMT, BETA_DANGEROUS_TOOL_USE, BETA_EFFORT,
-    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INTERLEAVED_THINKING,
-    BETA_MID_CONV_CLEAR_AT, BETA_MID_CONV_TOOLS, BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK,
+    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_FAST_MODE, BETA_INTERLEAVED_THINKING,
+    BETA_MCP_CLIENT, BETA_MESSAGE_THREADS, BETA_MID_CONV_CLEAR_AT, BETA_MID_CONV_TOOLS,
+    BETA_PER_TURN_CONTROL, BETA_REQUEST_TAGS, BETA_SERVER_SIDE_FALLBACK,
     BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_STRUCTURED_OUTPUTS, BETA_TASK_BUDGETS,
     BETA_THINKING_BINDING, BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE,
     build_cc_2_1_337_wire_headers_full, collect_cc_tool_telemetry, count_human_prompt_turns,
@@ -972,10 +973,15 @@ impl CcNativeBuilder {
                         .prompt_sections
                         .clone()
                         .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset_name));
-                    let fp3 =
-                        compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
+                    let cli_version = if spec.claude_version.trim().is_empty() {
+                        CC_NATIVE_VERSION
+                    } else {
+                        spec.claude_version.trim()
+                    };
+                    let fp3 = compute_fingerprint_from_text_utf16(fp3_source_text, cli_version);
                     if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
                         let full = build_cc_2_1_337_fixed_system_blocks_with_options(
+                            cli_version,
                             &fp3,
                             &model_lower,
                             local_render_cwd,
@@ -1003,6 +1009,7 @@ impl CcNativeBuilder {
                         Some(blocks)
                     } else {
                         Some(build_cc_2_1_337_minimal_official_blocks(
+                            cli_version,
                             &fp3,
                             subagent_telemetry.is_subagent,
                         ))
@@ -1230,6 +1237,30 @@ impl CcNativeBuilder {
                 );
             }
             Some(reset)
+        } else if is_crag_native_channel {
+            // Managed CRAG/SHM slots must never trust a caller-supplied `previous_message_id`
+            // (it could originate from another account/client and cross-link accounts on Anthropic
+            // even on non-switch turns). Preserve any other caller diagnostics keys while sourcing
+            // `previous_message_id` exclusively from gateway-tracked per-(session,account,slot)
+            // state.
+            let mut managed = draft
+                .passthrough()
+                .anthropic_diagnostics
+                .clone()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let chained = ctx
+                .previous_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(obj) = managed.as_object_mut() {
+                obj.insert(
+                    "previous_message_id".to_owned(),
+                    chained.map_or(Value::Null, |s| Value::String(s.to_owned())),
+                );
+            }
+            Some(managed)
         } else if let Some(existing) = draft
             .passthrough()
             .anthropic_diagnostics
@@ -1262,7 +1293,7 @@ impl CcNativeBuilder {
         };
 
         let extra = &draft.passthrough().extra_fields;
-        let speed = draft
+        let mut speed = draft
             .params()
             .speed
             .as_deref()
@@ -1289,17 +1320,51 @@ impl CcNativeBuilder {
         } else {
             None
         };
-        let thread = extra.get("thread").filter(|v| !v.is_null()).cloned();
-        let thread_id = extra.get("thread_id").filter(|v| !v.is_null()).cloned();
+        let mut thread = extra.get("thread").filter(|v| !v.is_null()).cloned();
+        let mut thread_id = extra.get("thread_id").filter(|v| !v.is_null()).cloned();
         let fallbacks = extra.get("fallbacks").filter(|v| !v.is_null()).cloned();
         let fallback_credit_token = extra
             .get("fallback_credit_token")
             .filter(|v| !v.is_null())
             .cloned();
-        let request_tags = extra.get("request_tags").filter(|v| !v.is_null()).cloned();
-        let mcp_servers = extra.get("mcp_servers").filter(|v| !v.is_null()).cloned();
+        let mut request_tags = extra.get("request_tags").filter(|v| !v.is_null()).cloned();
+        let mut mcp_servers = extra.get("mcp_servers").filter(|v| !v.is_null()).cloned();
         let container = extra.get("container").filter(|v| !v.is_null()).cloned();
         let inference_geo = extra.get("inference_geo").filter(|v| !v.is_null()).cloned();
+
+        // Atomic beta <-> body field pairing for beta-gated passthrough fields:
+        // either attach the required beta token or strip the field when sticky-rejected.
+        let mut ensure_or_strip_beta = |required_beta: &str, present: bool| -> bool {
+            if !present {
+                return false;
+            }
+            if is_count_tokens || rejected_betas.contains(required_beta) {
+                return false;
+            }
+            if !active_betas
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(required_beta))
+            {
+                active_betas.push(required_beta.to_owned());
+            }
+            true
+        };
+        if !ensure_or_strip_beta(BETA_FAST_MODE, speed.is_some()) {
+            speed = None;
+        }
+        if !ensure_or_strip_beta(
+            BETA_MESSAGE_THREADS,
+            thread.is_some() || thread_id.is_some(),
+        ) {
+            thread = None;
+            thread_id = None;
+        }
+        if !ensure_or_strip_beta(BETA_REQUEST_TAGS, request_tags.is_some()) {
+            request_tags = None;
+        }
+        if !ensure_or_strip_beta(BETA_MCP_CLIENT, mcp_servers.is_some()) {
+            mcp_servers = None;
+        }
 
         if let Some(rectified) = gateway_proto::rectify_anthropic_tool_references(
             &messages,
@@ -1371,12 +1436,14 @@ impl CcNativeBuilder {
             &session_uuid,
             &prompt_uuid,
             &request_uuid,
-            ctx.attempt,
+            ctx.same_slot_retry_count,
             &tool_telemetry.prev_tool_durations,
             &tool_telemetry.cumulative_sandy_plover,
             bearer,
             entrypoint,
             &subagent_telemetry,
+            &spec,
+            ctx.slot_os_family.as_deref(),
         );
         let header_map = wire_headers_to_headermap(&ordered_wire_headers)?;
 

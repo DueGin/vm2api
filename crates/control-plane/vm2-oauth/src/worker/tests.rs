@@ -153,11 +153,11 @@ async fn rotation_preserves_unknown_fields_and_generation_strips_email_and_resea
                 .unwrap()
                 .is_none()
         );
-        let body = r#"{"client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","grant_type":"refresh_token","refresh_token":"fixture-refresh"}"#;
+        let body = r#"{"grant_type":"refresh_token","refresh_token":"fixture-refresh","client_id":"9d1c250a-e61b-44d9-88ed-5944d1962f5e","scope":"user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"}"#;
         assert_eq!(
             request,
             format!(
-                "POST /v1/oauth/token HTTP/1.1\r\nHost: platform.claude.com\r\nUser-Agent: axios/1.15.2\r\nContent-Length: {}\r\nAccept: application/json, text/plain, */*\r\nContent-Type: application/json\r\nAccept-Encoding: gzip\r\n\r\n{body}",
+                "POST /v1/oauth/token HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nContent-Type: application/json\r\nUser-Agent: axios/1.15.0\r\nConnection: keep-alive\r\nHost: platform.claude.com\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         );
@@ -412,26 +412,30 @@ async fn read_only_requests_match_wire_contract_and_ignore_slot_endpoint_overrid
         assert_eq!(out["ok"], false);
         assert_eq!(out["status"], 401);
         let reset = matches!(op, WorkerOp::ResetRedeem | WorkerOp::ResetStatus);
-        let ua = if reset {
-            "claude-cli/2.1.354 (external, cli)"
-        } else {
-            "fixture-cli"
+        let ua = match op {
+            WorkerOp::Profile => "axios/1.15.0",
+            WorkerOp::ResetRedeem | WorkerOp::ResetStatus => "claude-cli/2.1.354 (external, cli)",
+            _ => "fixture-cli",
         };
-        let mut expected =
-            format!("{line} HTTP/1.1\r\nHost: api.anthropic.com\r\nUser-Agent: {ua}\r\n");
-        let mut payload = "";
-        if op == WorkerOp::ResetRedeem {
-            payload = r#"{"grant_id":"grant_1","program":"cedar_ember","request_id":"A-2"}"#;
-            expected.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        let mut expected = format!(
+            "{line} HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nAuthorization: Bearer fixture-access\r\nContent-Type: application/json\r\nUser-Agent: {ua}\r\n"
+        );
+        if op != WorkerOp::Profile {
+            expected.push_str("anthropic-beta: oauth-2025-04-20\r\n");
         }
-        expected.push_str("Accept: application/json\r\nAnthropic-Beta: oauth-2025-04-20\r\nAnthropic-Version: 2023-06-01\r\nAuthorization: Bearer fixture-access\r\n");
-        if !payload.is_empty() {
-            expected.push_str("Content-Type: application/json\r\n");
+        if op == WorkerOp::Models {
+            expected.push_str("anthropic-version: 2023-06-01\r\n");
         }
         if reset {
-            expected.push_str("X-App: cli\r\n");
+            expected.push_str("x-app: cli\r\n");
         }
-        expected.push_str("Accept-Encoding: gzip\r\n\r\n");
+        expected.push_str("Connection: keep-alive\r\nHost: api.anthropic.com\r\n");
+        let mut payload = "";
+        if op == WorkerOp::ResetRedeem {
+            payload = r#"{"program":"cedar_ember","grant_id":"grant_1","request_id":"A-2"}"#;
+            expected.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        expected.push_str("\r\n");
         expected.push_str(payload);
         assert_eq!(wire, expected);
     }
@@ -723,4 +727,46 @@ async fn failed_commit_keeps_attempt_and_newer_generation_wins_over_rejection() 
             .unwrap()
             .blocks_refresh()
     );
+}
+
+#[tokio::test]
+async fn default_usage_ua_stale_version_norm_brotli_and_chunked_decode() {
+    assert_eq!(
+        normalize_panel_cli_version(Some(&json!("2.1.310"))),
+        "2.1.354"
+    );
+    assert_eq!(
+        normalize_panel_cli_version(Some(&json!("2.1.358"))),
+        "2.1.358"
+    );
+    assert_eq!(
+        normalize_panel_oauth_user_agent(Some(&json!("claude-code/2.1.340"))),
+        "claude-code/2.1.354"
+    );
+
+    let fx = Fixture::new().await;
+    let call = WorkerCall::default();
+    let server = async {
+        let (mut socket, req) = fx.accept().await;
+        assert!(req.contains("User-Agent: claude-code/2.1.354\r\n"));
+        assert!(req.contains("anthropic-beta: oauth-2025-04-20\r\n"));
+        assert!(!req.contains("anthropic-version:"));
+        let mut br = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut br, 4096, 4, 22);
+            w.write_all(br#"{"five_hour":{"utilization":0.1}}"#).unwrap();
+        }
+        let chunk = format!("{:x}\r\n", br.len());
+        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        resp.extend_from_slice(chunk.as_bytes());
+        resp.extend_from_slice(&br);
+        resp.extend_from_slice(b"\r\n0\r\n\r\n");
+        socket.write_all(&resp).await.unwrap();
+    };
+    let (out, ()) = tokio::join!(
+        fx.executor.run_read_only(&fx.target, WorkerOp::Usage, &call),
+        server
+    );
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["body"]["five_hour"]["utilization"], 0.1);
 }

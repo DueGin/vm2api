@@ -1195,12 +1195,12 @@ pub(super) fn cc_native_standard_builtin_bash_never_leaks_mcp_ext_in_sandy_plove
         .strip_prefix("mcp__ext__my_custom_tool=")
         .and_then(|v| v.parse::<u32>().ok());
     assert!(
-        bash_ms.is_some_and(|ms| (11..=78).contains(&ms)),
-        "CRAG must synthesize Bash=<ms>: {crag_durations}"
+        bash_ms.is_some_and(|ms| (120..=3200).contains(&ms)),
+        "CRAG must synthesize realistic Bash=<ms> (120..=3200): {crag_durations}"
     );
     assert!(
-        custom_ms.is_some_and(|ms| (11..=78).contains(&ms)),
-        "CRAG must synthesize mcp__ext__my_custom_tool=<ms>: {crag_durations}"
+        custom_ms.is_some_and(|ms| (85..=1500).contains(&ms)),
+        "CRAG must synthesize realistic mcp__ext__my_custom_tool=<ms> (85..=1500): {crag_durations}"
     );
 }
 
@@ -1372,4 +1372,140 @@ pub(super) fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_mode
             "raw_model={raw_model}"
         );
     }
+}
+
+#[test]
+fn cc_native_fingerprint_hardening_device_id_retry_os_diagnostics_and_betas() {
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+    // 1. Uniform SHA-256 64-hex device_id: no dual-UUIDv4 watermark forcing index 12/44 == '4'.
+    let mut all_index12_four = true;
+    let mut all_index44_four = true;
+    for i in 0..32u32 {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "claude-sonnet-4-6".to_owned();
+        req.items.push(FlatItem::user_text(0, "hello"));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, format!("slot-dev-{i}"));
+        ctx.account_id = format!("acct-dev-{i}").into();
+        let out = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+        let uid_str = out.payload.metadata.unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uid: Value = serde_json::from_str(&uid_str).unwrap();
+        let dev = uid["device_id"].as_str().unwrap();
+        assert_eq!(dev.len(), 64);
+        assert!(dev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        if dev.as_bytes()[12] != b'4' {
+            all_index12_four = false;
+        }
+        if dev.as_bytes()[44] != b'4' {
+            all_index44_four = false;
+        }
+    }
+    assert!(
+        !all_index12_four && !all_index44_four,
+        "device_id must not carry dual-UUIDv4 version-4 watermark at indices 12 & 44"
+    );
+
+    // 2. X-Stainless-Retry-Count follows same_slot_retry_count (resets to 0 on failover even
+    //    when global ctx.attempt > 1) and X-Stainless-OS follows slot_os_family.
+    let mut req = NormalizedFlatRequest::default();
+    req.facts.requested_model = "claude-sonnet-4-6".to_owned();
+    req.items.push(FlatItem::user_text(0, "hello"));
+    req.passthrough.anthropic_diagnostics = Some(json!({
+        "previous_message_id": "msg_foreign_untrusted_999",
+        "custom_diag_key": 7
+    }));
+    req.passthrough
+        .extra_fields
+        .insert("speed".to_owned(), json!("fast"));
+    req.passthrough
+        .extra_fields
+        .insert("request_tags".to_owned(), json!(["t1"]));
+    req.passthrough
+        .extra_fields
+        .insert("mcp_servers".to_owned(), json!([{"name": "s1"}]));
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-mac-failover");
+    ctx.attempt = 4; // global attempt 4 after failover
+    ctx.same_slot_retry_count = 0; // fresh slot
+    ctx.slot_os_family = Some(CompactString::const_new("darwin"));
+    ctx.previous_message_id = Some("msg_gw_tracked_123".to_owned());
+    let out = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+
+    assert_eq!(
+        out.headers
+            .get("x-stainless-retry-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        out.headers
+            .get("x-stainless-os")
+            .and_then(|v| v.to_str().ok()),
+        Some("MacOS")
+    );
+    // CRAG diagnostics must prefer gateway-tracked previous_message_id over untrusted caller value.
+    let diag = out.payload.diagnostics.as_ref().unwrap();
+    assert_eq!(diag["previous_message_id"], "msg_gw_tracked_123");
+    assert_eq!(diag["custom_diag_key"], 7);
+    // Conditional betas paired with speed, request_tags, mcp_servers.
+    let betas = out
+        .headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(betas.contains("fast-mode-2026-02-01"), "betas={betas}");
+    assert!(betas.contains("request-tags-2026-08-21"), "betas={betas}");
+    assert!(betas.contains("mcp-client-2025-11-20"), "betas={betas}");
+
+    // 3. When conditional betas are sticky-rejected, paired fields are stripped atomically.
+    let mut ctx_rej = ctx.clone();
+    ctx_rej.same_slot_retry_count = 2;
+    ctx_rej.sticky_rejected_betas = vec![
+        "fast-mode-2026-02-01".to_owned(),
+        "request-tags-2026-08-21".to_owned(),
+        "mcp-client-2025-11-20".to_owned(),
+    ];
+    let out_rej = CcNativeBuilder::new().fill(&draft, &ctx_rej).unwrap();
+    assert_eq!(
+        out_rej
+            .headers
+            .get("x-stainless-retry-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    assert!(out_rej.payload.speed.is_none());
+    assert!(out_rej.payload.request_tags.is_none());
+    assert!(out_rej.payload.mcp_servers.is_none());
+
+    // 4. Legacy Haiku emits 2-beta baseline (`oauth-2025-04-20,interleaved-thinking-2025-05-14`).
+    let raw_legacy = serde_json::to_vec(&json!({
+        "model": "claude-3-5-haiku-20241022",
+        "max_tokens": 128,
+        "messages": [{ "role": "user", "content": "hi" }]
+    }))
+    .unwrap();
+    let parsed_legacy = AnthropicWireParser
+        .parse_normalized(&raw_legacy, &HeaderMap::new())
+        .unwrap();
+    let out_legacy = CcNativeBuilder::new()
+        .fill(
+            &AttemptDraft::from_shared(Arc::new(parsed_legacy)),
+            &SlotContext::new(TargetChannel::CcNativeCrag, "slot-leg"),
+        )
+        .unwrap();
+    let leg_betas = out_legacy
+        .headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert_eq!(
+        leg_betas,
+        "oauth-2025-04-20,interleaved-thinking-2025-05-14"
+    );
 }

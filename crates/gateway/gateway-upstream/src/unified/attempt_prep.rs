@@ -872,6 +872,7 @@ impl FailoverRunner {
             slot_id: node.node_id.clone(),
             account_id: account_id.clone(),
             attempt: attempt_idx as u32,
+            same_slot_retry_count: 0,
             slot_switched: sticky_switched,
             session_purified,
             reset_generation: stable_epoch_generation,

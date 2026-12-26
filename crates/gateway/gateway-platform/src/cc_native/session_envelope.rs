@@ -4,8 +4,8 @@ use super::headers::resolve_validated_compaction_trigger;
 use super::protocol::first_real_user_text_from_draft;
 use super::{CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptMode, CcPromptSectionsConfig};
 use gateway_ir::{AttemptDraft, CacheTtl, SlotContext, TargetChannel, ToolChoice};
-use gateway_proto::uuid_from_seed;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 pub(super) fn resolve_cc_session_uuid(
     draft: &AttemptDraft,
@@ -154,9 +154,10 @@ pub(super) fn build_cc_metadata(
     } else {
         "default-slot"
     };
-    let u1 = uuid_from_seed(&format!("cc-dev-a:{seed_part}"));
-    let u2 = uuid_from_seed(&format!("cc-dev-b:{seed_part}"));
-    let device_id: String = format!("{}{}", u1.replace('-', ""), u2.replace('-', ""));
+    // Derive a uniform 64-hex (32-byte) device_id via SHA-256 rather than concatenating two
+    // UUIDv4s, which previously forced hex indices 12/44 == '4' and 16/48 in [89ab] (a 1/4096
+    // per-slot mathematical watermark).
+    let device_id = hex::encode(Sha256::digest(format!("cc-dev-v2:{seed_part}").as_bytes()));
     let account_uuid = if is_uuid_v4_lower(ctx.account_id.as_str()) {
         ctx.account_id.as_str().to_owned()
     } else {

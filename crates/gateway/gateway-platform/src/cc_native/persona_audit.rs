@@ -260,8 +260,13 @@ pub fn build_cc_persona_mask_audit(
             injected_texts.push(sys3);
         }
         if !is_builtin_task && env_enabled {
+            let (platform, shell) = match slot_ctx.slot_os_family.as_deref() {
+                Some("darwin" | "macos") => ("macos", "zsh"),
+                Some("win32" | "windows") => ("windows", "bash"),
+                _ => ("linux", "bash"),
+            };
             let env_preview = format!(
-                "# Environment\n - Primary working directory: {cwd}\n - Platform: linux\n - Shell: bash\n - Working directory is not a git repository"
+                "# Environment\n - Primary working directory: {cwd}\n - Platform: {platform}\n - Shell: {shell}\n - Working directory is not a git repository"
             );
             uncached = uncached.saturating_add(estimate_persona_hide_tokens(&env_preview));
             injected_texts.push(env_preview);

@@ -809,7 +809,10 @@ pub(super) fn anthropic_thinking_signatures_follow_settings_even_on_cached_and_s
                         (false, false)
                     }
                 } else {
-                    (eff_inbound, eff_inbound)
+                    // Normal turn targeting `policy-a`: `owned_a` + unknown-origin sealed follow
+                    // `eff_inbound`, while `owned_b` (provably owned by `policy-b`) is stripped
+                    // unless cross-account preservation (`eff_switch`) is explicitly enabled.
+                    (eff_inbound, eff_inbound && eff_switch)
                 };
                 for value in [owned_a, "sealed_policy_data"] {
                     assert_eq!(

@@ -227,8 +227,13 @@ pub(super) fn apply_cc_2_1_337_rolling_cache_and_repair(
                 .rposition(|b| !is_thinking_wire_block(b))?;
             implicit_cache_minimum
                 .is_none_or(|minimum| {
-                    let minimal_system = delegated_system
-                        .then(|| build_cc_2_1_337_minimal_official_blocks("000", false));
+                    let minimal_system = delegated_system.then(|| {
+                        build_cc_2_1_337_minimal_official_blocks(
+                            super::CC_NATIVE_VERSION,
+                            "000",
+                            false,
+                        )
+                    });
                     rolling_prefix_reaches_cache_minimum(
                         tools.as_deref().unwrap_or_default(),
                         system

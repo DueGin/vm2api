@@ -1367,10 +1367,18 @@ impl ProbeLoop {
         json!({ "ok": true, "probed": probed })
     }
 
-    /// `startScheduler` tick: health first, then the informational Anthropic refresh.
+    /// `startScheduler` tick: health first; automatic bare-TLS Anthropic probes are opt-in
+    /// (`anthropic_auto_probe: true`) to avoid periodic rustls handshakes to `api.anthropic.com:443`
+    /// from every Claude exit IP. Manual `probe_anthropic_by_id` stays available on demand.
     pub async fn tick(&self) {
         let _ = self.probe_all(true).await;
-        let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
+        let auto_anthropic = {
+            let ctl = self.svc.ctl.lock().await;
+            ctl.pool.config.get("anthropic_auto_probe") == Some(&JsValue::Bool(true))
+        };
+        if auto_anthropic {
+            let _ = self.probe_anthropic_stale(ANTHROPIC_AUTO_MAX_AGE_MS).await;
+        }
     }
 
     // ------------------------------------------------------------------ geo

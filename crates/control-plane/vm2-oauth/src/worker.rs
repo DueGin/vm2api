@@ -139,13 +139,22 @@ pub fn resolve_panel_oauth_egress(view: &EgressView) -> Result<OauthEgress, Code
     }
 }
 
-static STALE_CLI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?-u:\b)2\.1\.(?:293|296|303|321|337)(?-u:\b)").expect("regex"));
+static CLI_2_1_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u:\b)2\.1\.(\d+)(?-u:\b)").expect("regex"));
+
+const CURRENT_OAUTH_CLI_PATCH: u32 = 354;
+
+fn is_stale_cli_version(version: &str) -> bool {
+    CLI_2_1_VERSION
+        .captures(version)
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+        .is_some_and(|patch| patch < CURRENT_OAUTH_CLI_PATCH)
+}
 
 /// `normalizePanelCliVersion`.
 pub fn normalize_panel_cli_version(raw: Option<&Value>) -> String {
     let version = js::str_or_empty(raw).trim().to_string();
-    if version.is_empty() || STALE_CLI.is_match(&version) {
+    if version.is_empty() || is_stale_cli_version(&version) {
         CURRENT_OAUTH_CLI_VERSION.to_string()
     } else {
         version
@@ -155,8 +164,18 @@ pub fn normalize_panel_cli_version(raw: Option<&Value>) -> String {
 /// `normalizePanelOauthUserAgent`.
 pub fn normalize_panel_oauth_user_agent(raw: Option<&Value>) -> String {
     let ua = js::str_or_empty(raw).trim().to_string();
-    STALE_CLI
-        .replace_all(&ua, CURRENT_OAUTH_CLI_VERSION)
+    CLI_2_1_VERSION
+        .replace_all(&ua, |caps: &regex::Captures<'_>| {
+            let patch = caps
+                .get(1)
+                .and_then(|m| m.as_str().parse::<u32>().ok())
+                .unwrap_or(CURRENT_OAUTH_CLI_PATCH);
+            if patch < CURRENT_OAUTH_CLI_PATCH {
+                CURRENT_OAUTH_CLI_VERSION.to_string()
+            } else {
+                caps[0].to_string()
+            }
+        })
         .into_owned()
 }
 

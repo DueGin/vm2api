@@ -82,7 +82,12 @@ impl Failure {
     }
 }
 
-async fn request(client: &Client, token: &str, deadline: Instant) -> Result<Rotation, Failure> {
+async fn request(
+    client: &Client,
+    token: &str,
+    scopes: &[String],
+    deadline: Instant,
+) -> Result<Rotation, Failure> {
     for attempt in 0..3 {
         if attempt != 0 {
             let jitter = Uuid::new_v4().as_u128() % 151;
@@ -94,7 +99,7 @@ async fn request(client: &Client, token: &str, deadline: Instant) -> Result<Rota
         if Instant::now() >= deadline {
             return Err(Failure::new("worker_timeout"));
         }
-        let failure = match client.token(token, deadline).await {
+        let failure = match client.token(token, scopes, deadline).await {
             Ok(response) if (200..300).contains(&response.status) => {
                 return serde_json::from_slice::<Rotation>(&response.body)
                     .ok()
@@ -163,7 +168,7 @@ pub(super) async fn refresh(
         return error(FAILED, 0);
     }
     tracker.start(id);
-    let rotation = match request(client, &cred.refresh, deadline).await {
+    let rotation = match request(client, &cred.refresh, &cred.scopes, deadline).await {
         Ok(rotation) => rotation,
         Err(e) => {
             tracker.finish(Some(e.event));

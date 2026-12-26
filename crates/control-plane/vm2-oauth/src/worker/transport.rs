@@ -1,19 +1,19 @@
-//! Single-request HTTP/1.1 connections. No redirect, ambient proxy or implicit HTTP retry.
+//! Single-request HTTP/1.1 connections matching the slot CLI's captured Bun/axios OAuth wire
+//! format (ASCII header order, exact casing, JSON key order, and gzip/deflate/br decoding).
+//! No redirect, ambient proxy, or implicit HTTP retry.
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use flate2::read::MultiGzDecoder;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
-use hyper::client::conn::http1;
-use hyper::{HeaderMap, Request};
-use hyper_util::rt::TokioIo;
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::HeaderMap;
 use proxy_core::{ProxyDialer, TunnelStream};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsConnector;
@@ -28,15 +28,33 @@ use crate::{contract::CLIENT_ID, credfile, js, mode};
 const API: &str = "api.anthropic.com";
 const TOKEN: &str = "platform.claude.com";
 const MAX_BODY: usize = 4 << 20;
+const MAX_HEADER_BYTES: usize = 64 << 10;
 const TRANSPORT: &str = "upstream_transport_error";
 
+/// Bundled axios User-Agent sent by official Claude Code (`refreshOAuthToken` / `getOauthProfile`).
+const CLI_AXIOS_UA: &str = "axios/1.15.0";
+const CLI_ACCEPT: &str = "application/json, text/plain, */*";
+const CLI_ACCEPT_ENCODING: &str = "gzip, compress, deflate, br";
+const CLI_OAUTH_BETA: &str = "oauth-2025-04-20";
+const CLI_ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// `CLAUDE_AI_OAUTH_SCOPES` requested by subscriber OAuth refresh calls.
+const DEFAULT_REFRESH_SCOPES: [&str; 5] = [
+    "user:profile",
+    "user:inference",
+    "user:sessions:claude_code",
+    "user:mcp_servers",
+    "user:file_upload",
+];
+
+/// Bun/BoringSSL-aligned TLS cipher-suite order (AES-128-GCM first on TLS 1.3 and ECDHE).
 static TLS: LazyLock<Result<Arc<rustls::ClientConfig>, rustls::Error>> = LazyLock::new(|| {
     use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
     let order = [
-        0x1302, 0x1303, 0x1301, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
     ];
     provider
         .cipher_suites
@@ -50,11 +68,34 @@ static TLS: LazyLock<Result<Arc<rustls::ClientConfig>, rustls::Error>> = LazyLoc
     Ok(Arc::new(config))
 });
 
+#[derive(Serialize)]
+struct RefreshBody<'a> {
+    grant_type: &'static str,
+    refresh_token: &'a str,
+    client_id: &'static str,
+    scope: String,
+}
+
+#[derive(Serialize)]
+struct ResetRedeemBody<'a> {
+    program: &'static str,
+    grant_id: &'a str,
+    request_id: &'a str,
+}
+
+struct WireRequest {
+    method: &'static str,
+    path: String,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
 pub(super) struct Client {
     pub file: PathBuf,
     pub skew_ms: i64,
     proxy: Option<ProxyDialer>,
-    cli: String,
+    cli_external: String,
+    cli_code: String,
     user_agent: String,
     #[cfg(test)]
     test_addr: Option<std::net::SocketAddr>,
@@ -70,6 +111,21 @@ pub(super) struct TransportError {
     pub submitted: bool,
     pub code: &'static str,
     pub status: u16,
+}
+
+fn refresh_scope(scopes: &[String]) -> String {
+    if scopes.is_empty() || scopes.iter().any(|s| s == "user:inference") {
+        DEFAULT_REFRESH_SCOPES.join(" ")
+    } else {
+        scopes.join(" ")
+    }
+}
+
+fn clean_header_value(v: &str) -> Result<String, &'static str> {
+    if v.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(TRANSPORT);
+    }
+    Ok(v.to_owned())
 }
 
 impl Client {
@@ -105,42 +161,59 @@ impl Client {
                 300_000
             },
             proxy,
-            cli: format!("claude-cli/{version} (external, cli)"),
+            cli_external: format!("claude-cli/{version} (external, cli)"),
+            cli_code: format!("claude-code/{version}"),
             user_agent: normalize_panel_oauth_user_agent(get("oauth_user_agent")),
             #[cfg(test)]
             test_addr: _executor.test_addr,
         })
     }
 
-    pub async fn token(&self, token: &str, deadline: Instant) -> Result<Response, TransportError> {
-        // Go encoding/json sorts map keys and escapes HTML-sensitive characters.
-        let body =
-            json!({"client_id":CLIENT_ID,"grant_type":"refresh_token","refresh_token":token})
-                .to_string()
-                .replace('&', "\\u0026")
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029");
-        let req = Request::post("/v1/oauth/token")
-            .header("host", TOKEN)
-            .header("user-agent", "axios/1.15.2")
-            .header("content-length", body.len())
-            .header("accept", "application/json, text/plain, */*")
-            .header("content-type", "application/json")
-            .header("accept-encoding", "gzip")
-            .body(Full::new(Bytes::from(body)));
+    /// `POST /v1/oauth/token` matching official Claude Code's Bun/axios capture:
+    /// ASCII caller headers, then `Connection`, `Host`, `Content-Length`, and JS key order
+    /// (`grant_type`, `refresh_token`, `client_id`, `scope`).
+    pub async fn token(
+        &self,
+        token: &str,
+        scopes: &[String],
+        deadline: Instant,
+    ) -> Result<Response, TransportError> {
+        let body = serde_json::to_vec(&RefreshBody {
+            grant_type: "refresh_token",
+            refresh_token: token,
+            client_id: CLIENT_ID,
+            scope: refresh_scope(scopes),
+        })
+        .map_err(|_| TransportError {
+            submitted: false,
+            code: TRANSPORT,
+            status: 0,
+        })?;
+        let req = WireRequest {
+            method: "POST",
+            path: "/v1/oauth/token".into(),
+            headers: vec![
+                ("Accept", CLI_ACCEPT.into()),
+                ("Accept-Encoding", CLI_ACCEPT_ENCODING.into()),
+                ("Content-Type", "application/json".into()),
+                ("User-Agent", CLI_AXIOS_UA.into()),
+                ("Connection", "keep-alive".into()),
+                ("Host", TOKEN.into()),
+                ("Content-Length", body.len().to_string()),
+            ],
+            body,
+        };
         self.send(TOKEN, req, 1 << 20, deadline).await
     }
 
     pub async fn query(&self, op: WorkerOp, input: Option<&Value>, deadline: Instant) -> Value {
         let (path, body) = match op {
-            WorkerOp::Usage => ("/api/oauth/usage".into(), String::new()),
-            WorkerOp::Profile => ("/api/oauth/profile".into(), String::new()),
-            WorkerOp::Models => ("/v1/models?limit=1000".into(), String::new()),
+            WorkerOp::Usage => ("/api/oauth/usage".into(), Vec::new()),
+            WorkerOp::Profile => ("/api/oauth/profile".into(), Vec::new()),
+            WorkerOp::Models => ("/v1/models?limit=1000".into(), Vec::new()),
             WorkerOp::ResetStatus => (
                 "/api/oauth/usage?cedar_ember=1&skip_spend=1".into(),
-                String::new(),
+                Vec::new(),
             ),
             WorkerOp::ResetRedeem => match input.and_then(redeem) {
                 Some(request) => request,
@@ -152,41 +225,62 @@ impl Client {
             return error("credential_required", 0);
         };
         let reset = matches!(op, WorkerOp::ResetStatus | WorkerOp::ResetRedeem);
-        let ua = if reset || self.user_agent.is_empty() {
-            &self.cli
-        } else {
-            &self.user_agent
+        let ua = match op {
+            WorkerOp::Profile => CLI_AXIOS_UA,
+            WorkerOp::ResetStatus | WorkerOp::ResetRedeem => &self.cli_external,
+            WorkerOp::Usage => {
+                if self.user_agent.is_empty() {
+                    &self.cli_code
+                } else {
+                    &self.user_agent
+                }
+            }
+            WorkerOp::Models => {
+                if self.user_agent.is_empty() {
+                    &self.cli_external
+                } else {
+                    &self.user_agent
+                }
+            }
+            _ => &self.cli_external,
         };
-        // Construct only the allowed headers. No cookie or caller-supplied auth can pass through.
-        let mut req = if body.is_empty() {
-            Request::get(path)
-        } else {
-            Request::post(path)
-        }
-        .header("host", API)
-        .header("user-agent", ua);
-        if !body.is_empty() {
-            req = req.header("content-length", body.len());
-        }
-        req = req
-            .header("accept", "application/json")
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("anthropic-version", "2023-06-01");
+
+        // Exact Bun HTTP/1.1 header order (ASCII caller headers, then Connection, Host, Content-Length).
+        // `profile` is plain axios (no anthropic-beta / anthropic-version); `usage` omits
+        // anthropic-version and uses lower-case `anthropic-beta`; `models` keeps anthropic-version;
+        // `reset-*` keeps `claude-cli/<v> (external, cli)` + lower-case `anthropic-beta` & `x-app`.
+        let mut headers: Vec<(&'static str, String)> = Vec::with_capacity(11);
+        headers.push(("Accept", CLI_ACCEPT.into()));
+        headers.push(("Accept-Encoding", CLI_ACCEPT_ENCODING.into()));
         if cred.scheme == mode::AUTH_SCHEME_BEARER {
-            req = req.header("authorization", format!("Bearer {}", cred.access));
+            headers.push(("Authorization", format!("Bearer {}", cred.access)));
         }
-        if !body.is_empty() {
-            req = req.header("content-type", "application/json");
-        }
+        headers.push(("Content-Type", "application/json".into()));
+        headers.push(("User-Agent", ua.to_owned()));
         if cred.scheme == mode::AUTH_SCHEME_X_API_KEY {
-            req = req.header("x-api-key", cred.access);
+            headers.push(("X-Api-Key", cred.access));
+        }
+        if op != WorkerOp::Profile {
+            headers.push(("anthropic-beta", CLI_OAUTH_BETA.into()));
+        }
+        if op == WorkerOp::Models {
+            headers.push(("anthropic-version", CLI_ANTHROPIC_VERSION.into()));
         }
         if reset {
-            req = req.header("x-app", "cli");
+            headers.push(("x-app", "cli".into()));
         }
-        let req = req
-            .header("accept-encoding", "gzip")
-            .body(Full::new(Bytes::from(body)));
+        headers.push(("Connection", "keep-alive".into()));
+        headers.push(("Host", API.into()));
+        if !body.is_empty() {
+            headers.push(("Content-Length", body.len().to_string()));
+        }
+
+        let req = WireRequest {
+            method: if body.is_empty() { "GET" } else { "POST" },
+            path,
+            headers,
+            body,
+        };
         match self.send(API, req, MAX_BODY, deadline).await {
             Ok(response) => response.envelope(),
             Err(e) => error(e.code, e.status),
@@ -196,7 +290,7 @@ impl Client {
     async fn send(
         &self,
         host: &'static str,
-        request: hyper::http::Result<Request<Full<Bytes>>>,
+        request: WireRequest,
         limit: usize,
         deadline: Instant,
     ) -> Result<Response, TransportError> {
@@ -206,7 +300,6 @@ impl Client {
             status: 0,
         };
         let send = async {
-            let request = request.map_err(|_| TRANSPORT)?;
             #[cfg(test)]
             if let Some(addr) = self.test_addr {
                 let stream = self.connect(&addr.to_string()).await?;
@@ -245,62 +338,253 @@ impl Client {
     }
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S,
-    request: Request<Full<Bytes>>,
-    limit: usize,
-    state: &mut TransportError,
-) -> Result<Response, &'static str> {
-    let (mut sender, connection) = http1::Builder::new()
-        .title_case_headers(true)
-        .handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| TRANSPORT)?;
-    let receive = async {
-        // After handing the request to hyper we can no longer prove that zero bytes went out.
-        state.submitted = true;
-        let response = sender.send_request(request).await.map_err(|_| TRANSPORT)?;
-        state.status = response.status().as_u16();
-        let (parts, body) = response.into_parts();
-        let mut headers = parts.headers;
-        let bytes = Limited::new(body, limit)
-            .collect()
-            .await
-            .map_err(|_| TRANSPORT)?
-            .to_bytes();
-        let body = if headers
-            .get("content-encoding")
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"))
-        {
-            headers.remove("content-encoding");
-            headers.remove("content-length");
-            let mut output = Vec::new();
-            MultiGzDecoder::new(&bytes[..])
-                .take(limit as u64 + 1)
-                .read_to_end(&mut output)
-                .map_err(|_| TRANSPORT)?;
-            if output.len() > limit {
+fn serialize_wire_request(request: &WireRequest) -> Result<Vec<u8>, &'static str> {
+    if request.path.is_empty()
+        || request
+            .path
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' '))
+    {
+        return Err(TRANSPORT);
+    }
+    let mut raw = Vec::with_capacity(512 + request.body.len());
+    raw.extend_from_slice(request.method.as_bytes());
+    raw.push(b' ');
+    raw.extend_from_slice(request.path.as_bytes());
+    raw.extend_from_slice(b" HTTP/1.1\r\n");
+    for (name, value) in &request.headers {
+        let clean = clean_header_value(value)?;
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(b": ");
+        raw.extend_from_slice(clean.as_bytes());
+        raw.extend_from_slice(b"\r\n");
+    }
+    raw.extend_from_slice(b"\r\n");
+    raw.extend_from_slice(&request.body);
+    Ok(raw)
+}
+
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    budget: &mut usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| TRANSPORT)?;
+        if available.is_empty() {
+            return Err(TRANSPORT);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > *budget {
                 return Err(TRANSPORT);
             }
-            output
-        } else {
-            bytes.to_vec()
-        };
-        Ok(Response {
-            status: state.status,
-            headers,
-            body,
-        })
-    };
-    // Drive hyper within the operation deadline so cancellation drops the socket as well.
-    tokio::pin!(receive);
-    tokio::select! {
-        result = &mut receive => result,
-        _ = connection => receive.await,
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            *budget -= take;
+            return Ok(line);
+        }
+        let take = available.len();
+        if take > *budget {
+            return Err(TRANSPORT);
+        }
+        line.extend_from_slice(available);
+        reader.consume(take);
+        *budget -= take;
     }
 }
 
-fn redeem(input: &Value) -> Option<(String, String)> {
+async fn read_chunked_body<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut meta_budget = MAX_HEADER_BYTES;
+    loop {
+        let line = read_line_bounded(reader, &mut meta_budget).await?;
+        let trimmed = std::str::from_utf8(&line)
+            .map_err(|_| TRANSPORT)?
+            .trim_end_matches(['\r', '\n']);
+        let size_hex = trimmed.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16).map_err(|_| TRANSPORT)?;
+        if size == 0 {
+            // Drain trailer lines until empty line.
+            loop {
+                let trailer = read_line_bounded(reader, &mut meta_budget).await?;
+                if trailer == b"\r\n" || trailer == b"\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > limit {
+            return Err(TRANSPORT);
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .await
+            .map_err(|_| TRANSPORT)?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await.map_err(|_| TRANSPORT)?;
+        if &crlf != b"\r\n" {
+            return Err(TRANSPORT);
+        }
+    }
+}
+
+async fn read_to_eof_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|_| TRANSPORT)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(TRANSPORT);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn decode_body(
+    encoding: &str,
+    raw: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut output = Vec::new();
+    let read_capped = |mut decoder: Box<dyn Read + '_>, out: &mut Vec<u8>| -> Result<(), &'static str> {
+        decoder
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(out)
+            .map_err(|_| TRANSPORT)?;
+        if out.len() > limit {
+            return Err(TRANSPORT);
+        }
+        Ok(())
+    };
+    match encoding {
+        "gzip" | "x-gzip" => {
+            read_capped(Box::new(MultiGzDecoder::new(raw)), &mut output)?;
+        }
+        "br" => {
+            read_capped(Box::new(brotli::Decompressor::new(raw, 4096)), &mut output)?;
+        }
+        "deflate" => {
+            if read_capped(Box::new(ZlibDecoder::new(raw)), &mut output).is_err() {
+                output.clear();
+                read_capped(Box::new(DeflateDecoder::new(raw)), &mut output)?;
+            }
+        }
+        _ => return Ok(raw.to_vec()),
+    }
+    Ok(output)
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: WireRequest,
+    limit: usize,
+    state: &mut TransportError,
+) -> Result<Response, &'static str> {
+    let wire = serialize_wire_request(&request)?;
+    // Once bytes start leaving the socket we can no longer prove zero bytes reached upstream.
+    state.submitted = true;
+    stream.write_all(&wire).await.map_err(|_| TRANSPORT)?;
+    stream.flush().await.map_err(|_| TRANSPORT)?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header_budget = MAX_HEADER_BYTES;
+    let status_line = read_line_bounded(&mut reader, &mut header_budget).await?;
+    let status_str = std::str::from_utf8(&status_line)
+        .map_err(|_| TRANSPORT)?
+        .trim_end_matches(['\r', '\n']);
+    let mut parts = status_str.split_whitespace();
+    let version = parts.next().ok_or(TRANSPORT)?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(TRANSPORT);
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|s| (s.len() == 3).then(|| s.parse().ok()).flatten())
+        .ok_or(TRANSPORT)?;
+    state.status = status;
+
+    let mut headers = HeaderMap::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let line = read_line_bounded(&mut reader, &mut header_budget).await?;
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+        let text = std::str::from_utf8(&line)
+            .map_err(|_| TRANSPORT)?
+            .trim_end_matches(['\r', '\n']);
+        let Some((raw_name, raw_val)) = text.split_once(':') else {
+            return Err(TRANSPORT);
+        };
+        let name = HeaderName::from_bytes(raw_name.trim().as_bytes()).map_err(|_| TRANSPORT)?;
+        let val_str = raw_val.trim();
+        let val = HeaderValue::from_str(val_str).map_err(|_| TRANSPORT)?;
+        if name == hyper::header::CONTENT_LENGTH {
+            let parsed = val_str.parse::<usize>().map_err(|_| TRANSPORT)?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(TRANSPORT);
+            }
+            content_length = Some(parsed);
+        } else if name == hyper::header::TRANSFER_ENCODING
+            && val_str.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+        headers.append(name, val);
+    }
+
+    let raw_body = if matches!(status, 204 | 304) || (100..200).contains(&status) {
+        Vec::new()
+    } else if chunked {
+        read_chunked_body(&mut reader, limit).await?
+    } else if let Some(len) = content_length {
+        if len > limit {
+            return Err(TRANSPORT);
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await.map_err(|_| TRANSPORT)?;
+        buf
+    } else {
+        read_to_eof_bounded(&mut reader, limit).await?
+    };
+
+    let encoding = headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let body = match encoding.as_deref() {
+        Some(enc @ ("gzip" | "x-gzip" | "br" | "deflate")) => {
+            headers.remove(hyper::header::CONTENT_ENCODING);
+            headers.remove(hyper::header::CONTENT_LENGTH);
+            decode_body(enc, &raw_body, limit)?
+        }
+        _ => raw_body,
+    };
+
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn redeem(input: &Value) -> Option<(String, Vec<u8>)> {
     let org = input["organization_uuid"].as_str()?;
     let grant = input["grant_id"].as_str()?;
     let request = input["request_id"].as_str()?;
@@ -319,10 +603,13 @@ fn redeem(input: &Value) -> Option<(String, String)> {
     {
         return None;
     }
-    Some((
-        format!("/api/organizations/{uuid}/reset_rate_limits"),
-        json!({"grant_id":grant,"program":"cedar_ember","request_id":request}).to_string(),
-    ))
+    let body = serde_json::to_vec(&ResetRedeemBody {
+        program: "cedar_ember",
+        grant_id: grant,
+        request_id: request,
+    })
+    .ok()?;
+    Some((format!("/api/organizations/{uuid}/reset_rate_limits"), body))
 }
 
 impl Response {

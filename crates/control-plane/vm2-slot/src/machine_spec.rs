@@ -182,7 +182,8 @@ fn normalize_kernel_value(v: Option<&JsValue>) -> String {
 }
 
 /// `routing.vm.default_computer_os` when absent or invalid.
-pub const DEFAULT_COMPUTER_OS: &str = "macos";
+/// Defaults to `linux` so Docker/KVM slots stay coherent with the real Linux runtime/TLS stack.
+pub const DEFAULT_COMPUTER_OS: &str = "linux";
 
 /// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
 pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
@@ -271,7 +272,7 @@ pub fn normalize_vm_config(raw: Option<&JsValue>) -> VmConfig {
         mac_oui: if mac_oui_ok(src.get("mac_oui")) {
             lower_trim(src.get("mac_oui"))
         } else {
-            "52:54:00".into()
+            "a4:bb:6d".into()
         },
     }
 }
@@ -440,7 +441,7 @@ pub fn regenerate_machine_identity(machine: Option<&JsValue>, r: &dyn MachineRan
         .map(str::to_lowercase);
     let oui = match old_oui {
         Some(o) if mac_oui_ok(Some(&JsValue::from(o.as_str()))) => o,
-        _ => "52:54:00".to_string(),
+        _ => "a4:bb:6d".to_string(),
     };
     let brand = SMBIOS_CATALOG[r.int_below(SMBIOS_CATALOG.len())];
     base.set("mac", mac_of(&oui, r));

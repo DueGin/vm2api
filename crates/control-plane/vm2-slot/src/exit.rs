@@ -28,7 +28,7 @@ use crate::naming::{
 };
 use crate::socks::proxy_blocked_reason;
 
-pub const MAX_VMS_PER_PROXY: f64 = 5.0;
+pub const MAX_VMS_PER_PROXY: f64 = 1.0;
 pub const BIND_LIMIT_MIN: f64 = 1.0;
 pub const BIND_LIMIT_MAX: f64 = 32.0;
 

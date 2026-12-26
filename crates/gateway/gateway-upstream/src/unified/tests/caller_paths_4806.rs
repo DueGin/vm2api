@@ -118,8 +118,14 @@ pub(super) fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
                     "{label} {text:?}"
                 );
             }
-            if verbatim {
+            if verbatim && slot_os == "linux" {
                 assert_eq!(caller_cwd(&reference), Some(CLIENT_CWD), "{label}");
+            } else if verbatim && slot_os == "darwin" {
+                assert_ne!(
+                    caller_cwd(&reference),
+                    Some(CLIENT_CWD),
+                    "{label}: cross-OS linux client cwd must virtualize on darwin slot"
+                );
             }
             for prose in [
                 format!("Deploy notes\ncwd: {CLIENT_CWD}\nrun make"),
@@ -157,10 +163,15 @@ pub(super) fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_sy
                 };
                 let out = run(&system, verbatim, "darwin", mode, env_section);
                 let spec_env = &out.envelope["crag_prompt_spec"]["sections"]["environment"];
-                if has_cwd && verbatim {
-                    assert_eq!(caller_cwd(&out), Some(CLIENT_CWD), "{label}");
-                } else if has_cwd {
+                // `CLIENT_CWD` and `mem` are Linux paths while slot is `darwin`, so cross-OS
+                // hardening virtualizes the path even with `verbatim=true` and withholds raw Linux
+                // `memory_dir`, restoring transparently via `draft.id_map`.
+                if has_cwd {
                     let sent = caller_cwd(&out).expect(&label);
+                    assert_ne!(
+                        sent, CLIENT_CWD,
+                        "{label}: cross-OS linux path must virtualize on darwin slot"
+                    );
                     assert_eq!(
                         out.draft
                             .id_map
@@ -174,8 +185,8 @@ pub(super) fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_sy
                 }
                 assert_eq!(
                     spec_env.get("memory_dir").and_then(Value::as_str),
-                    verbatim.then_some(mem),
-                    "{label}"
+                    None,
+                    "{label}: cross-OS linux memory_dir must not leak verbatim to darwin slot"
                 );
                 let wire = out.envelope.to_string();
                 assert!(

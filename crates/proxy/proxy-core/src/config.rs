@@ -61,7 +61,7 @@ pub const DEFAULT_MAX_CONNS_PER_EXIT: usize = 4_096;
 pub const DEFAULT_MAX_CONNS_PER_ENTITY: usize = 512;
 pub const DEFAULT_BUFFER_SIZE: usize = 16 * 1024;
 pub const DEFAULT_BUFFER_POOL_MAX: usize = 4_096;
-pub const DEFAULT_OAUTH_BLOCK_SNIFF_MS: u64 = 30;
+pub const DEFAULT_OAUTH_BLOCK_SNIFF_MS: u64 = 100;
 
 fn default_true() -> bool {
     true

@@ -1784,14 +1784,22 @@ fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
             assert!(!normal_sigs.contains(&"sig_foreign_gemini".to_owned()));
             assert_eq!(draft_normal.preserve_thinking_signatures, inbound);
             if inbound {
-                assert_eq!(
-                    normal_sigs,
+                let expected = if on_switch {
                     vec![
                         "sig_acct_a",
                         "redacted_unknown",
                         "sig_acct_b",
-                        "redacted_acct_b"
-                    ],
+                        "redacted_acct_b",
+                    ]
+                } else {
+                    // Hardening: when `preserve_thinking_signatures_on_switch == false`, a
+                    // signature provably owned by another account (`acct-a` -> `acct-b`) is
+                    // stripped even on non-switch turns while unknown-origin and same-account
+                    // signatures survive.
+                    vec!["redacted_unknown", "sig_acct_b", "redacted_acct_b"]
+                };
+                assert_eq!(
+                    normal_sigs, expected,
                     "channel={channel:?} inbound={inbound} on_switch={on_switch}"
                 );
             } else {
@@ -3655,37 +3663,55 @@ fn crag_4806_new_kernel_forwards_client_cwd_verbatim_across_os_old_kernel_keeps_
     let mac_root = format!("{mac}/slotuser/work");
     let linux_root = "/home/slotuser/work";
 
-    // 1. New kernel: verbatim on all four pairings, including cross-OS (P1-1).
-    for (client, os, root) in [
-        (linux_client, "linux", linux_root),
-        (mac_client.as_str(), "darwin", mac_root.as_str()),
-        (linux_client, "darwin", mac_root.as_str()),
-        (mac_client.as_str(), "linux", linux_root),
+    // 1. New kernel: same-OS pairings stay verbatim, while cross-OS pairings still virtualize
+    //    to OS-coherent slot paths and restore cleanly via `draft.id_map` so prompt paths never
+    //    contradict the slot OS headers/environment.
+    for (client, os, root, expected_cross_os) in [
+        (linux_client, "linux", linux_root, false),
+        (mac_client.as_str(), "darwin", mac_root.as_str(), false),
+        (linux_client, "darwin", mac_root.as_str(), true),
+        (mac_client.as_str(), "linux", linux_root, true),
     ] {
         let label = format!("{client} -> {os}");
         let mut draft = crag_4806_request(Some(client), None);
         AnthropicPreSanitizer
             .sanitize(&mut draft, &crag_4806_ctx(os, root, true))
             .unwrap();
-        assert!(!draft.caller_cwd_virtualized, "{label}");
-        assert_eq!(
-            draft.outbound_caller_cwd.as_deref(),
-            Some(client),
-            "{label}"
-        );
         let slot_form = format!("{root}/demo-project");
-        assert_eq!(
-            draft
-                .id_map
-                .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {slot_form}"}}"#)),
-            format!(r#"{{"command":"cd {slot_form}"}}"#),
-            "{label}: no slot-path mapping is recorded"
-        );
-        assert_eq!(
-            draft.id_map.restore_virtual_paths_in_text(client),
-            client,
-            "{label}"
-        );
+        if expected_cross_os {
+            assert!(draft.caller_cwd_virtualized, "{label}");
+            assert_eq!(
+                draft.outbound_caller_cwd.as_deref(),
+                Some(slot_form.as_str()),
+                "{label}"
+            );
+            assert_eq!(
+                draft
+                    .id_map
+                    .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {slot_form}"}}"#)),
+                format!(r#"{{"command":"cd {client}"}}"#),
+                "{label}: cross-OS slot path must restore back to client path"
+            );
+        } else {
+            assert!(!draft.caller_cwd_virtualized, "{label}");
+            assert_eq!(
+                draft.outbound_caller_cwd.as_deref(),
+                Some(client),
+                "{label}"
+            );
+            assert_eq!(
+                draft
+                    .id_map
+                    .restore_virtual_paths_in_json(&format!(r#"{{"command":"cd {slot_form}"}}"#)),
+                format!(r#"{{"command":"cd {slot_form}"}}"#),
+                "{label}: same-OS verbatim records no slot-path mapping"
+            );
+            assert_eq!(
+                draft.id_map.restore_virtual_paths_in_text(client),
+                client,
+                "{label}"
+            );
+        }
     }
 
     // 2. Same-name collision: a client whose real cwd equals the would-be slot path keeps it, and a
@@ -3762,16 +3788,22 @@ fn crag_4806_memory_dir_is_forwarded_verbatim_to_new_kernels_without_aliases() {
         _ => "/home/claude/.claude/projects/-workspace/memory".to_owned(),
     };
 
-    // 1. New kernel, every OS resolution (including a Linux resolution of an actual darwin slot,
-    //    i.e. a missing / <= 6.0.33 recorded version), with and without cwd, align on/off.
-    for (client_cwd, client_mem) in [
-        ("/home/localuser/demo-project", client_mem_linux.to_owned()),
+    // 1. New kernel: same-OS pairings forward `# Memory` verbatim without aliases; cross-OS
+    //    pairings withhold raw cross-OS `# Memory` so CRAG derives an OS-coherent slot path.
+    for (client_os, client_cwd, client_mem) in [
         (
+            "linux",
+            "/home/localuser/demo-project",
+            client_mem_linux.to_owned(),
+        ),
+        (
+            "darwin",
             &*format!("{mac}/localuser/demo-project"),
             client_mem_mac.clone(),
         ),
     ] {
         for (os, root) in [("linux", linux_root), ("darwin", mac_root.as_str())] {
+            let same_os = client_os == os;
             for cwd in [Some(client_cwd), None] {
                 for align in [false, true] {
                     let label = format!("{client_mem} {os} cwd={cwd:?} align={align}");
@@ -3779,29 +3811,36 @@ fn crag_4806_memory_dir_is_forwarded_verbatim_to_new_kernels_without_aliases() {
                     ctx.crag_memory_aligns_to_caller_cwd = align;
                     let mut draft = crag_4806_request(cwd, Some(&format!("{client_mem}/")));
                     AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
-                    assert_eq!(
-                        draft.outbound_client_memory_dir.as_deref(),
-                        Some(client_mem.as_str()),
-                        "{label}"
-                    );
-                    // P2-2: another project's `-workspace` memory read by the model stays exactly.
-                    let other = format!("{}/MEMORY.md", workspace_mem(os));
-                    assert_eq!(
-                        draft.id_map.restore_virtual_paths_in_json(&format!(
-                            r#"{{"file_path":"{other}"}}"#
-                        )),
-                        format!(r#"{{"file_path":"{other}"}}"#),
-                        "{label}"
-                    );
-                    // No guessed guest/slot alias either.
-                    for slot_mem in [
-                        "/home/slotuser/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
-                        "/home/claude/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
-                    ] {
+                    if same_os {
                         assert_eq!(
-                            draft.id_map.restore_virtual_paths_in_text(slot_mem),
-                            slot_mem,
+                            draft.outbound_client_memory_dir.as_deref(),
+                            Some(client_mem.as_str()),
                             "{label}"
+                        );
+                        // P2-2: another project's `-workspace` memory read by the model stays exactly.
+                        let other = format!("{}/MEMORY.md", workspace_mem(os));
+                        assert_eq!(
+                            draft.id_map.restore_virtual_paths_in_json(&format!(
+                                r#"{{"file_path":"{other}"}}"#
+                            )),
+                            format!(r#"{{"file_path":"{other}"}}"#),
+                            "{label}"
+                        );
+                        // No guessed guest/slot alias either.
+                        for slot_mem in [
+                            "/home/slotuser/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
+                            "/home/claude/.claude/projects/-home-slotuser-work/memory/MEMORY.md",
+                        ] {
+                            assert_eq!(
+                                draft.id_map.restore_virtual_paths_in_text(slot_mem),
+                                slot_mem,
+                                "{label}"
+                            );
+                        }
+                    } else {
+                        assert_eq!(
+                            draft.outbound_client_memory_dir, None,
+                            "{label}: cross-OS memory dir must not leak verbatim to slot"
                         );
                     }
                 }
@@ -4465,7 +4504,9 @@ fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
         let mut ctx_normal = SlotContext::new(channel, "slot-cur");
         ctx_normal.account_id = "acct-cur".into();
 
-        // Scheme 1: Preserve all (`inbound = true, pool = off`).
+        // Scheme 1: Preserve all (`inbound = true, on_switch = false, pool = off`).
+        // Foreign-account signature `SIG_V0` (`acct-old` -> `acct-cur`) is stripped to prevent
+        // cross-account cryptographic linkage, while unknown-origin and current-account families survive.
         let cfg_preserve = AnthropicSanitizerConfig::from_routing_json(&json!({
             "compatibility": { "preserve_thinking_signatures": true }
         }));
@@ -4479,8 +4520,28 @@ fn thinking_signature_resume_conversation_multi_scheme_and_mixed_formats() {
             .collect();
         assert_eq!(
             kept_sigs,
+            vec![SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
+            "{channel:?}: default preserve strips provably foreign-account SIG_V0 and keeps other families"
+        );
+        // Explicit `preserve_thinking_signatures_on_switch = true` retains all 4 format families.
+        let cfg_preserve_all_accts = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": {
+                "preserve_thinking_signatures": true,
+                "preserve_thinking_signatures_on_switch": true
+            }
+        }));
+        let mut d_preserve_all = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut d_preserve_all, &ctx_normal, &cfg_preserve_all_accts)
+            .unwrap();
+        let kept_all_sigs: Vec<String> = extract_sigs(&d_preserve_all)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(
+            kept_all_sigs,
             vec![SIG_V0, SIG_V16, SIG_V15_EMPTY, SIG_V2_NONE],
-            "{channel:?}: preserve scheme must retain all 4 format families"
+            "{channel:?}: preserve+on_switch scheme must retain all 4 format families"
         );
         assert!(matches!(
             d_preserve.params().thinking,
@@ -5196,4 +5257,91 @@ fn thinking_signature_open_tool_loop_mixed_redacted_and_multistep_pool_behavior(
         .collect();
     assert_eq!(direct_sigs.len(), 1);
     assert!(pool_sigs.contains(&direct_sigs[0]));
+}
+
+#[test]
+fn thinking_signature_pool_is_prefix_invariant_across_turns_for_stateful_session() {
+    let pool_sigs: Vec<String> = (1..=8)
+        .map(|i| format!("EpMCCosBCBAYAipA_PREFIX_POOL_SIG_{i:02}"))
+        .collect();
+    let cfg = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "anthropic": {
+            "thinking_signature_pool": {
+                "enabled": true,
+                "signatures": pool_sigs
+            }
+        }
+    }));
+    let mk_thinking = |turn: u32, raw_sig: &str| FlatItem {
+        block: FlatBlock::Thinking {
+            text: Some(format!("thought-{turn}")),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some("acct-pool".into()),
+                raw_sig,
+            )),
+            sealed: None,
+        },
+        readonly_protected: true,
+        ..FlatItem::assistant_text(turn, "")
+    };
+
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-stable");
+    ctx.account_id = "acct-pool".into();
+
+    let run_turns = |num_history_turns: usize| -> Vec<String> {
+        let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", false);
+        facts.session_key = Some("sess-cache-stable-1".to_owned());
+        let mut req = NormalizedFlatRequest::new(facts);
+        for t in 0..num_history_turns {
+            let base = (t * 2) as u32;
+            req.items.push(FlatItem::user_text(base, format!("u{t}")));
+            req.items
+                .push(mk_thinking(base + 1, &format!("ORIG_SIG_{t}")));
+            req.items
+                .push(FlatItem::assistant_text(base + 1, format!("a{t}")));
+        }
+        req.items
+            .push(FlatItem::user_text((num_history_turns * 2) as u32, "next"));
+        req.after_parse();
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        AnthropicPreSanitizer
+            .sanitize_with_config(&mut draft, &ctx, &cfg)
+            .unwrap();
+        draft
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let turn2 = run_turns(1);
+    let turn3 = run_turns(2);
+    let turn4 = run_turns(3);
+    assert_eq!(turn2.len(), 1);
+    assert_eq!(turn3.len(), 2);
+    assert_eq!(turn4.len(), 3);
+    assert_eq!(
+        turn3[0], turn2[0],
+        "Turn 1 replaced signature must stay invariant on Turn 3"
+    );
+    assert_eq!(
+        &turn4[..2],
+        &turn3[..],
+        "Turn 1..2 replaced signatures must stay invariant on Turn 4"
+    );
+    let uniq: HashSet<&String> = turn4.iter().collect();
+    assert_eq!(uniq.len(), 3);
+
+    // On a same-slot retry with forced signature strip, pool must NOT re-inject signatures.
+    let mut retry_ctx = ctx.clone();
+    retry_ctx.slot_switched = true;
+    retry_ctx.needs_signature_strip = true;
+    retry_ctx.same_slot_retry_count = 1;
+    assert!(!cfg.should_replace_thinking_signatures(&retry_ctx));
 }

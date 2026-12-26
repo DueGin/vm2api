@@ -903,6 +903,7 @@ async fn handle_agent_sessions_http_inner(
                     if k == header::CONTENT_LENGTH
                         || k == header::TRANSFER_ENCODING
                         || k == header::CONTENT_TYPE
+                        || is_internal_agent_response_header(k.as_str())
                     {
                         continue;
                     }
@@ -1099,6 +1100,7 @@ async fn handle_agent_sessions_http_inner(
                         || k == header::CONTENT_TYPE
                         || k == header::CACHE_CONTROL
                         || k.as_str().eq_ignore_ascii_case("x-accel-buffering")
+                        || is_internal_agent_response_header(k.as_str())
                     {
                         continue;
                     }
@@ -1261,4 +1263,40 @@ async fn handle_agent_sessions_http_inner(
     }
 
     agent_busy(None)
+}
+
+fn is_internal_agent_response_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "x-claude-code-session-id"
+            | "x-claude-code-parent-session-id"
+            | "x-session-id"
+            | "x-tenant-id"
+    ) || lower.starts_with("x-crag-")
+        || lower.starts_with("x-kin-")
+        || lower.starts_with("x-internal-")
+}
+
+#[cfg(test)]
+mod agent_response_header_tests {
+    use super::is_internal_agent_response_header;
+
+    #[test]
+    fn internal_agent_headers_are_stripped() {
+        for h in [
+            "x-claude-code-session-id",
+            "X-Claude-Code-Parent-Session-Id",
+            "x-session-id",
+            "x-tenant-id",
+            "x-crag-kernel-version",
+            "x-kin-internal-token",
+            "x-internal-slot-id",
+        ] {
+            assert!(is_internal_agent_response_header(h), "expected strip: {h}");
+        }
+        for h in ["x-request-id", "retry-after", "content-type"] {
+            assert!(!is_internal_agent_response_header(h), "expected keep: {h}");
+        }
+    }
 }

@@ -1404,7 +1404,9 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             ));
         }
     }
-    if s.physical_persona.sys_dmi_id && h.sys_dmi_id {
+    // Do not mount Linux sysfs DMI into macOS-projected Docker slots (avoids Linux DMI vs darwin mismatch).
+    let is_macos_slot = s.macos.is_some() && !is_codex_vm(vm);
+    if !is_macos_slot && s.physical_persona.sys_dmi_id && h.sys_dmi_id {
         a.push(vol(
             h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
             SYS_DMI_ID,

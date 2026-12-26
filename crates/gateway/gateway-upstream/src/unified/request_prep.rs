@@ -2369,7 +2369,11 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     };
                     let signature_tag = match anthropic_cfg.thinking_signature_policy(slot_ctx) {
                         gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
-                            ":keep-sig"
+                            if anthropic_cfg.preserve_thinking_signatures_on_switch {
+                                ":keep-all-sig"
+                            } else {
+                                ":keep-sig"
+                            }
                         }
                         gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                             ":own-sig"
@@ -2390,7 +2394,38 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     )
                 })
                 .unwrap_or_default();
-            let pol_digest = compute_policy_digest(&anthropic_cfg.prefix_cache_policy_value());
+            let mut pol_value = anthropic_cfg.prefix_cache_policy_value();
+            if let Some(obj) = pol_value.as_object_mut() {
+                obj.insert(
+                    "__virtual_cwd".to_owned(),
+                    serde_json::json!(slot_ctx.virtual_cwd),
+                );
+                obj.insert(
+                    "__tool_id_seed".to_owned(),
+                    serde_json::json!(slot_ctx.tool_id_seed),
+                );
+                obj.insert(
+                    "__slot_os_family".to_owned(),
+                    serde_json::json!(slot_ctx.slot_os_family),
+                );
+                obj.insert(
+                    "__effective_work_root".to_owned(),
+                    serde_json::json!(slot_ctx.effective_work_root),
+                );
+                obj.insert(
+                    "__slot_guest_home".to_owned(),
+                    serde_json::json!(slot_ctx.slot_guest_home),
+                );
+                obj.insert(
+                    "__crag_caller_paths_verbatim".to_owned(),
+                    serde_json::json!(slot_ctx.crag_caller_paths_verbatim),
+                );
+                obj.insert(
+                    "__crag_memory_aligns_to_caller_cwd".to_owned(),
+                    serde_json::json!(slot_ctx.crag_memory_aligns_to_caller_cwd),
+                );
+            }
+            let pol_digest = compute_policy_digest(&pol_value);
             Some((ch, "anthropic", scoped_key, pol_digest))
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
