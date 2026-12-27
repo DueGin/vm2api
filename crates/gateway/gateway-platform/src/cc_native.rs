@@ -1126,7 +1126,7 @@ impl CcNativeBuilder {
         let metadata_val = if is_count_tokens {
             None
         } else {
-            Some(build_cc_metadata(draft, ctx, &session_uuid))
+            Some(build_cc_metadata(draft, ctx, opts, &session_uuid))
         };
 
         // 14. Build `context_management`, `output_config`, `diagnostics`, and preserved CC fields

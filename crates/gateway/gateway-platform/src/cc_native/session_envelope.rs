@@ -4,6 +4,7 @@ use super::headers::resolve_validated_compaction_trigger;
 use super::protocol::first_real_user_text_from_draft;
 use super::{CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptMode, CcPromptSectionsConfig};
 use gateway_ir::{AttemptDraft, CacheTtl, SlotContext, TargetChannel, ToolChoice};
+use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -113,9 +114,28 @@ pub(super) fn is_uuid_v4_lower(s: &str) -> bool {
     s != "00000000-0000-0000-0000-000000000000"
 }
 
+/// Derive the outbound `metadata.user_id` device_id.
+///
+/// Never hash a bare slot/account id: `sha256("cc-dev-v2:vm-01")` is computable from the
+/// public source and a predictable slot id, which acts as an exact-match watermark and
+/// collides across deployments. When the slot exposes its private HMAC seed
+/// (`machine_profile.session_id_seed`), derive the id with HMAC-SHA256 keyed by that
+/// secret so it stays stable per slot yet unpredictable. Only legacy slots without a seed
+/// keep the old keyless SHA-256 value.
+fn derive_cc_device_id(seed_part: &str, session_id_seed: Option<&str>) -> String {
+    if let Some(seed) = session_id_seed.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(seed.as_bytes()) {
+            mac.update(format!("cc-dev-v2:{seed_part}").as_bytes());
+            return hex::encode(mac.finalize().into_bytes());
+        }
+    }
+    hex::encode(Sha256::digest(format!("cc-dev-v2:{seed_part}").as_bytes()))
+}
+
 pub(super) fn build_cc_metadata(
     draft: &AttemptDraft,
     ctx: &SlotContext,
+    opts: &CcNativeBuildOptions,
     session_uuid: &str,
 ) -> Value {
     let is_crag_native = matches!(
@@ -154,10 +174,10 @@ pub(super) fn build_cc_metadata(
     } else {
         "default-slot"
     };
-    // Derive a uniform 64-hex (32-byte) device_id via SHA-256 rather than concatenating two
-    // UUIDv4s, which previously forced hex indices 12/44 == '4' and 16/48 in [89ab] (a 1/4096
-    // per-slot mathematical watermark).
-    let device_id = hex::encode(Sha256::digest(format!("cc-dev-v2:{seed_part}").as_bytes()));
+    // Derive a uniform 64-hex (32-byte) device_id via HMAC-SHA256 keyed by the slot's private
+    // `session_id_seed` (rather than concatenating two UUIDv4s, which forced hex indices
+    // 12/44 == '4' and 16/48 in [89ab], or keyless hashing a predictable slot id).
+    let device_id = derive_cc_device_id(seed_part, opts.session_id_seed.as_deref());
     let account_uuid = if is_uuid_v4_lower(ctx.account_id.as_str()) {
         ctx.account_id.as_str().to_owned()
     } else {

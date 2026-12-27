@@ -32,7 +32,7 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 const TRANSPORT: &str = "upstream_transport_error";
 
 /// Bundled axios User-Agent sent by official Claude Code (`refreshOAuthToken` / `getOauthProfile`).
-const CLI_AXIOS_UA: &str = "axios/1.15.0";
+const CLI_AXIOS_UA: &str = "axios/1.22.0";
 const CLI_ACCEPT: &str = "application/json, text/plain, */*";
 const CLI_ACCEPT_ENCODING: &str = "gzip, compress, deflate, br";
 const CLI_OAUTH_BETA: &str = "oauth-2025-04-20";

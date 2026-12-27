@@ -290,3 +290,8 @@ fn cc_native_normalizes_between_tools_thinking_and_dotted_claude_model_aliases()
 fn cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md() {
     system_and_messages::cc_native_all_cc_families_zero_leak_and_mixed_env_preserves_mcp_skills_and_claude_md();
 }
+
+#[test]
+fn cc_native_device_id_uses_slot_hmac_seed_not_keyless_slot_hash() {
+    headers_betas_and_thinking::cc_native_device_id_uses_slot_hmac_seed_not_keyless_slot_hash();
+}

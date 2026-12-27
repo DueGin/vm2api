@@ -9,7 +9,7 @@ use super::super::protocol::{
     resolve_cc_max_tokens, sanitize_turn_output_config, supports_adaptive_thinking,
 };
 use super::super::{
-    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuilder, CcNativeMessagesPayload,
+    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuildOptions, CcNativeBuilder, CcNativeMessagesPayload,
     build_ordered_anthropic_betas,
 };
 use crate::PlatformBuilder;
@@ -1564,4 +1564,72 @@ fn cc_native_fingerprint_hardening_device_id_retry_os_diagnostics_and_betas() {
         leg_betas,
         "oauth-2025-04-20,interleaved-thinking-2025-05-14"
     );
+}
+
+pub(super) fn cc_native_device_id_uses_slot_hmac_seed_not_keyless_slot_hash() {
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+    let raw = serde_json::to_vec(&json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [{ "role": "user", "content": "hello" }]
+    }))
+    .unwrap();
+    let parsed = AnthropicWireParser
+        .parse_normalized(&raw, &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(parsed));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-01");
+    ctx.account_id = CompactString::const_new("acct-01");
+
+    let device_id_of = |ctx: &SlotContext, opts: &CcNativeBuildOptions| -> String {
+        let out = CcNativeBuilder::new()
+            .fill_with_options(&draft, ctx, opts)
+            .unwrap();
+        let uid_str = out.payload.metadata.unwrap()["user_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uid: Value = serde_json::from_str(&uid_str).unwrap();
+        uid["device_id"].as_str().unwrap().to_owned()
+    };
+
+    let legacy = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(b"cc-dev-v2:vm-01"))
+    };
+    // Without a private seed the legacy value is kept (backward compatibility).
+    let no_seed = device_id_of(&ctx, &CcNativeBuildOptions::default());
+    assert_eq!(no_seed, legacy);
+
+    // With the slot's private HMAC seed the id is stable per slot/seed, differs from the
+    // keyless slot-id hash, and differs across seeds (not publicly precomputable).
+    let seed_a = "a".repeat(64);
+    let seed_b = "b".repeat(64);
+    let opts_a = CcNativeBuildOptions {
+        session_id_seed: Some(seed_a.clone()),
+        ..CcNativeBuildOptions::default()
+    };
+    let opts_b = CcNativeBuildOptions {
+        session_id_seed: Some(seed_b.clone()),
+        ..CcNativeBuildOptions::default()
+    };
+    let dev_a1 = device_id_of(&ctx, &opts_a);
+    let dev_a2 = device_id_of(&ctx, &opts_a);
+    let dev_b = device_id_of(&ctx, &opts_b);
+    assert_eq!(dev_a1, dev_a2);
+    assert_ne!(dev_a1, legacy);
+    assert_ne!(dev_a1, dev_b);
+    assert_eq!(dev_a1.len(), 64);
+    assert!(
+        dev_a1
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+
+    // Different slot id under the same seed yields a different device id.
+    let mut ctx2 = SlotContext::new(TargetChannel::CcNativeCrag, "vm-02");
+    ctx2.account_id = CompactString::const_new("acct-01");
+    assert_ne!(device_id_of(&ctx2, &opts_a), dev_a1);
 }

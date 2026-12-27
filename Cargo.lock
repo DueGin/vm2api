@@ -1245,6 +1245,7 @@ dependencies = [
  "gateway-ir",
  "gateway-proto",
  "hex",
+ "hmac 0.12.1",
  "http",
  "regex",
  "serde",

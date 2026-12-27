@@ -15,6 +15,7 @@ dashmap.workspace = true
 gateway-ir.workspace = true
 gateway-proto.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
 regex.workspace = true
 serde.workspace = true

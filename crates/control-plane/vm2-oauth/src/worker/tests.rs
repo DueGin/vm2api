@@ -157,7 +157,7 @@ async fn rotation_preserves_unknown_fields_and_generation_strips_email_and_resea
         assert_eq!(
             request,
             format!(
-                "POST /v1/oauth/token HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nContent-Type: application/json\r\nUser-Agent: axios/1.15.0\r\nConnection: keep-alive\r\nHost: platform.claude.com\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /v1/oauth/token HTTP/1.1\r\nAccept: application/json, text/plain, */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nContent-Type: application/json\r\nUser-Agent: axios/1.22.0\r\nConnection: keep-alive\r\nHost: platform.claude.com\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         );
@@ -413,7 +413,7 @@ async fn read_only_requests_match_wire_contract_and_ignore_slot_endpoint_overrid
         assert_eq!(out["status"], 401);
         let reset = matches!(op, WorkerOp::ResetRedeem | WorkerOp::ResetStatus);
         let ua = match op {
-            WorkerOp::Profile => "axios/1.15.0",
+            WorkerOp::Profile => "axios/1.22.0",
             WorkerOp::ResetRedeem | WorkerOp::ResetStatus => "claude-cli/2.1.354 (external, cli)",
             _ => "fixture-cli",
         };
