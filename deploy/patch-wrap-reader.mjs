@@ -6,9 +6,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 const file = process.argv[2];
 const image = readFileSync(file);
 
-function patchSpan(name, marker, expectedSha256, replacement) {
+function patchSpan(name, marker, expectedSha256, replacement, endMarker = "\n}") {
   const start = image.indexOf(marker);
-  const end = start >= 0 ? image.indexOf("\n}", start) + 2 : -1;
+  const end = start >= 0 ? image.indexOf(endMarker, start) + endMarker.length : -1;
   if (start < 0 || start !== image.lastIndexOf(marker) || end <= start) {
     throw new Error(`Unexpected wrap CLI ${name}: marker missing or non-unique.`);
   }
@@ -64,8 +64,8 @@ patchSpan(
   ].join("\n")
 );
 
-// 3. Fix legacy Haiku models (e.g. claude-haiku-4-5 / claude-3-5-haiku) inheriting
-// the 15-token `haiku_5_5` beta list instead of `haiku_legacy`.
+// 3. Align Haiku beta tiers with `config/claude-code-spec.json` and `cc_native/headers.rs`:
+// legacy 3.x Haiku -> `haiku_legacy` (2), Haiku 4.5 -> `haiku_4_5` (11), Haiku 5.x -> `haiku_5_5` (15).
 patchSpan(
   "mergeOfficialExtraBetas",
   'function mergeOfficialExtraBetas(betas, model = "") {',
@@ -73,17 +73,64 @@ patchSpan(
   [
     'function mergeOfficialExtraBetas(betas, model = "") {',
     "  const h = betas.filter(Boolean), c = String(model).toLowerCase();",
-    '  const a = c === "auto" || c.endsWith("/auto");',
     '  const p = c.split("[")[0].split("/").pop() || "";',
-    '  const lh = p.includes("haiku") && !/^claude-haiku-5[-.]5(?=-|$)/.test(p);',
     "  const d = getOfficialClaudeCodeSpec().wire_defaults.default_betas;",
-    '  const o = a ? d.auto : lh ? (d.haiku_legacy || d.haiku_5_5) : c.includes("haiku") ? d.haiku_5_5 : d.default;',
+    '  const o = c === "auto" || c.endsWith("/auto") ? d.auto',
+    '    : !p.includes("haiku") ? d.default',
+    "    : /(?:3-5|3)-haiku|haiku-3-5/.test(p) ? (d.haiku_legacy || d.haiku_5_5)",
+    "    : /haiku-5|5-haiku/.test(p) ? d.haiku_5_5",
+    "    : (d.haiku_4_5 || d.haiku_5_5);",
     "  const r = [];",
     "  for (const b of o) if ((h.includes(b) || !CONDITIONAL_BETAS.has(b)) && !r.includes(b)) r.push(b);",
     "  for (const b of h) if (!r.includes(b)) r.push(b);",
     "  return r;",
     "}",
   ].join("\n")
+);
+
+// 4. Fix `billingIndexesFromMessages` discarding its counted prompts and hardcoding `{ promptIndex: 1/0, turnIndex: 1 }`.
+// Count real human user prompts (`promptIndex`) and tool-result continuation turns (`turnIndex`) since the latest human prompt.
+patchSpan(
+  "billingIndexesFromMessages",
+  "function billingIndexesFromMessages(messages) {",
+  "7b03f6a5feaab5a44c42dabdc33742b375b0b1922c3379ad02e8fda288c2e5ae",
+  [
+    "function billingIndexesFromMessages(messages) {",
+    "  if (!Array.isArray(messages)) return null;",
+    "  let p = 0, t = 0;",
+    "  for (const m of messages) {",
+    '    if (messageRole(m) !== "user") continue;',
+    "    if (toolResultOnly(m)) { if (p > 0) t += 1; } else { p += 1; t = 1; }",
+    "  }",
+    "  if (p < 1) return null;",
+    '  return { promptIndex: readPanelCcEntrypoint() === "cli" ? p : p - 1, turnIndex: t };',
+    "}",
+  ].join("\n")
+);
+
+// 5. Fix `getStableBillingPromptId` freezing ONE module-global UUIDv4 forever across all sessions and prompts.
+// Cache a genuine random UUIDv4 per `(sessionId, promptIndex)` in a FIFO-bounded Map (max 512 entries)
+// so tool-use turns of the same human prompt share `cc_prompt_id` & `x-claude-code-prompt-id`,
+// while every new human prompt and every distinct session receives a fresh UUIDv4.
+patchSpan(
+  "getStableBillingPromptId+ensureBillingPrefix",
+  "function getStableBillingPromptId() {",
+  "0bf67c0dbb283eb9c1445c94d91b0a59f8b13f47929a2f0ec71ecbf23a2fbb95",
+  [
+    'function getStableBillingPromptId(i){let s="";try{s=getSessionId()||""}catch{}const k=s+":"+(i??0),m=stablePromptId||=new Map;let v=m.get(k);return v||(m.size>511&&m.delete(m.keys().next().value),m.set(k,v=randomUUID39()),v)}',
+    'function ensureBillingPrefix(r){const t=(r||"").trim(),p="x-anthropic-billing-header:";return/^x-anthropic-billing-header:/i.test(t)?t:t?p+" "+t:p}',
+  ].join("\n"),
+  'return `x-anthropic-billing-header: ${trimmed}`;\n}'
+);
+
+// 6. Compute `billingIndexes` before `promptId` in `queryModel` and pass `billingIndexes.promptIndex`
+// to `getStableBillingPromptId(...)` so `cc_prompt_id` rotates per human prompt within each session.
+patchSpan(
+  "queryModel.promptId",
+  "const kinQuery = isKinQuerySource(options2.querySource);",
+  "08d7ce745faf0fe8ea38471ac810d7b3b38b96153d93e11393bc83d004b46605",
+  "const billingIndexes=billingIndexesFromMessages(kinWire?options2.wireMessages:messagesForAPI)||{},kinQuery=isKinQuerySource(options2.querySource),promptId=kinQuery?getStableBillingPromptId(billingIndexes.promptIndex):randomUUID40();",
+  "billingIndexesFromMessages(kinWire ? options2.wireMessages : messagesForAPI) || {};"
 );
 
 writeFileSync(file, image);

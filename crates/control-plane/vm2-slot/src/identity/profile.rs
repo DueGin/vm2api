@@ -289,6 +289,136 @@ fn macos_release_name(version: &str) -> &'static str {
     }
 }
 
+fn normalize_git_handle(username: &str) -> String {
+    let mut out = String::with_capacity(username.len());
+    let mut prev_dash = false;
+    for ch in js_trim(username).chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn format_git_name_from_username(username: &str, handle: &str) -> String {
+    let parts: Vec<String> = js_trim(username)
+        .split(['_', '.', '-'])
+        .filter(|p| !p.is_empty())
+        .map(|p| p.chars().filter(char::is_ascii_alphabetic).collect::<String>())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() >= 2 {
+        return parts
+            .into_iter()
+            .map(|p| {
+                let mut s = p[..1].to_ascii_uppercase();
+                s.push_str(&p[1..].to_ascii_lowercase());
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if !handle.is_empty() && handle.chars().all(|c| c.is_ascii_alphabetic()) {
+        let mut s = handle[..1].to_ascii_uppercase();
+        s.push_str(&handle[1..].to_ascii_lowercase());
+        return s;
+    }
+    handle.to_string()
+}
+
+fn align_git_persona_for_username(profile: &mut JsObject, username: &str) {
+    let handle = normalize_git_handle(username);
+    if handle.is_empty() {
+        return;
+    }
+    let Some(JsValue::Object(existing)) = profile.get("git_persona") else {
+        return;
+    };
+    let cur_handle = existing
+        .get("handle")
+        .and_then(JsValue::as_str)
+        .map(normalize_git_handle)
+        .unwrap_or_default();
+    let cur_compact: String = cur_handle.chars().filter(|c| *c != '-').collect();
+    let target_compact: String = handle.chars().filter(|c| *c != '-').collect();
+    if cur_handle == handle || (!target_compact.is_empty() && cur_compact.starts_with(&target_compact)) {
+        return;
+    }
+    let mut git = existing.clone();
+    git.set("name", format_git_name_from_username(username, &handle));
+    git.set("handle", handle.as_str());
+    git.set("email", format!("{handle}@users.noreply.github.com"));
+    profile.set("git_persona", git);
+}
+
+fn align_linux_gpu_for_hardware(hw: &mut JsObject, persona: &JsObject) {
+    let text = |o: &JsObject, keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|k| match o.get(k) {
+                Some(JsValue::String(s)) if !js_trim(s).is_empty() => Some(js_trim(s).to_string()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let explicit_gpu = text(persona, &["gpu_model", "gpu"]);
+    if !explicit_gpu.is_empty() {
+        hw.set("gpu_model", explicit_gpu.as_str());
+        return;
+    }
+    let model_id = hw
+        .get("model_id")
+        .and_then(JsValue::as_str)
+        .unwrap_or_default();
+    let cpu_model = hw
+        .get("cpu_model")
+        .and_then(JsValue::as_str)
+        .unwrap_or_default();
+    if let Some(catalog_gpu) = crate::machine_profile::pc_dmi_gpu_for_hardware(model_id, cpu_model) {
+        hw.set("gpu_model", catalog_gpu.as_str());
+        return;
+    }
+    let cur_gpu = hw
+        .get("gpu_model")
+        .and_then(JsValue::as_str)
+        .unwrap_or_default();
+    let cur_lower = cur_gpu.to_ascii_lowercase();
+    let cpu_lower = cpu_model.to_ascii_lowercase();
+    let model_lower = model_id.to_ascii_lowercase();
+    let is_apple_gpu = cur_lower.starts_with("apple");
+    let is_iris_xe = cur_lower.contains("iris") && cur_lower.contains("xe");
+    let is_intel_igpu = cur_lower.contains("intel");
+    let is_amd_igpu = cur_lower.contains("amd radeon") && !cur_lower.contains("rx ");
+    let is_amd_cpu = cpu_lower.contains("amd") || cpu_lower.contains("ryzen") || cpu_lower.contains("epyc");
+    let is_intel_cpu = cpu_lower.contains("intel") || cpu_lower.contains("xeon");
+    let is_intel_desktop = is_intel_cpu
+        && (cpu_lower.contains("xeon")
+            || model_lower.contains("precision")
+            || model_lower.contains("optiplex")
+            || model_lower.contains("workstation")
+            || model_lower.contains("desktop")
+            || cpu_model.split_whitespace().any(|tok| {
+                let t = tok.to_ascii_lowercase();
+                (t.starts_with("i3-") || t.starts_with("i5-") || t.starts_with("i7-") || t.starts_with("i9-"))
+                    && (t.ends_with('k')
+                        || t.ends_with("kf")
+                        || t.ends_with("ks")
+                        || t.ends_with('f')
+                        || t.ends_with('t')
+                        || t.chars().last().is_some_and(|c| c.is_ascii_digit()))
+            }));
+    if is_amd_cpu && (cur_gpu.is_empty() || is_apple_gpu || is_intel_igpu) {
+        hw.set("gpu_model", "AMD Radeon(TM) Graphics");
+    } else if is_intel_desktop && (cur_gpu.is_empty() || is_apple_gpu || is_iris_xe || is_amd_igpu) {
+        hw.set("gpu_model", "Intel(R) UHD Graphics 770");
+    } else if is_intel_cpu && (cur_gpu.is_empty() || is_apple_gpu || is_amd_igpu) {
+        hw.set("gpu_model", "Intel(R) Iris(R) Xe Graphics");
+    }
+}
+
 /// Align a `darwin` machine profile with the Apple computer `kin-computer` stamped
 /// (`vm.fingerprint.macos_persona`, see `computer::macos_persona_summary`), so the
 /// profile and the computer tell one story: OS release,
@@ -353,6 +483,7 @@ pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObje
         profile.set("claude_config_dir", format!("{home}/.claude"));
         profile.set("work_root", format!("{home}/work"));
         profile.set("machine_home", home);
+        align_git_persona_for_username(profile, &user);
     }
     let terminal = text(persona, &["terminal", "term_program"]);
     if !terminal.is_empty() {
@@ -525,6 +656,7 @@ pub fn merge_linux_persona_into_profile(profile: &mut JsObject, persona: &JsObje
         profile.set("claude_config_dir", format!("{home}/.claude"));
         profile.set("work_root", format!("{home}/work"));
         profile.set("machine_home", home);
+        align_git_persona_for_username(profile, &user);
     }
     let gmid = text(persona, &["guest_machine_id"]).to_ascii_lowercase();
     if super::workstation::is_machine_id(&gmid) {
@@ -555,6 +687,7 @@ pub fn merge_linux_persona_into_profile(profile: &mut JsObject, persona: &JsObje
             hw.set(hk, v.as_str());
         }
     }
+    align_linux_gpu_for_hardware(&mut hw, persona);
     if let Some(n) = persona
         .get("cpu_cores")
         .and_then(JsValue::as_f64)

@@ -2393,6 +2393,16 @@ pub(crate) mod tests {
             assert_eq!(s(&profile, "arch").as_deref(), Some(arch));
             assert_eq!(s(&profile, "hostname").as_deref(), Some(host));
             assert_eq!(s(&profile, "machine_home"), Some(format!("/Users/{user}")));
+            let git = profile
+                .get("git_persona")
+                .and_then(JsValue::as_object)
+                .unwrap();
+            assert_eq!(s(git, "handle").as_deref(), Some(user));
+            assert_eq!(
+                s(git, "email").as_deref(),
+                Some(format!("{user}@users.noreply.github.com").as_str())
+            );
+            assert_eq!(s(git, "feistel_seed").map(|v| v.len()), Some(64));
             let dmi = hw.get("dmi").and_then(JsValue::as_object).unwrap();
             assert_eq!(s(dmi, "serial"), s(&persona, "serial_number"));
         }
@@ -2482,7 +2492,7 @@ pub(crate) mod tests {
                         "hardware",
                         JsObject::new().with("mac", "04:42:1a:69:71:99"),
                     )
-                    .with("linux_persona", sum),
+                    .with("linux_persona", sum.clone()),
             );
         let ensured = super::super::profile::ensure_vm_slot_machine_profile(
             &mut vm,
@@ -2503,12 +2513,84 @@ pub(crate) mod tests {
         assert_eq!(s(&mp, "username").as_deref(), Some("gsalazar44"));
         assert_eq!(s(&mp, "machine_home").as_deref(), Some("/home/gsalazar44"));
         assert_eq!(s(&mp, "work_root").as_deref(), Some("/home/gsalazar44/work"));
+        let git = mp.get("git_persona").and_then(JsValue::as_object).unwrap();
+        assert_eq!(s(git, "name").as_deref(), Some("gsalazar44"));
+        assert_eq!(s(git, "handle").as_deref(), Some("gsalazar44"));
+        assert_eq!(
+            s(git, "email").as_deref(),
+            Some("gsalazar44@users.noreply.github.com")
+        );
+        let seed_before = s(git, "feistel_seed").unwrap();
+        assert_eq!(seed_before.len(), 64);
         let mp_hw = mp.get("hardware").and_then(JsValue::as_object).unwrap();
         assert_eq!(s(mp_hw, "manufacturer").as_deref(), Some("Dell Inc."));
         assert_eq!(s(mp_hw, "model_id").as_deref(), Some("Precision 3660"));
+        assert_eq!(
+            s(mp_hw, "gpu_model").as_deref(),
+            Some("NVIDIA GeForce RTX 4060")
+        );
         assert_eq!(s(mp_hw, "mac").as_deref(), Some("d0:94:66:ea:64:3e"));
         assert_eq!(mp_hw.get("cpu_cores"), Some(&JsValue::Number(24.0)));
         assert_eq!(mp_hw.get("memory_gb"), Some(&JsValue::Number(64.0)));
+        // Idempotent on second merge and reconciles stale git_persona + Iris Xe on existing slots.
+        let mut mp_repeat = mp.clone();
+        assert!(!super::super::profile::merge_linux_persona_into_profile(
+            &mut mp_repeat,
+            &sum
+        ));
+        let mut mp_stale = mp.clone();
+        mp_stale.set(
+            "git_persona",
+            JsObject::new()
+                .with("name", "Claire Patel")
+                .with("handle", "claire-patel-240")
+                .with("email", "claire-patel-240@users.noreply.github.com")
+                .with("feistel_seed", seed_before.as_str()),
+        );
+        let mut stale_hw = mp_hw.clone();
+        stale_hw.set("gpu_model", "Intel(R) Iris(R) Xe Graphics");
+        mp_stale.set("hardware", stale_hw);
+        assert!(super::super::profile::merge_linux_persona_into_profile(
+            &mut mp_stale,
+            &sum
+        ));
+        let fixed_git = mp_stale
+            .get("git_persona")
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(s(fixed_git, "handle").as_deref(), Some("gsalazar44"));
+        assert_eq!(s(fixed_git, "feistel_seed").as_deref(), Some(seed_before.as_str()));
+        let fixed_hw = mp_stale
+            .get("hardware")
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(
+            s(fixed_hw, "gpu_model").as_deref(),
+            Some("NVIDIA GeForce RTX 4060")
+        );
+        // Desktop non-catalog CPU with laptop Iris Xe falls back to UHD 770.
+        let mut custom_profile = mp_stale.clone();
+        let mut custom_hw = fixed_hw.clone();
+        custom_hw.set("gpu_model", "Intel(R) Iris(R) Xe Graphics");
+        custom_profile.set("hardware", custom_hw);
+        let custom_persona = JsObject::new()
+            .with("model_id", "Custom Tower Z790")
+            .with("cpu_model", "14th Gen Intel(R) Core(TM) i9-14900K");
+        assert!(super::super::profile::merge_linux_persona_into_profile(
+            &mut custom_profile,
+            &custom_persona
+        ));
+        assert_eq!(
+            s(
+                custom_profile
+                    .get("hardware")
+                    .and_then(JsValue::as_object)
+                    .unwrap(),
+                "gpu_model"
+            )
+            .as_deref(),
+            Some("Intel(R) UHD Graphics 770")
+        );
         // Projected `fingerprint.hardware.mac` must adopt the real computer MAC, not stale random MAC.
         let fp_hw = vm
             .get("fingerprint")

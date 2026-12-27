@@ -625,8 +625,12 @@ impl SlotLifecycle {
         if let Some(rt) = &r.runtime {
             extra.set("runtime", rt.clone());
         }
+        let latest = self.read(id).unwrap_or_else(|| vm.clone());
+        if latest != vm {
+            self.mirror_upsert(&latest).await;
+        }
         Ok(Done {
-            vm: Some(vm),
+            vm: Some(latest),
             extra,
             status: 200,
         })

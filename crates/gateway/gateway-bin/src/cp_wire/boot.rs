@@ -1785,6 +1785,10 @@ impl LocalSlots {
         if eg.get("ok") != Some(&Value::Bool(true)) {
             return eg;
         }
+        let mut rec = obj(vm);
+        if self.identity.reconcile_record_persona_profile(&mut rec) {
+            *vm = val(&rec);
+        }
         let worker = match self.worker_files(
             vm,
             &routing,

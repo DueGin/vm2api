@@ -113,6 +113,55 @@ fn timezones() -> &'static HashMap<String, String> {
     })
 }
 
+/// Look up a canonical `gpu_model` from the embedded `pc_dmi` catalog for a Linux PC's
+/// `(model_id, cpu_model)` so `merge_linux_persona_into_profile` stays hardware-coherent.
+pub(crate) fn pc_dmi_gpu_for_hardware(model_id: &str, cpu_model: &str) -> Option<String> {
+    let mid = js_trim(model_id);
+    let cpu = js_trim(cpu_model);
+    if mid.is_empty() && cpu.is_empty() {
+        return None;
+    }
+    let items = &catalog().pc_dmi;
+    fn field<'a>(v: &'a JsValue, k: &str) -> &'a str {
+        v.get(k).and_then(JsValue::as_str).map(js_trim).unwrap_or("")
+    }
+    let gpu_of = |v: &JsValue| {
+        let g = field(v, "gpu_model");
+        (!g.is_empty()).then(|| g.to_string())
+    };
+    if !mid.is_empty() && !cpu.is_empty() {
+        if let Some(g) = items.iter().find_map(|v| {
+            (field(v, "product").eq_ignore_ascii_case(mid)
+                && field(v, "cpu_model").eq_ignore_ascii_case(cpu))
+            .then(|| gpu_of(v))
+            .flatten()
+        }) {
+            return Some(g);
+        }
+    }
+    if !mid.is_empty() {
+        if let Some(g) = items.iter().find_map(|v| {
+            field(v, "product")
+                .eq_ignore_ascii_case(mid)
+                .then(|| gpu_of(v))
+                .flatten()
+        }) {
+            return Some(g);
+        }
+    }
+    if !cpu.is_empty() {
+        if let Some(g) = items.iter().find_map(|v| {
+            field(v, "cpu_model")
+                .eq_ignore_ascii_case(cpu)
+                .then(|| gpu_of(v))
+                .flatten()
+        }) {
+            return Some(g);
+        }
+    }
+    None
+}
+
 /// `validTimezone(value)`: canonical IANA name or `""`.
 pub fn valid_timezone(value: &str) -> String {
     let tz = js_trim(value);
