@@ -210,6 +210,10 @@ CLI_MARKER = b"\x02agy-start\x03"
 DISPLAY_CSI = re.compile(r"\x1b\[[?=>]?[0-9;:]*[A-HJKSTXcdfhlmnrsu]")
 TERMINAL_OAUTH = "gemini_terminal_requires_oauth"
 OAUTH_MENU = "> 1. Google OAuth"
+OAUTH_MENUS = (
+    "> 1. Google OAuth",
+    "> 1. Continue with Google",
+)
 OAUTH_OUTPUT = (
     "https://accounts.google.com/",
     "https://antigravity.google/oauth-callback",
@@ -1913,6 +1917,38 @@ def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=No
     finally:
         os.close(home_fd)
     return True
+
+
+def _read_host_linux_os_release():
+    fallback = (
+        'PRETTY_NAME="Ubuntu 24.04 LTS"\n'
+        'NAME="Ubuntu"\n'
+        'VERSION_ID="24.04"\n'
+        'VERSION="24.04 LTS (Noble Numbat)"\n'
+        'ID=ubuntu\n'
+    )
+    raw = None
+    for candidate in (Path("/usr/lib/os-release"), Path("/etc/os-release")):
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+                if text.strip() and len(text.encode("utf-8")) <= _MAX_SYSFILE_BYTES:
+                    raw = text if text.endswith("\n") else text + "\n"
+                    break
+        except OSError:
+            continue
+    if raw is None:
+        raw = fallback
+    fields = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        fields[k.strip()] = v.strip().strip('"').strip("'")
+    os_name = fields.get("PRETTY_NAME") or fields.get("NAME") or "Ubuntu Linux"
+    os_version = fields.get("VERSION_ID") or fields.get("VERSION") or "24.04"
+    return raw, os_name[:128], os_version[:64]
 
 
 def _persist_computer_files(
@@ -4705,7 +4741,7 @@ class Agy:
             "--ro-bind-try",
             "/bin",
             "/bin",
-            *_sandbox_nested_bwrap_args(bwrap_bin),
+            *([] if open_agy else _sandbox_nested_bwrap_args(bwrap_bin)),
             *_sandbox_ca_cert_mounts(),
             *identity,
             "--ro-bind",
@@ -5973,8 +6009,16 @@ class NativeAgy(Agy):
             "circuit_failure_threshold": pol["circuit_failure_threshold"],
             "circuit_open_ms": pol["circuit_open_ms"],
             **{key: pol[key] for key in CAPABILITY_POLICY_KEYS},
-            "max_live_acp_sessions_per_account": pol.get(
-                "max_live_acp_sessions_per_account", pol["max_sessions_per_account"]
+            "max_live_acp_sessions_per_account": min(
+                16,
+                max(
+                    self.max_concurrency,
+                    env_capacity(self.environment, pol, "max_sessions"),
+                    pol.get(
+                        "max_live_acp_sessions_per_account",
+                        pol["max_sessions_per_account"],
+                    ),
+                ),
             ),
             "vm_id": self.environment["id"],
             "license_dir": "/run/kin/crag-license",
@@ -6204,8 +6248,16 @@ class NativeAgy(Agy):
                 # kernel.sock is mounted inside bwrap at all (eliminating R1 socket/config access).
                 "--dir", "/tmp/rt",
                 "--bind", str(rt_dir), "/tmp/rt",
-                "--setenv", "SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22",
-                "--unsetenv", "DBUS_SESSION_BUS_ADDRESS",
+                *(
+                    []
+                    if "SSH_CONNECTION" in argv
+                    else ["--setenv", "SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22"]
+                ),
+                *(
+                    []
+                    if "DBUS_SESSION_BUS_ADDRESS" in argv
+                    else ["--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]
+                ),
                 "--ro-bind", str(NATIVE_MODULE), "/opt/gemini_host_native.py",
                 "--", "/usr/bin/python3", "-I", "/opt/gemini_host_native.py",
                 "--launch-native", "--backend", "open_agy", "--config-stdin",
@@ -7812,10 +7864,10 @@ class Display:
         markers = credentials if allow_oauth else (credentials + OAUTH_OUTPUT)
         if not allow_oauth and startup_replies is not None:
             # After startup the same menu text can come from a prompt or model.
-            markers += (OAUTH_MENU,)
+            markers += OAUTH_MENUS
         for marker in markers:
             if marker in plain:
-                raise Failure(409, TERMINAL_OAUTH if marker == OAUTH_MENU else None)
+                raise Failure(409, TERMINAL_OAUTH if marker in OAUTH_MENUS else None)
             # Hold potential fragments across PTY reads and ANSI styling.
             start = max(0, len(plain) - len(marker) + 1)
             while True:
@@ -7923,7 +7975,7 @@ class Terminal(Agy):
             return
         plain = DISPLAY_CONTROL.sub("", rendered_bytes.decode("utf-8", errors="ignore"))
         self._plain_tail = (self._plain_tail + plain)[-2048:]
-        if OAUTH_MENU in self._plain_tail:
+        if any(menu in self._plain_tail for menu in OAUTH_MENUS):
             self.input += b"\r"
             self._oauth_menu_selected = True
             self.flush_input()
@@ -8248,6 +8300,12 @@ class Host:
                         check_root_owned(stale)
                         if stale.is_dir():
                             shutil.rmtree(stale)
+            if self.kernel_backend == "open_agy":
+                try:
+                    if self._align_open_agy_computer_profile(env):
+                        changed = True
+                except (Failure, OSError, ValueError):
+                    pass
         if changed:
             self.save()
         if NATIVE_RUNTIME_ROOT.exists():
@@ -8296,7 +8354,7 @@ class Host:
     def env_uid(self, env):
         return self.uid_base + (env["slot"] % MAX_NETNS_SLOTS)
 
-    def open_agy_fingerprint(self, env, home, uid):
+    def ensure_open_agy_identity(self, env, *, rotate_seed=False):
         env_id = env["id"]
         seed_path = self.directory / env_id / "slot.seed"
         env_dir = seed_path.parent
@@ -8308,6 +8366,30 @@ class Host:
         seed_dir_fd = _open_dir_fd_nofollow(env_dir)
         fd = None
         try:
+            if rotate_seed:
+                seed_hex = secrets.token_hex(32)
+                staging = f".slot.seed.{secrets.token_hex(8)}"
+                staging_fd = os.open(
+                    staging,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=seed_dir_fd,
+                )
+                try:
+                    with os.fdopen(staging_fd, "wb") as stream:
+                        stream.write((seed_hex + "\n").encode("ascii"))
+                        stream.flush()
+                        _set_fd_owner_mode(stream.fileno(), mode=0o600, uid=0, gid=0)
+                        os.fsync(stream.fileno())
+                    os.replace(staging, "slot.seed", src_dir_fd=seed_dir_fd, dst_dir_fd=seed_dir_fd)
+                    os.fsync(seed_dir_fd)
+                except BaseException:
+                    try:
+                        os.unlink(staging, dir_fd=seed_dir_fd)
+                    except FileNotFoundError:
+                        pass
+                    raise
+                self._open_agy_fingerprints.pop(env_id, None)
             try:
                 fd = os.open(
                     "slot.seed", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=seed_dir_fd
@@ -8367,13 +8449,57 @@ class Host:
         if not re.fullmatch(r"[0-9a-f]{64}", seed_hex):
             raise Failure(503, "gemini_open_agy_kernel_missing")
         identity = derive_open_agy_fingerprint(bytes.fromhex(seed_hex), env_id)
+        result = {"slot_seed": seed_hex, **identity}
+        self._open_agy_fingerprints[env_id] = result
+        return result
+
+    def _align_open_agy_computer_profile(self, env, *, persist=True):
+        """Keep computer_profile & /etc/kin-computer aligned with the canonical open_agy
+        Linux identity derived from slot.seed so panel display, bwrap /etc/*, and agy
+        installation_id share one single coherent Linux workstation fingerprint."""
+        if getattr(self, "kernel_backend", "craggemini") != "open_agy":
+            return False
+        identity = self.ensure_open_agy_identity(env)
+        os_release_text, os_name, os_version = _read_host_linux_os_release()
+        existing_cp = env.get("computer_profile")
+        before = json.dumps(existing_cp, sort_keys=True) if isinstance(existing_cp, dict) else None
+        cp = _sanitize_computer_profile(existing_cp) if isinstance(existing_cp, dict) else _sanitize_computer_profile({})
+        cp["platform"] = "linux"
+        dev = cp.setdefault("device", {})
+        dev["hostname"] = identity["hostname"]
+        dev["machine_id"] = identity["machine_id"]
+        dev["installation_id"] = identity["installation_id"]
+        dev["clearcut_device_id"] = identity["installation_id"]
+        dev["platform"] = "linux"
+        dev["os_name"] = os_name
+        dev["os_version"] = os_version
+        dev.pop("os_build", None)
+        posix_locale = env_effective_locale({"computer_profile": cp})
+        if posix_locale:
+            dev["posix_locale"] = posix_locale
+        env["computer_profile"] = cp
+        changed = json.dumps(cp, sort_keys=True) != before
+        if persist:
+            env_dir = self.directory / env["id"]
+            if env_dir.is_dir() and not env_dir.is_symlink():
+                _persist_computer_files(
+                    env_dir,
+                    computer_profile=cp,
+                    system_files={
+                        "hostname": identity["hostname"],
+                        "machine_id": identity["machine_id"],
+                        "os_release": os_release_text,
+                    },
+                )
+        return changed
+
+    def open_agy_fingerprint(self, env, home, uid):
+        result = self.ensure_open_agy_identity(env)
         # Same writer as every other profile path, so installation_id and the
         # jetski_state.pbtxt installation_uuid can never disagree.
         _write_agy_installation_ids(
-            home, uid, identity["installation_id"], anchor_dir=Path(home).parent
+            home, uid, result["installation_id"], anchor_dir=Path(home).parent
         )
-        result = {"slot_seed": seed_hex, **identity}
-        self._open_agy_fingerprints[env_id] = result
         return result
 
     def _direct_runtime_root(self):
@@ -11555,6 +11681,8 @@ class Host:
                 computer_profile=env.get("computer_profile"),
                 system_files=sf_to_write,
             )
+            if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+                self._align_open_agy_computer_profile(env, persist=True)
             install_id = env_installation_id(env)
             profile_name = env.get("profile")
             if install_id and isinstance(profile_name, str) and ATTEMPT.fullmatch(profile_name):
@@ -11610,6 +11738,8 @@ class Host:
         self.stop_run(identifier)
         self.stop_native_session(identifier)
         self._remove_account_from_shard(identifier)
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            self.ensure_open_agy_identity(env, rotate_seed=True)
         self._apply_env_computer_payload(env, body, preserve_device=False)
         self._sync_account_meta_into_computer_profile(env)
         self.touch_environment(env, invalidate_business=False)

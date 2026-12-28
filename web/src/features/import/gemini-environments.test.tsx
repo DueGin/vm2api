@@ -2369,3 +2369,23 @@ test('Gemini environment dialog exposes regular reauth and bridges from unconfig
     client.clear()
   }
 })
+
+test('Gemini import exposes Docker Open AGY target and remains usable for RT import when host is unavailable', () => {
+  const hostAvailableHtml = showGemini(true, 'import', 'oauth', {}, 'admin')
+  expect(hostAvailableHtml).toContain('宿主机沙箱')
+  expect(hostAvailableHtml).toContain('Docker 容器槽位（Open AGY）')
+
+  // When host Gemini daemon is unavailable, Docker Open AGY import automatically activates
+  // while still displaying the host diagnostic banner.
+  const hostDownHtml = showGemini(
+    false,
+    'import',
+    'oauth',
+    { host_message: '控制面无权访问 Gemini 控制 socket' },
+    'admin'
+  )
+  expect(hostDownHtml).toContain('控制面无权访问 Gemini 控制 socket')
+  expect(hostDownHtml).toContain('Docker 容器槽位（Open AGY）')
+  expect(hostDownHtml).toContain('创建 Docker 槽位并启动 Google 授权')
+  expect(hostDownHtml).toContain('使用 RT 或者 JSON 格式导入')
+})

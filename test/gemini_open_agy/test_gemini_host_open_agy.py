@@ -810,6 +810,160 @@ class OAuthReadbackTests(unittest.TestCase):
             binary.symlink_to(other)
             self.assertIsNone(host._verified_open_agy_binary(binary))
 
+    def test_open_agy_aligns_computer_profile_to_linux_without_seed_drift(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            root = Path(temp).resolve()
+            state = root / "state"
+            env_id = OpenAgyHostTests.ENV_ID
+            env_dir = state / env_id
+            env_dir.mkdir(parents=True, mode=0o711)
+            seed_hex = "a" * 64
+            (env_dir / "slot.seed").write_text(seed_hex + "\n", encoding="ascii")
+            (env_dir / "slot.seed").chmod(0o600)
+            expected = host.derive_open_agy_fingerprint(bytes.fromhex(seed_hex), env_id)
+
+            instance = host.Host.__new__(host.Host)
+            instance.kernel_backend = "open_agy"
+            instance.directory = state
+            instance._open_agy_fingerprints = {}
+            env = {
+                "id": env_id,
+                "computer_profile": {
+                    "schema_version": 1,
+                    "platform": "windows",
+                    "egress": {"bound_ip": "198.51.100.10", "geo": {"timezone": "Asia/Tokyo", "locale": "ja-JP"}},
+                    "device": {
+                        "hostname": "proart-b650-creator-696550",
+                        "machine_id": "6" * 32,
+                        "installation_id": "c43297b1-7c9d-4ced-92fe-d812d6e309a7",
+                        "os_name": "Microsoft Windows 11 Pro",
+                        "os_version": "23H2",
+                        "os_build": "22631",
+                    },
+                },
+            }
+            real_open = os.open
+            real_fstat = os.fstat
+            seed_fds = set()
+
+            def tracked_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if os.fspath(path).endswith("slot.seed") and (flags & os.O_RDONLY) == os.O_RDONLY:
+                    seed_fds.add(fd)
+                return fd
+
+            def root_owned_fstat(fd):
+                info = real_fstat(fd)
+                if fd not in seed_fds:
+                    return info
+                seed_fds.remove(fd)
+                return os.stat_result((
+                    info.st_mode, info.st_ino, info.st_dev, info.st_nlink, 0,
+                    info.st_gid, info.st_size, info.st_atime, info.st_mtime, info.st_ctime,
+                ))
+
+            with patch.object(host, "check_root_owned"), patch.object(host.os, "open", side_effect=tracked_open), patch.object(
+                host.os, "fstat", side_effect=root_owned_fstat
+            ), patch.object(host, "_set_fd_owner_mode"):
+                changed = instance._align_open_agy_computer_profile(env, persist=True)
+                self.assertTrue(changed)
+                self.assertFalse(instance._align_open_agy_computer_profile(env, persist=True))
+
+                cp = env["computer_profile"]
+                self.assertEqual(cp["platform"], "linux")
+                self.assertEqual(cp["device"]["hostname"], expected["hostname"])
+                self.assertEqual(cp["device"]["machine_id"], expected["machine_id"])
+                self.assertEqual(cp["device"]["installation_id"], expected["installation_id"])
+                self.assertEqual(cp["device"]["clearcut_device_id"], expected["installation_id"])
+                self.assertEqual(cp["device"]["platform"], "linux")
+                self.assertNotIn("Windows", cp["device"]["os_name"])
+                self.assertNotIn("os_build", cp["device"])
+                self.assertEqual(cp["egress"]["bound_ip"], "198.51.100.10")
+
+                # Persisted /etc/kin-computer files match canonical Linux identity.
+                etc_dir = env_dir / "computer" / "system" / "etc"
+                self.assertEqual((etc_dir / "hostname").read_text().strip(), expected["hostname"])
+                self.assertEqual((etc_dir / "machine-id").read_text().strip(), expected["machine_id"])
+                self.assertNotIn("Windows", (etc_dir / "os-release").read_text())
+
+                # Rotating seed produces a genuinely new unified identity.
+                rotated = instance.ensure_open_agy_identity(env, rotate_seed=True)
+                self.assertNotEqual(rotated["installation_id"], expected["installation_id"])
+                self.assertTrue(instance._align_open_agy_computer_profile(env, persist=True))
+                self.assertEqual(env["computer_profile"]["device"]["installation_id"], rotated["installation_id"])
+
+    def test_open_agy_bwrap_has_no_crag_brand_env_no_duplicates_and_scales_sessions_with_tier(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+            root = Path(temp).resolve()
+            # Run with Pro account tier (max_concurrency=3, sticky_overflow=1 -> kernel_concurrency=4)
+            state = root / "s"
+            env_dir = state / OpenAgyHostTests.ENV_ID
+            profile = "p" * 32
+            (env_dir / profile / "home/.gemini/antigravity-cli").mkdir(parents=True, mode=0o700)
+            kernel = OpenAgyHostTests.executable(root / "kernel")
+            agy = OpenAgyHostTests.executable(root / "agy")
+            native_dir = root / "n"
+            egress = SimpleNamespace(poll=lambda: None)
+
+            def allocate(uid, fallback, short):
+                native_dir.mkdir(mode=0o700)
+                return native_dir, True
+
+            stub = SimpleNamespace(
+                kernel_backend="open_agy", directory=state, payload_mode="open_agy",
+                payload=root / "commercial-payload", open_agy_bin=kernel, agy_bin=agy,
+                open_agy_agy_sha256=host._verified_open_agy_binary(agy), runtime_policy=None,
+                crag_host_dir=None, spawn=lambda callback: callback(), gateway_gid=4242,
+                uid_base=os.getuid(), egress_uid=os.getuid(),
+                installed_agy_sha256=lambda: host._verified_open_agy_binary(agy),
+                open_agy_fingerprint=lambda env, home, uid: dict(OpenAgyHostTests.IDENTITY),
+                acquire_slot_network=lambda *a, **k: {"lock": None, "egress": egress},
+                release_slot_network=lambda *a: None,
+                _allocate_native_dir=allocate,
+            )
+            environment = {
+                "id": OpenAgyHostTests.ENV_ID, "slot": 0, "profile": profile, "proxy_id": "px",
+                "account": {"email": "pro@example.test", "plan_id": "g1-pro-tier", "plan": "Google AI Pro"},
+            }
+            native_impl = SimpleNamespace(
+                ELIGIBILITY_LOG_FILE="x", read_launcher_exit_detail=native.read_launcher_exit_detail,
+                NativeFailure=native.NativeFailure, NativeInvocation=Mock(),
+                query_free_vt=Mock(side_effect=AssertionError("open_agy must never use openvt")),
+            )
+            popen = Mock(return_value=SimpleNamespace(pid=42, stdin=io.BytesIO(), poll=lambda: None))
+            with patch.object(host, "native_module", return_value=native_impl), patch.object(
+                host.os, "chown"
+            ), patch.object(host, "_set_fd_owner_mode"), patch.object(
+                host, "resolve_bwrap_argv0", return_value="/usr/local/lib/vm2api-gemini/exec/bwrap"
+            ), patch.object(host, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]), patch.object(
+                host.subprocess, "Popen", popen
+            ):
+                session = host.NativeAgy(
+                    stub, environment, "socks5h://192.0.2.1:1080", (("secret-token",), b""),
+                    "gemini-4-neon", None,
+                )
+            argv = popen.call_args.args[0]
+            self.assertNotIn("CRAGGEMINI_BWRAP_BIN", argv)
+            self.assertEqual(argv.count("SSH_CONNECTION"), 1)
+            self.assertEqual(argv.count("DBUS_SESSION_BUS_ADDRESS"), 1)
+            cfg = json.loads((native_dir / "kernel.json").read_text())
+            self.assertEqual(cfg["accounts"][0]["max_concurrency"], 4)
+            self.assertGreaterEqual(cfg["max_live_acp_sessions_per_account"], 4)
+            self.assertIsNotNone(session)
+
+    def test_host_oauth_menu_matches_agy_1_6_0_continue_with_google(self):
+        self.assertIn("> 1. Continue with Google", host.OAUTH_MENUS)
+        self.assertIn("> 1. Google OAuth", host.OAUTH_MENUS)
+        term = host.Terminal.__new__(host.Terminal)
+        term.login = True
+        term._oauth_menu_selected = False
+        term._plain_tail = ""
+        term.input = b""
+        term.flush_input = Mock()
+        term._maybe_select_oauth_menu(b"\x1b[32m> 1. Continue with Google\x1b[0m\r\n")
+        self.assertTrue(term._oauth_menu_selected)
+        self.assertEqual(term.input, b"\r")
+
 
 if __name__ == "__main__":
     unittest.main()

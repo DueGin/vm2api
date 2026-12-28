@@ -76,14 +76,18 @@ import { WeightTierBadge } from '@/features/pools/pool-badges'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { usersQueryOptions } from '@/features/users/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
+import { GeminiDockerLogin } from '@/features/vm/gemini-docker-login'
 import { geminiSlot } from '@/features/vm/gemini-slot'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { resolveOwnerUsername } from '@/features/vm/vm-owner'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import {
   GEMINI_IMPORT_FORMAT_LABELS,
   type GeminiOAuthImportPayload,
+  type ParsedGeminiAccount,
   type ParsedGeminiImportResult,
   parseGeminiAccountImportText,
   readGeminiAccountImportFile,
@@ -2154,9 +2158,15 @@ export function GeminiEnvironments({
   const perms = useVmPerms()
   const [exportPackId, setExportPackId] = useState<string | null>(null)
   const inventory = useQuery(geminiInventoryOptions())
+  const [importTarget, setImportTarget] = useState<'host' | 'docker'>('host')
+  const [dockerVm, setDockerVm] = useState<Vm | null>(null)
+  const [dockerOauthActive, setDockerOauthActive] = useState(false)
+  const effectiveTarget: 'host' | 'docker' =
+    isImport && inventory.data?.available === false ? 'docker' : importTarget
+  const isDockerImport = isImport && effectiveTarget === 'docker'
   const proxies = useQuery({
     ...geminiProxyOptions,
-    enabled: inventory.data?.available === true,
+    enabled: inventory.data?.available === true || isImport,
   })
   const proxyPool = useMemo(
     () => proxies.data?.proxies ?? [],
@@ -2232,15 +2242,22 @@ export function GeminiEnvironments({
       : null
   const openExits = useMemo(
     () =>
-      exits.filter((proxy) =>
-        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
-      ),
-    [exits, seats, retrySeatEnvId]
+      isDockerImport
+        ? exits
+        : exits.filter((proxy) =>
+            geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+          ),
+    [exits, isDockerImport, seats, retrySeatEnvId]
   )
+  const activeSeats = isDockerImport ? null : seats
 
   // Accounts a batch import would skip for want of a free Gemini seat.
   const batchSeatsShort =
-    batchImport && proxyId && accountImport && accountImport.accounts.length > 1
+    !isDockerImport &&
+    batchImport &&
+    proxyId &&
+    accountImport &&
+    accountImport.accounts.length > 1
       ? geminiBatchProxyIds(
           proxyId,
           openExits,
@@ -2269,9 +2286,49 @@ export function GeminiEnvironments({
   const handleResetImportFlow = () => {
     updateCreatedDraft(null)
     setLoginEnvId(null)
+    setDockerVm(null)
+    setDockerOauthActive(false)
     resetAccountImport()
     operation.reset()
   }
+
+  const toDockerOauthPayload = (account: ParsedGeminiAccount) => {
+    const { expiry_timestamp, ...credential } = account.oauth_account
+    return {
+      ...credential,
+      email: account.email,
+      expiry_date:
+        expiry_timestamp == null ? undefined : expiry_timestamp * 1000,
+    }
+  }
+
+  const createDockerGeminiSlot = async (targetProxyId: string): Promise<Vm> => {
+    const created = await api<{ vm?: Vm }>('/api/panel/vms/create', {
+      method: 'POST',
+      body: JSON.stringify({
+        platform: 'google',
+        dataplane: 'open_agy',
+        runtime_type: 'docker',
+        kernel: 'ubuntu-24.04',
+        proxy_id: targetProxyId,
+        start: true,
+      }),
+    })
+    const vm = created?.vm
+    if (!vm?.id) {
+      throw new Error('创建 Docker Gemini 容器槽位失败')
+    }
+    return vm
+  }
+
+  const invalidateDockerQueries = (vmId?: string) =>
+    Promise.all([
+      client.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+      client.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+      ...(vmId
+        ? [client.invalidateQueries({ queryKey: vmQueryOptions(vmId).queryKey })]
+        : []),
+    ])
 
   const handleSelectProxy = (nextProxyId: string) => {
     setProxyId(nextProxyId)
@@ -2376,6 +2433,13 @@ export function GeminiEnvironments({
       const resource = `${ROOT}/environments${action.id ? `/${encodeURIComponent(action.id)}` : ''}`
       if (action.type === 'start_oauth_import') {
         const chosenProxy = await resolveProxyForImport()
+        if (isDockerImport) {
+          const vm = await createDockerGeminiSlot(chosenProxy.id)
+          setDockerVm(vm)
+          setDockerOauthActive(true)
+          await invalidateDockerQueries(vm.id)
+          return
+        }
         const result = await ensureGeminiOAuthImport({
           client,
           proxy: chosenProxy,
@@ -2395,6 +2459,95 @@ export function GeminiEnvironments({
               ? parseGeminiAccountImportText(accountText)
               : null
           parsedResult = rawParsed
+        }
+        if (isDockerImport) {
+          if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
+            const createdVms: Vm[] = []
+            const failures: string[] = []
+            const itemProxyIds = geminiBatchProxyIds(
+              chosenProxy.id,
+              openExits,
+              parsedResult.accounts.length,
+              null
+            )
+            for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
+              const item = parsedResult.accounts[idx]
+              const itemLabel =
+                item.email || item.suggestedName || `gemini-${idx + 1}`
+              const itemProxyId = itemProxyIds[idx] || chosenProxy.id
+              try {
+                const vm = await createDockerGeminiSlot(itemProxyId)
+                const committed = await api<{ vm?: Vm }>(
+                  `/api/panel/vms/${encodeURIComponent(vm.id)}/gemini/credential`,
+                  {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      oauth_account: toDockerOauthPayload(item),
+                    }),
+                  }
+                )
+                createdVms.push(committed?.vm ?? vm)
+              } catch (err) {
+                const reason = err instanceof Error ? err.message : '导入失败'
+                failures.push(`${itemLabel}: ${reason}`)
+              }
+            }
+            await invalidateDockerQueries()
+            if (!createdVms.length) {
+              throw new Error(
+                failures[0] ||
+                  '批量导入 Docker Gemini 槽位失败，请检查账号凭据与代理状态。'
+              )
+            }
+            setDockerVm(createdVms[createdVms.length - 1])
+            setDockerOauthActive(false)
+            if (!failures.length) {
+              resetAccountImport()
+              const msg = `已批量创建并导入 ${createdVms.length} 个 Docker Gemini 槽位。`
+              setBatchImportSummary(msg)
+              toast.success(msg)
+            } else {
+              const msg = `已导入 ${createdVms.length} / ${parsedResult.accounts.length} 个 Docker Gemini 槽位；${failures.length} 个失败（${failures[0]}）。`
+              setBatchImportSummary(msg)
+              toast.error(msg)
+            }
+            return
+          }
+          const importedAccount =
+            selectedImportAccount ??
+            parsedResult?.accounts[accountImportIndex] ??
+            parsedResult?.accounts[0] ??
+            null
+          if (!importedAccount) {
+            throw new Error('请选择有效的账号 JSON 文件或粘贴 Refresh Token。')
+          }
+          const vm = await createDockerGeminiSlot(chosenProxy.id)
+          setDockerVm(vm)
+          setDockerOauthActive(false)
+          try {
+            const committed = await api<{ vm?: Vm }>(
+              `/api/panel/vms/${encodeURIComponent(vm.id)}/gemini/credential`,
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  oauth_account: toDockerOauthPayload(importedAccount),
+                }),
+              }
+            )
+            setDockerVm(committed?.vm ?? vm)
+            resetAccountImport()
+            await invalidateDockerQueries(vm.id)
+            toast.success(
+              `已创建 Docker Gemini 槽位 ${vm.slot_code || vm.id} 并导入凭据`
+            )
+          } catch (err) {
+            await invalidateDockerQueries(vm.id)
+            const msg = err instanceof Error ? err.message : '凭据导入失败'
+            throw new Error(
+              `已创建 Docker 槽位 ${vm.slot_code || vm.id}，但导入凭据失败：${msg}`
+            )
+          }
+          return
         }
         if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
           const created: GeminiEnvironment[] = []
@@ -2558,7 +2711,7 @@ export function GeminiEnvironments({
       </div>
     )
   if (!inventory.data) return null
-  if (!inventory.data.available)
+  if (!inventory.data.available && !isImport)
     return (
       <div className='space-y-3'>
         <GeminiStartupStatus inventory={inventory.data} />
@@ -2613,17 +2766,23 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
+  const canSubmitImport = isDockerImport ? true : canInstall
   const isOAuthInProgress =
     isImport &&
     authMethod === 'oauth' &&
-    Boolean(createdId) &&
-    (loginEnvId === createdId ||
-      environment?.auth_state !== 'authorized' ||
-      (environment.onboarding != null &&
-        environment.onboarding.status !== 'completed'))
+    (isDockerImport
+      ? Boolean(dockerVm && dockerOauthActive)
+      : Boolean(createdId) &&
+        (loginEnvId === createdId ||
+          environment?.auth_state !== 'authorized' ||
+          (environment.onboarding != null &&
+            environment.onboarding.status !== 'completed')))
   const importCompleted =
     isImport &&
-    (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
+    (Boolean(batchImportSummary) ||
+      (isDockerImport
+        ? Boolean(dockerVm && !dockerOauthActive && !operation.isError)
+        : Boolean(createdId) && !isOAuthInProgress))
 
   const hasValidProxyInput =
     openExits.some((proxy) => proxy.id === proxyId) ||
@@ -2946,15 +3105,59 @@ export function GeminiEnvironments({
       aria-label='Gemini 宿主环境'
     >
       {isImport ? (
-        <p className='text-sm text-muted-foreground'>
-          在宿主机导入 Gemini 账号，不创建虚拟机。已有账号在{' '}
-          <Link to='/vm' className='text-primary underline'>
-            虚拟机
-          </Link>{' '}
-          管理。
-        </p>
+        <div className='space-y-2'>
+          <p className='text-sm text-muted-foreground'>
+            {isDockerImport
+              ? '通过 RT / JSON 或容器内 OAuth 创建独立 Docker Gemini（Open AGY）槽位。已有槽位在 '
+              : '在宿主机导入 Gemini 账号，不创建虚拟机。已有账号在 '}
+            <Link to='/vm' className='text-primary underline'>
+              虚拟机
+            </Link>{' '}
+            管理。
+          </p>
+          <fieldset className='space-y-1.5 rounded-lg border border-border/80 bg-card/50 p-3'>
+            <legend className='sr-only'>运行形态</legend>
+            <div className='flex flex-wrap items-center gap-4 text-sm'>
+              <span className='text-xs font-medium text-muted-foreground'>
+                运行形态
+              </span>
+              <label className='flex items-center gap-2'>
+                <input
+                  type='radio'
+                  name='gemini-import-target'
+                  checked={effectiveTarget === 'host'}
+                  disabled={busy || !inventory.data.available}
+                  onChange={() => {
+                    setImportTarget('host')
+                    setDockerVm(null)
+                    setDockerOauthActive(false)
+                    setBatchImportSummary(null)
+                  }}
+                />
+                宿主机沙箱
+              </label>
+              <label className='flex items-center gap-2'>
+                <input
+                  type='radio'
+                  name='gemini-import-target'
+                  checked={effectiveTarget === 'docker'}
+                  disabled={busy}
+                  onChange={() => {
+                    setImportTarget('docker')
+                    updateCreatedDraft(null)
+                    setLoginEnvId(null)
+                    setBatchImportSummary(null)
+                  }}
+                />
+                Docker 容器槽位（Open AGY）
+              </label>
+            </div>
+          </fieldset>
+        </div>
       ) : null}
-      <GeminiStartupStatus inventory={inventory.data} />
+      {!isDockerImport || !inventory.data.available ? (
+        <GeminiStartupStatus inventory={inventory.data} />
+      ) : null}
       {isImport && isCragSubscription && cragSub?.sync_pending ? (
         <div>
           <Button
@@ -3008,11 +3211,17 @@ export function GeminiEnvironments({
               <h3 className='text-sm font-semibold'>
                 {batchImportSummary
                   ? '批量导入完成'
-                  : environment?.auth_state === 'authorized'
-                    ? '已授权并完成导入'
-                    : '已导入账号凭据'}
+                  : isDockerImport
+                    ? '已创建 Docker Gemini 槽位并导入凭据'
+                    : environment?.auth_state === 'authorized'
+                      ? '已授权并完成导入'
+                      : '已导入账号凭据'}
               </h3>
-              {environment ? (
+              {isDockerImport && dockerVm ? (
+                <span className='rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground'>
+                  {dockerVm.open_agy?.runtime_ready ? '内核已就绪' : 'Docker 容器 (Open AGY)'}
+                </span>
+              ) : environment ? (
                 <span className='rounded bg-muted px-2 py-0.5 text-xs text-muted-foreground'>
                   {geminiAuthorizationLabel(environment)}
                 </span>
@@ -3023,7 +3232,34 @@ export function GeminiEnvironments({
                 {batchImportSummary}
               </p>
             ) : null}
-            {environment ? (
+            {isDockerImport && dockerVm ? (
+              <dl className='grid gap-2 text-sm sm:grid-cols-2'>
+                <div>
+                  <dt className='text-xs text-muted-foreground'>Docker 槽位</dt>
+                  <dd className='break-all'>
+                    {dockerVm.slot_code ? `${dockerVm.slot_code} (${dockerVm.id})` : dockerVm.id}
+                  </dd>
+                </div>
+                <div>
+                  <dt className='text-xs text-muted-foreground'>账号 / 邮箱</dt>
+                  <dd className='break-all'>
+                    {dockerVm.open_agy?.email || dockerVm.email || '已写入凭据'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className='text-xs text-muted-foreground'>模型</dt>
+                  <dd className='break-all'>
+                    {dockerVm.open_agy?.models?.length
+                      ? dockerVm.open_agy.models.join(' · ')
+                      : '可在槽位详情刷新模型'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className='text-xs text-muted-foreground'>绑定代理</dt>
+                  <dd>{dockerVm.proxy_id || proxyId || '未绑定'}</dd>
+                </div>
+              </dl>
+            ) : environment ? (
               <dl className='grid gap-2 text-sm sm:grid-cols-2'>
                 <div>
                   <dt className='text-xs text-muted-foreground'>账号 / 环境</dt>
@@ -3088,6 +3324,13 @@ export function GeminiEnvironments({
               >
                 继续导入下一个
               </Button>
+              {isDockerImport && dockerVm ? (
+                <Button type='button' size='sm' variant='outline' asChild>
+                  <Link to='/vm/$id' params={{ id: dockerVm.id }}>
+                    打开槽位详情
+                  </Link>
+                </Button>
+              ) : null}
               <Button type='button' size='sm' variant='outline' asChild>
                 <Link to='/vm'>前往虚拟机管理</Link>
               </Button>
@@ -3098,14 +3341,14 @@ export function GeminiEnvironments({
             <GeminiImportProxy
               exits={exits}
               openExits={openExits}
-              seats={seats}
+              seats={activeSeats}
               proxyId={proxyId}
               onSelectProxy={handleSelectProxy}
               pasteText={proxyPasteText}
               onPasteTextChange={setProxyPasteText}
               disabled={busy}
               proxiesError={proxies.isError}
-              createdId={createdId}
+              createdId={isDockerImport ? dockerVm?.id ?? null : createdId}
             />
             <section
               aria-label='步骤 2：授权与导入账号'
@@ -3153,7 +3396,33 @@ export function GeminiEnvironments({
               </fieldset>
 
               {authMethod === 'oauth' ? (
-                createdId && loginEnvId === createdId ? (
+                isDockerImport && dockerVm && dockerOauthActive ? (
+                  <div className='space-y-3'>
+                    <GeminiDockerLogin
+                      vm={dockerVm}
+                      onCommitted={() => {
+                        setDockerOauthActive(false)
+                        void invalidateDockerQueries(dockerVm.id)
+                      }}
+                    />
+                    <div className='flex flex-wrap items-center gap-2 border-t pt-2'>
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant='ghost'
+                        disabled={busy}
+                        onClick={handleResetImportFlow}
+                      >
+                        重新开始
+                      </Button>
+                      <Button type='button' size='sm' variant='outline' asChild>
+                        <Link to='/vm/$id' params={{ id: dockerVm.id }}>
+                          打开槽位详情
+                        </Link>
+                      </Button>
+                    </div>
+                  </div>
+                ) : !isDockerImport && createdId && loginEnvId === createdId ? (
                   <div className='space-y-3'>
                     <GeminiLogin
                       key={createdId}
@@ -3184,14 +3453,15 @@ export function GeminiEnvironments({
                     className='space-y-3'
                     onSubmit={(event) => {
                       event.preventDefault()
-                      if (canInstall) {
+                      if (canSubmitImport) {
                         operation.mutate({ type: 'start_oauth_import' })
                       }
                     }}
                   >
                     <p className='text-sm text-muted-foreground'>
-                      通过所选代理在隔离沙箱中启动 agy CLI
-                      终端，输出官方授权链接并在浏览器登录后，回填授权码或回调链接即可完成导入。
+                      {isDockerImport
+                        ? '使用所选出口创建独立只读 Docker Gemini（Open AGY）容器，并在容器内启动 agy CLI 终端完成 Google 授权。'
+                        : '通过所选代理在隔离沙箱中启动 agy CLI 终端，输出官方授权链接并在浏览器登录后，回填授权码或回调链接即可完成导入。'}
                     </p>
                     <div className='flex flex-wrap items-center gap-2'>
                       <Button
@@ -3200,13 +3470,15 @@ export function GeminiEnvironments({
                           operation.isPending &&
                           operation.variables?.type === 'start_oauth_import'
                         }
-                        disabled={busy || !canInstall || !hasValidProxyInput}
+                        disabled={busy || !canSubmitImport || !hasValidProxyInput}
                       >
-                        {createdId
-                          ? '重新启动 Google 授权终端'
-                          : '启动 Google 授权终端并开始导入'}
+                        {isDockerImport
+                          ? '创建 Docker 槽位并启动 Google 授权'
+                          : createdId
+                            ? '重新启动 Google 授权终端'
+                            : '启动 Google 授权终端并开始导入'}
                       </Button>
-                      {createdId ? (
+                      {createdId || dockerVm ? (
                         <Button
                           type='button'
                           size='sm'
@@ -3226,7 +3498,7 @@ export function GeminiEnvironments({
                   className='space-y-3'
                   onSubmit={(event) => {
                     event.preventDefault()
-                    if (canInstall) operation.mutate({ type: 'create' })
+                    if (canSubmitImport) operation.mutate({ type: 'create' })
                   }}
                 >
                   <div className='space-y-2'>
@@ -3292,7 +3564,7 @@ export function GeminiEnvironments({
                                 }
                               />
                               批量导入全部 {accountImport.accounts.length}{' '}
-                              {seats
+                              {activeSeats
                                 ? '个账号（每个账号各占一条代理的 Gemini 环境名额，从所选代理开始往下排）'
                                 : '个账号（共用所选代理）'}
                             </label>
@@ -3394,7 +3666,7 @@ export function GeminiEnvironments({
                     }
                     disabled={
                       busy ||
-                      !canInstall ||
+                      !canSubmitImport ||
                       !hasValidProxyInput ||
                       (!accountFile && !accountText.trim()) ||
                       Boolean(accountImportError) ||
@@ -3402,9 +3674,25 @@ export function GeminiEnvironments({
                     }
                   >
                     {batchImport && (accountImport?.accounts.length ?? 0) > 1
-                      ? `批量验证并导入 ${accountImport?.accounts.length ?? 0} 个账号`
-                      : '验证并导入账号'}
+                      ? isDockerImport
+                        ? `批量创建并导入 ${accountImport?.accounts.length ?? 0} 个 Docker 槽位`
+                        : `批量验证并导入 ${accountImport?.accounts.length ?? 0} 个账号`
+                      : isDockerImport
+                        ? '创建 Docker 槽位并导入账号'
+                        : '验证并导入账号'}
                   </Button>
+                  {isDockerImport && dockerVm && operation.isError ? (
+                    <div className='text-xs text-muted-foreground'>
+                      已创建的槽位：{' '}
+                      <Link
+                        to='/vm/$id'
+                        params={{ id: dockerVm.id }}
+                        className='text-primary underline'
+                      >
+                        {dockerVm.slot_code || dockerVm.id}
+                      </Link>
+                    </div>
+                  ) : null}
                 </form>
               )}
             </section>

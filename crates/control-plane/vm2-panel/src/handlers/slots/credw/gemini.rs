@@ -77,7 +77,17 @@ pub async fn import_credential(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let account = body["oauth_account"].take();
+    let account = if body.get("oauth_account").is_some_and(Value::is_object) {
+        body["oauth_account"].take()
+    } else if body.is_object()
+        && (body.get("refresh_token").is_some()
+            || body.get("access_token").is_some()
+            || body.get("token").is_some_and(Value::is_object))
+    {
+        body
+    } else {
+        Value::Null
+    };
     if !account.is_object() {
         return err(
             400,

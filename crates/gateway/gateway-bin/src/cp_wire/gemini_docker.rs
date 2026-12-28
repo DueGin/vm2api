@@ -265,8 +265,35 @@ fn expiry_rfc3339(token: &Value) -> Option<String> {
 #[derive(Clone)]
 struct Incoming {
     unified: bool,
+    unified_explicit: bool,
     doc: Value,
     email: Option<String>,
+}
+
+const KEYRING_PREFIXES: [&str; 2] = ["go-keyring-base64:", "go-keyring-encoded:"];
+
+/// Decode plain JSON or `go-keyring-base64:` / `go-keyring-encoded:` payloads written by `agy`.
+fn decode_stored_credential(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CREDENTIAL_BYTES {
+        return None;
+    }
+    for prefix in KEYRING_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let encoded = rest.trim();
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+                .ok()?;
+            if decoded.len() > MAX_CREDENTIAL_BYTES {
+                return None;
+            }
+            return serde_json::from_slice(&decoded).ok();
+        }
+    }
+    serde_json::from_str(trimmed).ok()
 }
 
 /// Accept the terminal's `{ provider, unified, token_json }` or a pasted `oauth_account`.
@@ -276,11 +303,12 @@ fn normalize(oauth: &Value, now_ms: i64) -> Result<Incoming, CredError> {
     let Some(fields) = doc.as_object() else {
         return Err(invalid("Gemini 凭据必须是 JSON 对象"));
     };
-    let unified = [oauth.get("unified"), doc.get("unified")]
+    let explicit_unified = [oauth.get("unified"), doc.get("unified")]
         .into_iter()
         .flatten()
-        .find_map(Value::as_bool)
-        .unwrap_or(false);
+        .find_map(Value::as_bool);
+    let unified = explicit_unified.unwrap_or(false);
+    let unified_explicit = explicit_unified.is_some();
     let mut doc = Value::Object(fields.clone());
     // A pasted account may wrap the credential document of an export.
     if doc.get("token").is_none()
@@ -328,6 +356,7 @@ fn normalize(oauth: &Value, now_ms: i64) -> Result<Incoming, CredError> {
     }
     Ok(Incoming {
         unified,
+        unified_explicit,
         doc,
         email,
     })
@@ -365,6 +394,69 @@ pub async fn commit_docker_gemini_oauth(
     let (cx2, id) = (cx.clone(), vm_id.to_owned());
     cx.on_queue(vm_id, async move { cx2.commit(&id, incoming).await })
         .await
+}
+
+async fn write_and_probe_credential(
+    root: &str,
+    env: &SlotEnv,
+    guest: &dyn SlotGuest,
+    vm: &Value,
+    incoming: &Incoming,
+    running: bool,
+) -> Result<Option<ModelProbe>, CredError> {
+    let js_vm = from_serde(vm);
+    write_credential(
+        root,
+        &js_vm,
+        env,
+        incoming.unified,
+        &format!("{}\n", incoming.doc),
+    )
+    .map_err(|e| CredError::new(500, "gemini_credential_write_failed", e.to_string()))?;
+
+    let mut probe = if running {
+        Some(guest.models(vm).await)
+    } else {
+        None
+    };
+    // A bare `1//...` refresh token without an explicit `unified` hint may belong to
+    // `agy >= 1.5.2x` unified sign-in (`antigravity-oauth-token-unified`). When the default
+    // consumer layout is rejected as signed-out, probe the unified layout automatically.
+    if running
+        && !incoming.unified_explicit
+        && has_token(&incoming.doc, "refresh_token")
+        && probe == Some(ModelProbe::SignedOut)
+    {
+        let alt_unified = !incoming.unified;
+        let mut alt_doc = incoming.doc.clone();
+        if let Some(obj) = alt_doc.as_object_mut() {
+            obj.insert("unified".into(), json!(alt_unified));
+        }
+        if write_credential(
+            root,
+            &js_vm,
+            env,
+            alt_unified,
+            &format!("{}\n", alt_doc),
+        )
+        .is_ok()
+        {
+            let alt_probe = guest.models(vm).await;
+            if alt_probe != ModelProbe::SignedOut {
+                probe = Some(alt_probe);
+            } else {
+                // Both layouts signed out: restore the original layout deterministically.
+                let _ = write_credential(
+                    root,
+                    &js_vm,
+                    env,
+                    incoming.unified,
+                    &format!("{}\n", incoming.doc),
+                );
+            }
+        }
+    }
+    Ok(probe)
 }
 
 impl DockerGemini {
@@ -442,8 +534,37 @@ impl DockerGemini {
             .inspect_err(|error| tracing::warn!(vm = ?vm["id"], %error, "Open AGY credential unreadable"))
             .ok()
             .flatten()?;
-        let doc = serde_json::from_str(&stored.body).ok()?;
+        let doc = decode_stored_credential(&stored.body)?;
         Some((stored, doc))
+    }
+
+    fn cached_project_id(&self, vm: &Value) -> Option<String> {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let id = vm["id"].as_str()?;
+        if !vm2_slot::vm_file::is_valid_vm_id(id) {
+            return None;
+        }
+        let home = vm2_slot::naming::slot_paths(&self.root(), id, &from_serde(vm), &self.env).home_dir;
+        let path = Path::new(&home).join(".gemini/antigravity-cli/cache/default_project_id.txt");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 256 {
+            return None;
+        }
+        let mut raw = String::new();
+        file.take(257).read_to_string(&mut raw).ok()?;
+        let trimmed = raw.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b));
+        valid.then(|| trimmed.to_owned())
     }
 
     async fn commit(&self, id: &str, incoming: Incoming) -> Result<Account, CredError> {
@@ -457,21 +578,16 @@ impl DockerGemini {
                 tracing::warn!(vm = %id, %error, "could not stop the Open AGY kernel before a sign-in");
             }
         }
-        write_credential(
-            &self.root(),
-            &from_serde(&vm),
-            &self.env,
-            incoming.unified,
-            &format!("{}\n", incoming.doc),
-        )
-        .map_err(|e| CredError::new(500, "gemini_credential_write_failed", e.to_string()))?;
-
         let mut last_error = None;
-        let probe = if running {
-            Some(self.guest.models(&vm).await)
-        } else {
-            None
-        };
+        let probe = write_and_probe_credential(
+            &self.root(),
+            &self.env,
+            self.guest.as_ref(),
+            &vm,
+            &incoming,
+            running,
+        )
+        .await?;
         let models = match &probe {
             Some(ModelProbe::Models(models)) => models.clone(),
             Some(ModelProbe::SignedOut) => {
@@ -486,6 +602,13 @@ impl DockerGemini {
         };
         // `agy` may just have refreshed the token and written the account next to it.
         let stored = self.stored(&vm).map(|(_, doc)| doc);
+        let project_id = self.cached_project_id(&vm).or_else(|| {
+            stored
+                .as_ref()
+                .and_then(|d| text(d, "project_id"))
+                .or_else(|| text(&incoming.doc, "project_id"))
+                .map(str::to_owned)
+        });
         let email = incoming
             .email
             .or_else(|| stored.as_ref().and_then(credential_email));
@@ -511,6 +634,9 @@ impl DockerGemini {
                 if swapped {
                     agy.set("project_id", JsValue::Null);
                     agy.set("plan", JsValue::Null);
+                }
+                if let Some(pid) = project_id.as_deref() {
+                    agy.set("project_id", pid);
                 }
                 // The models of another account say nothing about this one.
                 set_models(agy, &models, swapped);
@@ -598,6 +724,7 @@ impl DockerGemini {
             None => (Vec::new(), None),
         };
         let email = self.stored(&vm).and_then(|(_, doc)| credential_email(&doc));
+        let project_id = self.cached_project_id(&vm);
         let vm = self
             .patch(id, |record, agy| {
                 // Only `agy` can say that a login ended; a probe that failed otherwise cannot.
@@ -607,6 +734,9 @@ impl DockerGemini {
                 record.set("has_token", !signed_out);
                 if email.is_some() {
                     set_account(record, agy, email.as_deref());
+                }
+                if let Some(pid) = project_id.as_deref() {
+                    agy.set("project_id", pid);
                 }
                 set_models(agy, &models, false);
                 set_checked(agy, now, last_error.as_deref());
@@ -816,5 +946,121 @@ mod tests {
         assert!(parse_models("Fetching available models...").is_empty());
         assert!(signed_out("Error: Please sign in to view available models."));
         assert!(!signed_out("Error: flags provided but not defined: -json"));
+    }
+
+    #[test]
+    fn decode_stored_credential_supports_plain_and_keyring_prefixes() {
+        let plain = json!({"token": {"refresh_token": "1//rt"}, "principal_email": "u@example.org"});
+        assert_eq!(decode_stored_credential(&plain.to_string()).unwrap(), plain);
+
+        let b64_std = base64::engine::general_purpose::STANDARD.encode(plain.to_string());
+        assert_eq!(
+            decode_stored_credential(&format!("go-keyring-base64:{b64_std}")).unwrap(),
+            plain
+        );
+        let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(plain.to_string());
+        assert_eq!(
+            decode_stored_credential(&format!("go-keyring-encoded:{b64_url}")).unwrap(),
+            plain
+        );
+        assert!(decode_stored_credential("go-keyring-base64:!!!invalid!!!").is_none());
+    }
+
+    #[test]
+    fn normalize_tracks_explicit_vs_inferred_unified_flag() {
+        let bare = normalize(&json!({"refresh_token": "1//bare-rt"}), 0).unwrap();
+        assert!(!bare.unified);
+        assert!(!bare.unified_explicit);
+
+        let explicit_false = normalize(&json!({"refresh_token": "1//bare-rt", "unified": false}), 0).unwrap();
+        assert!(!explicit_false.unified);
+        assert!(explicit_false.unified_explicit);
+
+        let explicit_true = normalize(&json!({"refresh_token": "1//bare-rt", "unified": true}), 0).unwrap();
+        assert!(explicit_true.unified);
+        assert!(explicit_true.unified_explicit);
+    }
+
+    #[tokio::test]
+    async fn bare_rt_probes_unified_layout_when_default_consumer_layout_signs_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UnifiedOnlyGuest {
+            root: PathBuf,
+            calls: AtomicUsize,
+        }
+        impl SlotGuest for UnifiedOnlyGuest {
+            fn running<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, bool> {
+                Box::pin(async { true })
+            }
+            fn models<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, ModelProbe> {
+                let root = self.root.clone();
+                let id = vm["id"].as_str().unwrap_or_default().to_owned();
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let marker = root.join(format!(
+                        "vms/{id}/cli-home/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"
+                    ));
+                    if marker.exists() {
+                        ModelProbe::Models(vec!["gemini-2.5-flash".into()])
+                    } else {
+                        ModelProbe::SignedOut
+                    }
+                })
+            }
+            fn stop_kernel<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn health<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+                Box::pin(async { json!({}) })
+            }
+            fn restart_kernel<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+                Box::pin(async { json!({"ok": true}) })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "vm2-docker-gem-unified-{}",
+            vm2_slot::util::random_hex(8).unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vm = json!({"id": "vm-91", "platform": "google", "dataplane": "open_agy"});
+        let env = SlotEnv::empty();
+        let guest = UnifiedOnlyGuest {
+            root: root.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        let root_str = root.to_str().unwrap();
+
+        // 1. Bare RT without explicit unified flag: flips to unified and succeeds.
+        let bare = normalize(&json!({"refresh_token": "1//unified-bare-rt"}), 0).unwrap();
+        let probe = write_and_probe_credential(root_str, &env, &guest, &vm, &bare, true)
+            .await
+            .unwrap();
+        assert_eq!(probe, Some(ModelProbe::Models(vec!["gemini-2.5-flash".into()])));
+        assert_eq!(guest.calls.load(Ordering::SeqCst), 2);
+        let stored = read_credential(root_str, &from_serde(&vm), &env)
+            .unwrap()
+            .unwrap();
+        assert!(stored.unified);
+
+        // 2. Explicit unified=false: never silently flips to unified.
+        guest.calls.store(0, Ordering::SeqCst);
+        let explicit = normalize(
+            &json!({"refresh_token": "1//unified-bare-rt", "unified": false}),
+            0,
+        )
+        .unwrap();
+        let probe = write_and_probe_credential(root_str, &env, &guest, &vm, &explicit, true)
+            .await
+            .unwrap();
+        assert_eq!(probe, Some(ModelProbe::SignedOut));
+        assert_eq!(guest.calls.load(Ordering::SeqCst), 1);
+        let stored = read_credential(root_str, &from_serde(&vm), &env)
+            .unwrap()
+            .unwrap();
+        assert!(!stored.unified);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
