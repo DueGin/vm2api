@@ -379,6 +379,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   crag_license?: GeminiCragLicense | null
   /** Post-login onboarding (absent on environments authorized before it existed). */
   onboarding?: GeminiOnboarding | null
+  kernel_backend?: 'craggemini' | 'open_agy' | string | null
   account: {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
@@ -2158,7 +2159,28 @@ export function GeminiEnvironments({
   const perms = useVmPerms()
   const [exportPackId, setExportPackId] = useState<string | null>(null)
   const inventory = useQuery(geminiInventoryOptions())
-  const [importTarget, setImportTarget] = useState<'host' | 'docker'>('host')
+  const [importTarget, setImportTarget] = useState<'host' | 'docker'>(() => {
+    try {
+      const saved =
+        typeof window !== 'undefined'
+          ? window.localStorage?.getItem('vm2api.gemini.import_target')
+          : null
+      if (saved === 'docker' || saved === 'host') return saved
+    } catch {
+      // ignore storage errors in restricted environments
+    }
+    return 'host'
+  })
+  const selectImportTarget = (next: 'host' | 'docker') => {
+    setImportTarget(next)
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.setItem('vm2api.gemini.import_target', next)
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
   const [dockerVm, setDockerVm] = useState<Vm | null>(null)
   const [dockerOauthActive, setDockerOauthActive] = useState(false)
   const effectiveTarget: 'host' | 'docker' =
@@ -3128,7 +3150,7 @@ export function GeminiEnvironments({
                   checked={effectiveTarget === 'host'}
                   disabled={busy || !inventory.data.available}
                   onChange={() => {
-                    setImportTarget('host')
+                    selectImportTarget('host')
                     setDockerVm(null)
                     setDockerOauthActive(false)
                     setBatchImportSummary(null)
@@ -3143,7 +3165,7 @@ export function GeminiEnvironments({
                   checked={effectiveTarget === 'docker'}
                   disabled={busy}
                   onChange={() => {
-                    setImportTarget('docker')
+                    selectImportTarget('docker')
                     updateCreatedDraft(null)
                     setLoginEnvId(null)
                     setBatchImportSummary(null)

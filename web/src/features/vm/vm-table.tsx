@@ -180,7 +180,11 @@ export function filterVms(
       vm.subscription_expires_at,
       vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
-      vm.gemini ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
+      vm.gemini
+        ? vm.gemini.kernel_backend === 'open_agy'
+          ? 'Gemini Google Open AGY open_agy 宿主机'
+          : 'Gemini Google CRAGGemini craganti'
+        : platformLabel(vm),
       isDockerGeminiVm(vm) ? 'Google Docker Open AGY open_agy' : '',
       credTypeLabel(credTypeOf(vm)),
     ]

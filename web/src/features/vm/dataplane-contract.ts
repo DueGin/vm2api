@@ -41,6 +41,12 @@ export function slotKernel(vm: Vm): { label: string; title: string } {
     return { label: 'Open AGY', title: '内核：Open AGY · Docker 容器' }
   if (vm.gemini) {
     const version = String(vm.gemini.kernel_version || '').trim()
+    if (vm.gemini.kernel_backend === 'open_agy') {
+      return {
+        label: 'Open AGY',
+        title: ['内核：Open AGY · 宿主机', version].filter(Boolean).join(' '),
+      }
+    }
     return {
       label: 'CRAGGemini',
       title: ['内核：CRAGGemini', version].filter(Boolean).join(' '),

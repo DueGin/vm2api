@@ -274,4 +274,44 @@ describe('Docker Open AGY slots', () => {
     expect(allowedAction(expired, vmPermsFor('super')).kind).toBe('switch')
     expect(render(expired)).toMatch(disabledTest)
   })
+
+  it('labels host Open AGY environments as Open AGY while preserving CRAGGemini for commercial hosts', () => {
+    const baseEnv = {
+      id: 'gemini-host-1',
+      name: 'host@example.com',
+      proxy_id: 'px-1',
+      auth_state: 'authorized' as const,
+      auth_method: 'oauth' as const,
+      runtime_ready: true,
+      billing_ready: true,
+      kernel_version: '0.1.0',
+      created_at: null,
+      updated_at: null,
+      models: ['gemini-4-neon'],
+      account: null,
+    }
+    const openAgyHostVm = geminiSlot(baseEnv, {
+      available: true,
+      payload_mode: 'open_agy',
+      kernel_backend: 'open_agy',
+      environments: [baseEnv],
+    })
+    expect(isHostGeminiVm(openAgyHostVm)).toBe(true)
+    expect(isDockerGeminiVm(openAgyHostVm)).toBe(false)
+    expect(slotKernel(openAgyHostVm)).toEqual({
+      label: 'Open AGY',
+      title: '内核：Open AGY · 宿主机 0.1.0',
+    })
+
+    const cragHostVm = geminiSlot(baseEnv, {
+      available: true,
+      payload_mode: 'crag_subscription',
+      kernel_backend: 'craggemini',
+      environments: [baseEnv],
+    })
+    expect(slotKernel(cragHostVm)).toEqual({
+      label: 'CRAGGemini',
+      title: '内核：CRAGGemini 0.1.0',
+    })
+  })
 })

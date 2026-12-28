@@ -283,12 +283,19 @@ export function geminiSlot(
           environment.active_slots >= 0
         ? environment.active_slots
         : null
+  const hostIsOpenAgy =
+    environment.kernel_backend === 'open_agy' ||
+    inventory?.kernel_backend === 'open_agy' ||
+    inventory?.payload_mode === 'open_agy'
+  const geminiRecord = hostIsOpenAgy
+    ? { ...environment, kernel_backend: 'open_agy' }
+    : environment
   return {
     id: environment.id,
     slot_code: environment.slot_code ?? null,
     slot_seq: environment.slot_seq ?? null,
     name: environment.name,
-    gemini: environment,
+    gemini: geminiRecord,
     runtime_type: 'host',
     status: environment.runtime_ready ? 'running' : 'stopped',
     owner_user_id: environment.owner_user_id ?? null,
