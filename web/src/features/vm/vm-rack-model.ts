@@ -10,6 +10,7 @@ import {
   vmSessionOccupancy,
 } from '@/lib/vm-status'
 import { fableRow } from '@/features/vm/usage-meter'
+import { geminiQuotaEnvOf, geminiQuotaWindows } from './gemini-slot'
 import { degradationKey } from './openai-degradation-state'
 
 /**
@@ -149,7 +150,14 @@ export function leftPct(used: number): number {
 
 /** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
-  if (isDockerGeminiVm(vm) || vm.gemini?.auth_method === 'api_key') return []
+  if (vm.gemini?.auth_method === 'api_key') return []
+  const dockerGemini = isDockerGeminiVm(vm)
+  const dockerQuota = dockerGemini
+    ? (() => {
+        const env = geminiQuotaEnvOf(vm)
+        return env ? geminiQuotaWindows(env, now || Date.now()) : null
+      })()
+    : null
   const codex = isCodexVm(vm) ? vm.codex_usage : undefined
   const mode = codexWindowMode(vm)
   const read = (w: WindowReadout): WindowReadout => {
@@ -180,8 +188,12 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
     mode === 'weekly_only' ? ['7d'] : ['5h', '7d']
   const windows = standardKeys.map((key) => {
     const row = codex?.windows?.find((w) => w.id === key)
+    const dockerFallback =
+      key === '5h' ? dockerQuota?.fiveHour : dockerQuota?.weekly
     const ratio =
-      codex?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+      codex?.quota?.[`utilization_${key}`] ??
+      vm[`utilization_${key}`] ??
+      dockerFallback?.utilization
     const percent =
       clampCodexPercent(row?.used_percent) ??
       (ratio != null && Number.isFinite(ratio) ? pct(ratio) : null)
@@ -191,11 +203,15 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
       pct: vm.has_token ? percent : null,
       note: null,
       reset:
-        row?.reset_at ?? codex?.quota?.[`reset_${key}`] ?? vm[`reset_${key}`],
+        row?.reset_at ??
+        codex?.quota?.[`reset_${key}`] ??
+        vm[`reset_${key}`] ??
+        dockerFallback?.resetAt ??
+        null,
       windowMinutes: row?.window_minutes ?? null,
     })
   })
-  if (vm.gemini || codex) return windows
+  if (vm.gemini || dockerGemini || codex) return windows
   const fable = fableRow(vm)
   if (fable) {
     windows.push(

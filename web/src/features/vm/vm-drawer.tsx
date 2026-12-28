@@ -33,6 +33,7 @@ import {
 } from '@/lib/vm-health'
 import {
   isCodexVm,
+  isDockerGeminiVm,
   slotCodeOf,
   slotCustomName,
   slotListName,
@@ -77,6 +78,7 @@ import { AutoStopBadge } from './auto-stop-badge'
 import { ClaudeResetActions } from './claude-reset-actions'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
+import { geminiQuotaEnvOf } from './gemini-slot'
 import { HealthScopePills } from './health-status-badges'
 import { NodeChip } from './node-chip'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
@@ -418,7 +420,7 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
 }
 
 function GeminiGroups({ vm, now }: { vm: Vm; now: number }) {
-  const groups = vm.gemini?.account?.quota_groups ?? []
+  const groups = geminiQuotaEnvOf(vm)?.account?.quota_groups ?? []
   if (groups.length < 2) return null
   return (
     <div className='ve-split'>
@@ -477,7 +479,7 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
           {quota.weeklyOnly ? (
             <p className='ve-note mt-1'>仅周额度：该账号没有 5H 窗口。</p>
           ) : null}
-          {vm.gemini ? (
+          {vm.gemini || isDockerGeminiVm(vm) ? (
             <>
               <GeminiGroups vm={vm} now={now} />
               <GeminiRowDetailQuota vm={vm} now={now} />
@@ -487,7 +489,7 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
       )}
       <div className='mt-3 grid gap-2'>
         <ClaudeQuotaObservations vm={vm} now={now} />
-        {vm.gemini || isCodexVm(vm) ? (
+        {vm.gemini || isDockerGeminiVm(vm) || isCodexVm(vm) ? (
           <VmQuotaActions vm={vm} now={now} />
         ) : (
           <div>

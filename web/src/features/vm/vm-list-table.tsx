@@ -76,6 +76,7 @@ import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
 } from './gemini-account-quota'
+import { geminiQuotaEnvOf } from './gemini-slot'
 import { HealthScopePills } from './health-status-badges'
 import type { VmTableSort } from './list-view-state'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
@@ -202,14 +203,15 @@ const SORT_VALUE = {
   health: (r: RowData) => r.health,
   '5h': leftOf('5h'),
   '7d': leftOf('7d'),
-  fable: (r: RowData) =>
-    r.vm.gemini
-      ? r.vm.gemini.models_discovered
-        ? geminiModelAvailability(r.vm.gemini).availableCount
+  fable: (r: RowData) => {
+    const env = geminiQuotaEnvOf(r.vm)
+    if (env) {
+      return env.models_discovered
+        ? geminiModelAvailability(env).availableCount
         : null
-      : isDockerGeminiVm(r.vm)
-        ? (r.vm.open_agy?.models?.length ?? null)
-        : leftOf('fable')(r),
+    }
+    return leftOf('fable')(r)
+  },
   today: (r: RowData) => r.today.req,
   seats: (r: RowData) =>
     !r.hasSeats || r.seatsUsed == null
@@ -657,7 +659,6 @@ function QuotaCell({
   window: '5h' | '7d' | 'fable'
   now: number
 }) {
-  if (isDockerGeminiVm(r.vm)) return NONE
   if (r.quota.kind === 'text') {
     return (
       <span className='ve-3' title={`${r.quota.title}：${r.quota.detail}`}>
@@ -756,7 +757,7 @@ function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
 /** Gemini 各模型系列的剩余额度，下面一行是可用模型数和 AI 积分。 */
 function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
   const { vm, quota } = r
-  const env = vm.gemini
+  const env = geminiQuotaEnvOf(vm)
   if (!env) return null
   const discovered = env.models_discovered === true
   const availability = geminiModelAvailability(env)
@@ -839,16 +840,8 @@ function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
 }
 
 function PlatformCell({ r, now }: { r: RowData; now: number }) {
-  if (r.vm.gemini) return <GeminiModelsCell r={r} now={now} />
-  if (isDockerGeminiVm(r.vm)) {
-    const info = r.vm.open_agy
-    return (
-      <span title={info?.models?.join(' · ')}>
-        {info?.models_discovered
-          ? info.models.length + ' 个模型'
-          : '待拉取模型'}
-      </span>
-    )
+  if (r.vm.gemini || isDockerGeminiVm(r.vm)) {
+    return <GeminiModelsCell r={r} now={now} />
   }
   if (isCodexVm(r.vm)) return <DegradationCell vm={r.vm} now={now} />
   return <QuotaCell r={r} window='fable' now={now} />
@@ -1258,13 +1251,8 @@ export function VmTable({
   const dockerOnly = vms.length > 0 && vms.every(isDockerGeminiVm)
   const shown = useMemo(
     () =>
-      order.filter(
-        (id) =>
-          !hidden.includes(id) &&
-          colAllowed(id, readOnly) &&
-          !(dockerOnly && (id === '5h' || id === '7d'))
-      ),
-    [order, hidden, readOnly, dockerOnly]
+      order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),
+    [order, hidden, readOnly]
   )
   const [dragging, setDragging] = useState<string | null>(null)
   const [drop, setDrop] = useState<{

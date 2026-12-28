@@ -3174,7 +3174,7 @@ pub fn enrich_vm_with(
     .set("auto_stop", auto_stop_for_role(v.get("auto_stop"), role));
     let mut out = o.build();
     if is_gemini {
-        super::gemini::overlay_view(&mut out, &v, gemini_seat_row.or(live_node));
+        super::gemini::overlay_view(&mut out, &v, gemini_seat_row.or(live_node), now as i64);
     }
     out
 }

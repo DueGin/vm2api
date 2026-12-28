@@ -4,7 +4,6 @@ import { ArrowRight, Check, Layers, X } from 'lucide-react'
 import { credTypeOf } from '@/lib/cred-type'
 import { fmtUsd } from '@/lib/format'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
-import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
 import { sumVmLifetimeUsage } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -690,7 +689,6 @@ export function VmKpiBand({
               ],
             ]
           : []
-  const dockerOnly = vms.length > 0 && vms.every(isDockerGeminiVm)
   const items: [string, ReactNode, string?][] = [
     [
       '24h 请求',
@@ -698,18 +696,14 @@ export function VmKpiBand({
       fmtHealthPct(health.pct),
     ],
     ['今日费用', summary.cost == null ? '—' : fmtUsd(summary.cost, 2)],
-    ...(dockerOnly
-      ? []
-      : ([
-          [
-            '5H 平均剩余',
-            percent(average(vms.map((vm) => windowLeft(vm, '5h', now)))),
-          ],
-          [
-            '7D 平均剩余',
-            percent(average(vms.map((vm) => windowLeft(vm, '7d', now)))),
-          ],
-        ] as [string, string][])),
+    [
+      '5H 平均剩余',
+      percent(average(vms.map((vm) => windowLeft(vm, '5h', now)))),
+    ],
+    [
+      '7D 平均剩余',
+      percent(average(vms.map((vm) => windowLeft(vm, '7d', now)))),
+    ],
     [
       '占位',
       seats.unknown ? '—' : seats.used,

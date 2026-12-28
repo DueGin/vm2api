@@ -79,6 +79,16 @@ fn clear_record(record: &mut JsObject, now: i64) {
             "principal_email",
             "project_id",
             "plan",
+            "plan_id",
+            "credits",
+            "model_catalog",
+            "quotas",
+            "quota_groups",
+            "usage_groups",
+            "usage_source",
+            "usage_probed_at",
+            "usage_probe_error",
+            "data_at",
             "authorized_at",
             "last_error",
         ] {
@@ -386,4 +396,57 @@ pub(super) async fn clear_locked(
         "cleared": { "vm_id": id, "files": removed, "kernel": kernel },
         "vm": super::summary(cx, &saved),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_gemini_credential_drops_quota_profile_fields() {
+        let mut record = JsObject::new();
+        record.set("id", "vm-7");
+        record.set("platform", "google");
+        record.set("dataplane", "open_agy");
+        let mut agy = JsObject::new();
+        agy.set("auth_state", "authorized");
+        agy.set("email", "a@example.org");
+        for key in [
+            "plan",
+            "plan_id",
+            "project_id",
+            "credits",
+            "model_catalog",
+            "quotas",
+            "quota_groups",
+            "usage_groups",
+            "usage_source",
+            "usage_probed_at",
+            "usage_probe_error",
+            "data_at",
+        ] {
+            agy.set(key, "x");
+        }
+        record.set("open_agy", agy);
+        clear_record(&mut record, 1_800_000_000_000);
+        let doc = to_serde(&JsValue::Object(record));
+        assert_eq!(doc["open_agy"]["auth_state"], "unverified");
+        for key in [
+            "plan",
+            "plan_id",
+            "project_id",
+            "credits",
+            "model_catalog",
+            "quotas",
+            "quota_groups",
+            "usage_groups",
+            "usage_source",
+            "usage_probed_at",
+            "usage_probe_error",
+            "data_at",
+        ] {
+            assert!(doc["open_agy"][key].is_null(), "{key}");
+        }
+        assert_eq!(doc["has_token"], false);
+    }
 }

@@ -1,4 +1,5 @@
 import type { ScheduleState, Vm, VmProxySnap } from '@/types/panel-vm'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   geminiAccountErrorText,
   geminiAccountStatus,
@@ -11,6 +12,68 @@ import type {
   GeminiInventory,
 } from '@/features/import/gemini-environments'
 import { geminiPayloadIssue } from '@/features/import/gemini-operations'
+
+type GeminiAccount = NonNullable<GeminiEnvironment['account']>
+
+/** 宿主机 `vm.gemini` 与 Docker `vm.open_agy` 共用的只读配额视图（不混淆宿主机/Docker 判别）。 */
+export type GeminiQuotaEnv = {
+  auth_method: 'oauth' | 'api_key'
+  models: string[]
+  models_discovered?: boolean
+  quota_status?: GeminiEnvironment['quota_status']
+  computer_profile?: GeminiEnvironment['computer_profile']
+  last_business_success?: GeminiEnvironment['last_business_success']
+  account?: {
+    email?: string | null
+    principal_email?: string | null
+    project_id?: string | null
+    plan?: string | null
+    plan_id?: string | null
+    credits?: GeminiAccount['credits']
+    model_catalog?: GeminiAccount['model_catalog']
+    quotas?: GeminiAccount['quotas']
+    quota_groups?: GeminiAccount['quota_groups']
+    usage_groups?: GeminiAccount['usage_groups']
+    usage_source?: string | null
+    usage_probed_at?: string | null
+    usage_probe_error?: {
+      code?: string | null
+      message?: string | null
+      at?: string | null
+    } | null
+  } | null
+}
+
+/** 统一提取宿主机或 Docker Gemini 槽位的配额数据源，保持 `vm.gemini` 仅归宿主机环境使用。 */
+export function geminiQuotaEnvOf(
+  vm: Vm | null | undefined
+): GeminiQuotaEnv | null {
+  if (!vm) return null
+  if (vm.gemini) return vm.gemini
+  if (!isDockerGeminiVm(vm) || !vm.open_agy) return null
+  const info = vm.open_agy
+  return {
+    auth_method: info.auth_method ?? 'oauth',
+    models: Array.isArray(info.models) ? info.models : [],
+    models_discovered: info.models_discovered,
+    quota_status: info.quota_status ?? undefined,
+    account: {
+      email: info.email,
+      principal_email: info.principal_email,
+      project_id: info.project_id,
+      plan: info.plan,
+      plan_id: info.plan_id ?? null,
+      credits: info.credits ?? undefined,
+      model_catalog: info.model_catalog ?? undefined,
+      quotas: info.quotas ?? undefined,
+      quota_groups: info.quota_groups ?? undefined,
+      usage_groups: info.usage_groups ?? undefined,
+      usage_source: info.usage_source ?? null,
+      usage_probed_at: info.usage_probed_at ?? null,
+      usage_probe_error: info.usage_probe_error ?? null,
+    },
+  }
+}
 
 function isValidFraction(value: unknown): value is number {
   return (
@@ -80,7 +143,7 @@ function pickTightestWindow(
 const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
 
 export function geminiQuotaWindows(
-  environment: GeminiEnvironment,
+  environment: GeminiQuotaEnv,
   now: number = Date.now()
 ): {
   fiveHour: GeminiWindowPick

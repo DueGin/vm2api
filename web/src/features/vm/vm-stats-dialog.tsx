@@ -37,7 +37,6 @@ import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import {
-  isDockerGeminiVm,
   slotCodeOf,
   slotDisplayTitle,
   slotRawEmail,
@@ -793,14 +792,12 @@ function StatsBody({
         </div>
       </div>
 
-      {!isDockerGeminiVm(vm) ? (
-        <QuotaWindows
-          vm={vm}
-          accounts={accounts}
-          billing={billing}
-          loading={detail.isLoading}
-        />
-      ) : null}
+      <QuotaWindows
+        vm={vm}
+        accounts={accounts}
+        billing={billing}
+        loading={detail.isLoading}
+      />
 
       <CredentialLifecyclePanel
         lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}

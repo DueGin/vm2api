@@ -28,6 +28,7 @@ import {
   warmupPhaseLabel,
 } from '@/lib/vm-status'
 import { restrictionTitle } from './clear-restriction'
+import { geminiQuotaEnvOf } from './gemini-slot'
 import type { VmPerms } from './vm-perms'
 import {
   codexWindowMode,
@@ -104,21 +105,7 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 }
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
-  if (isDockerGeminiVm(vm)) {
-    const info = vm.open_agy
-    const authorized = info?.auth_state === 'authorized'
-    return {
-      kind: 'text',
-      reason: authorized ? 'unknown' : vmCredDead(vm) ? 'dead' : 'vacant',
-      title: authorized
-        ? info.models_discovered
-          ? '已发现 ' + info.models.length + ' 个模型'
-          : '待拉取模型'
-        : credentialStatus(vm).text,
-      detail: info?.runtime_ready ? 'Open AGY 已就绪' : 'Open AGY 未就绪',
-    }
-  }
-  const env = vm.gemini
+  const env = geminiQuotaEnvOf(vm)
   if (vm.siwc) {
     return {
       kind: 'text',
@@ -183,10 +170,25 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
       }
     }
   }
+  const windows = vmWindows(vm, now).map(quotaReading)
+  if (
+    isDockerGeminiVm(vm) &&
+    windows.every((item) => item.left == null)
+  ) {
+    const info = vm.open_agy
+    return {
+      kind: 'text',
+      reason: 'unknown',
+      title: info?.models_discovered
+        ? `已发现 ${info.models.length} 个模型`
+        : '待探测额度',
+      detail: info?.runtime_ready ? 'Open AGY 已就绪' : 'Open AGY 未就绪',
+    }
+  }
   return {
     kind: 'readings',
     weeklyOnly: codexWindowMode(vm) === 'weekly_only',
-    items: vmWindows(vm, now).map(quotaReading),
+    items: windows,
   }
 }
 

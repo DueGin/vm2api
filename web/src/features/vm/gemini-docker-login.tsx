@@ -11,6 +11,7 @@ import { importErrorMessage } from '@/lib/import-errors'
 import { loginAuthCode } from '@/lib/login-terminal'
 import { slotRawEmail } from '@/lib/vm-kind'
 import { credentialStatus } from '@/lib/vm-status'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -29,6 +30,10 @@ import {
 } from '@/features/import/gemini-account-import'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { Field } from './detail-section-primitives'
+import {
+  GeminiCreditsBadge,
+  GeminiQuotaOverviewPanel,
+} from './gemini-account-quota'
 import { prepareLoginTerminal } from './login-terminal-start'
 import { vmQueryOptions, vmsListQueryOptions } from './queries'
 import { useVmPerms, type VmPerms } from './vm-perms'
@@ -163,6 +168,7 @@ export function GeminiDockerLogin({
     useVmPerms(override)
   const root = '/api/panel/vms/' + encodeURIComponent(vm.id)
   const info = vm.open_agy
+  const now = useNow(60_000)
   const models = info?.models ?? []
   const [confirmClear, setConfirmClear] = useState(false)
   const [file, setFile] = useState<File | null>(null)
@@ -264,7 +270,17 @@ export function GeminiDockerLogin({
         </CardHeader>
         <CardContent className='divide-y pt-0'>
           <Field label='邮箱'>{slotRawEmail(vm) || '—'}</Field>
-          <Field label='套餐'>{slotGeminiPlanLabel(vm) || '—'}</Field>
+          <Field label='套餐'>
+            <span className='inline-flex flex-wrap items-center gap-1.5'>
+              <span>{slotGeminiPlanLabel(vm) || '—'}</span>
+              <GeminiCreditsBadge vm={vm} compact />
+            </span>
+          </Field>
+          {info?.project_id ? (
+            <Field label='Project ID'>
+              <span className='font-mono text-xs'>{info.project_id}</span>
+            </Field>
+          ) : null}
           <Field label='模型'>
             <span className='wrap-anywhere'>
               {models.join(' · ') ||
@@ -280,6 +296,11 @@ export function GeminiDockerLogin({
             </Field>
           ) : null}
         </CardContent>
+        {vm.has_token ? (
+          <CardContent className='border-t pt-3'>
+            <GeminiQuotaOverviewPanel vm={vm} now={now} />
+          </CardContent>
+        ) : null}
       </Card>
       {canManage ? (
         <ConfirmDialog

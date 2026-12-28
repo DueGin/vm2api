@@ -737,6 +737,8 @@ export type CredentialLifecycleAggregate = {
   last_used_at?: string | null
 }
 
+type GeminiAccount = NonNullable<GeminiEnvironment['account']>
+
 /** Docker 槽的 Open AGY 摘要。宿主机环境单独使用 Vm.gemini。 */
 export type VmOpenAgyInfo = {
   auth_state: 'unverified' | 'authorized' | 'reauth_required'
@@ -745,8 +747,23 @@ export type VmOpenAgyInfo = {
   principal_email: string | null
   project_id: string | null
   plan: string | null
+  plan_id?: string | null
+  credits?: GeminiAccount['credits'] | null
   models: string[]
   models_discovered: boolean
+  model_catalog?: GeminiAccount['model_catalog'] | null
+  quotas?: GeminiAccount['quotas'] | null
+  quota_groups?: GeminiAccount['quota_groups'] | null
+  usage_groups?: GeminiAccount['usage_groups'] | null
+  usage_source?: string | null
+  usage_probed_at?: string | null
+  data_at?: string | null
+  usage_probe_error?: {
+    code?: string | null
+    message?: string | null
+    at?: string | null
+  } | null
+  quota_status?: GeminiEnvironment['quota_status'] | null
   runtime_ready: boolean
   billing_ready: boolean
   kernel_backend: 'open_agy'

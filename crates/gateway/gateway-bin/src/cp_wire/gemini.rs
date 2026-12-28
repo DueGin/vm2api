@@ -54,6 +54,9 @@ pub struct GeminiPlane {
     pub shop: Option<Arc<vm2_crag::shop::ShopService>>,
     pub proxy_view: Arc<ServiceView>,
     pub loopback: Arc<InProcessGeminiLoopback>,
+    /// Leader periodic quota/account probe for Docker Open AGY slots.
+    pub docker_gemini: crate::cp_wire::gemini_docker::DockerGemini,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl GeminiPlane {
@@ -1867,6 +1870,19 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         _ => None,
     };
 
+    let docker_gemini = crate::cp_wire::gemini_docker::DockerGemini {
+        lifecycle: Arc::clone(&i.slots.lifecycle),
+        guest: Arc::new(crate::cp_wire::gemini_docker::DockerGuest {
+            docker: Arc::clone(&i.host.docker),
+            supervisor: Arc::clone(&i.host.supervisor),
+            env: i.host.env.clone(),
+        }),
+        project_root: i.project_root.clone(),
+        env: i.host.env.clone(),
+        on_resync: Arc::clone(&i.on_resync),
+        now_ms: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
+    };
+
     GeminiPlane {
         panel,
         host_client,
@@ -1879,6 +1895,8 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         shop,
         proxy_view,
         loopback,
+        docker_gemini,
+        routing: Arc::clone(&i.routing),
     }
 }
 
@@ -1895,7 +1913,8 @@ impl TargetResolver for DeferredTargets {
 }
 
 /// Register all 4 Leader-gated Gemini background jobs (`gemini_subscription_maintain`,
-/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`).
+/// `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`), plus the Docker Open AGY
+/// periodic quota probe.
 pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs_mock: bool) {
     let monitor = plane.panel.attach_usage_probe();
     vm2_gemini_admin::background::register(
@@ -1909,6 +1928,172 @@ pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs
             .map(|s| s as Arc<dyn vm2_gemini_admin::background::SubscriptionMaintenance>),
         monitor,
         crs_mock,
+    );
+    if !crs_mock {
+        register_docker_quota_probe(runner, plane);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DockerQuotaBackoff {
+    failures: u32,
+    until: i64,
+}
+
+/// A running, authorized, proxy-ready Docker Gemini slot that is not quota-unprobeable.
+fn is_docker_quota_probe_target(vm: &Value) -> bool {
+    if vm.get("status").and_then(Value::as_str) != Some("running") {
+        return false;
+    }
+    if vm.pointer("/open_agy/auth_state").and_then(Value::as_str) != Some("authorized") {
+        return false;
+    }
+    if vm2_schedcfg::gemini_docker::proxy_id(vm).is_none() {
+        return false;
+    }
+    if vm.get("proxy").and_then(Value::as_object).is_some_and(|proxy| {
+        proxy.get("enabled") == Some(&Value::Bool(false))
+            || proxy.get("status").and_then(Value::as_str) == Some("dead")
+            || proxy.get("ready") == Some(&Value::Bool(false))
+    }) {
+        return false;
+    }
+    if vm2_catalog::gemini_policy::quota_admission::is_gemini_quota_unprobeable(
+        vm.get("open_agy"),
+    ) {
+        return false;
+    }
+    true
+}
+
+fn record_timestamp_ms(vm: &Value, keys: &[&str]) -> i64 {
+    keys.iter()
+        .filter_map(|key| vm.pointer("/open_agy").and_then(|a| a.get(*key)))
+        .filter_map(Value::as_str)
+        .filter_map(vm2_core::jscompat_local::time::date_parse)
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| ms as i64)
+        .max()
+        .unwrap_or(0)
+}
+
+fn register_docker_quota_probe(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane) {
+    use futures_util::StreamExt as _;
+    const TICK: Duration = Duration::from_secs(10);
+    const INITIAL_DELAY: Duration = Duration::from_secs(15);
+    let docker = plane.docker_gemini.clone();
+    let routing = Arc::clone(&plane.routing);
+    let backoff: Arc<parking_lot::Mutex<HashMap<String, DockerQuotaBackoff>>> =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    runner.register(
+        vm2_jobs::JobSpec::leader("gemini_docker_quota_probe", TICK)
+            .initial_delay(INITIAL_DELAY)
+            .timeout(Duration::from_secs(600)),
+        vm2_jobs::job(move |ctx| {
+            let docker = docker.clone();
+            let routing = Arc::clone(&routing);
+            let backoff = Arc::clone(&backoff);
+            async move {
+                let raw = (routing)();
+                let policy = vm2_gemini_admin::usage_probe::ProbePolicy::from_routing(&raw);
+                if policy.interval_secs <= 0 {
+                    return Ok(vm2_jobs::JobOutcome::Skipped("disabled".into()));
+                }
+                let interval_ms = policy.interval_secs.saturating_mul(1000);
+                let now = vm2_jscompat::time::now_millis() as i64;
+                let vms_dir = docker.lifecycle.deps.store.vms_dir();
+                let records = vm2_slot::vm_file::scan_vm_records(&vms_dir).0;
+                let mut due: Vec<String> = Vec::new();
+                for (stem, record) in records {
+                    let vm = vm2_slot::json_bridge::to_serde(
+                        &vm2_slot::jscompat_local::json::JsValue::Object(record),
+                    );
+                    if !vm2_schedcfg::gemini_docker::is_docker_gemini_slot(&vm)
+                        || !is_docker_quota_probe_target(&vm)
+                    {
+                        continue;
+                    }
+                    let id = vm
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(stem.as_str())
+                        .to_owned();
+                    if backoff
+                        .lock()
+                        .get(&id)
+                        .is_some_and(|b| now < b.until)
+                    {
+                        continue;
+                    }
+                    let last = record_timestamp_ms(
+                        &vm,
+                        &["usage_probed_at", "data_at", "last_checked_at"],
+                    );
+                    let error_at = vm
+                        .pointer("/open_agy/usage_probe_error/at")
+                        .and_then(Value::as_str)
+                        .and_then(vm2_core::jscompat_local::time::date_parse)
+                        .filter(|ms| ms.is_finite() && *ms > 0.0)
+                        .map(|ms| ms as i64)
+                        .unwrap_or(0);
+                    let last = last.max(error_at);
+                    if last > 0 && now.saturating_sub(last) < interval_ms {
+                        continue;
+                    }
+                    due.push(id);
+                }
+                if due.is_empty() || ctx.should_stop() {
+                    return Ok(vm2_jobs::JobOutcome::Skipped("not_due".into()));
+                }
+                // Bound concurrency to the routing `usage_probe_concurrency` (1..=8).
+                let concurrency = policy.concurrency.clamp(1, 8);
+                let results: Vec<(String, bool)> = futures_util::stream::iter(due.into_iter().map(
+                    |id| {
+                        let docker = docker.clone();
+                        async move {
+                            let failed = match docker.probe_quota(&id).await {
+                                Ok(acct) => acct
+                                    .vm
+                                    .pointer("/open_agy/usage_probe_error")
+                                    .is_some_and(|v| !v.is_null()),
+                                Err(_) => true,
+                            };
+                            (id, failed)
+                        }
+                    },
+                ))
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+                let after = vm2_jscompat::time::now_millis() as i64;
+                let mut guard = backoff.lock();
+                for (id, failed) in results {
+                    if failed {
+                        let failures = guard
+                            .get(&id)
+                            .map(|b| b.failures.saturating_add(1))
+                            .unwrap_or(1)
+                            .min(8);
+                        let factor = 1i64 << (failures - 1).min(5);
+                        let delay = interval_ms
+                            .saturating_mul(factor)
+                            .clamp(interval_ms, 30 * 60_000);
+                        guard.insert(
+                            id,
+                            DockerQuotaBackoff {
+                                failures,
+                                until: after.saturating_add(delay),
+                            },
+                        );
+                    } else {
+                        guard.remove(&id);
+                    }
+                }
+                Ok(vm2_jobs::JobOutcome::Done)
+            }
+        }),
     );
 }
 

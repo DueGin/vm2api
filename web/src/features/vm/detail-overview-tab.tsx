@@ -27,6 +27,7 @@ import { VmStatusBoard } from '@/features/vm/detail-status-board'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
+import { GeminiQuotaOverviewPanel } from './gemini-account-quota'
 import { RuntimeChip } from './runtime-chip'
 
 type VmOverviewTabProps = {
@@ -151,6 +152,16 @@ export function VmOverviewTab(props: VmOverviewTabProps) {
             </Field>
           </CardContent>
         </Card>
+        {vm.has_token ? (
+          <Card>
+            <CardHeader className='pb-2'>
+              <CardTitle className='text-sm'>额度窗口与模型余量</CardTitle>
+            </CardHeader>
+            <CardContent className='pt-0'>
+              <GeminiQuotaOverviewPanel vm={vm} now={board.now} />
+            </CardContent>
+          </Card>
+        ) : null}
         <VmCostByModel rows={costByModel} />
       </TabsContent>
     )

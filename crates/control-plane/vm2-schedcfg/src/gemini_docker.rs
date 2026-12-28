@@ -175,6 +175,10 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         prop(v, "email"),
     ]));
     let plan = nonempty(prop(agy, "plan"));
+    let array_field = |key: &str| match prop(agy, key) {
+        Some(Value::Array(items)) => Value::Array(items.clone()),
+        _ => Value::Array(Vec::new()),
+    };
     let models: Vec<Value> = match prop(agy, "models") {
         Some(Value::Array(models)) => models
             .iter()
@@ -191,6 +195,23 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         prop(v, "schedule_level_manual"),
         path(v, &["policy", "priority"]),
     ]);
+    let account = json!({
+        "state": if authorized { "ok" } else { "error" },
+        "email": email,
+        "principal_email": nonempty(prop(agy, "principal_email")),
+        "project_id": nonempty(prop(agy, "project_id")),
+        "plan": plan,
+        "plan_id": nonempty(prop(agy, "plan_id")),
+        "credits": array_field("credits"),
+        "model_catalog": array_field("model_catalog"),
+        "quotas": array_field("quotas"),
+        "quota_groups": array_field("quota_groups"),
+        "usage_groups": array_field("usage_groups"),
+        "usage_source": nonempty(prop(agy, "usage_source")),
+        "usage_probed_at": nonempty(prop(agy, "usage_probed_at")),
+        "data_at": nonempty(prop(agy, "data_at")),
+        "checked_at": nonempty(prop(agy, "last_checked_at")),
+    });
     let mut env = json!({
         "id": id,
         "name": nonempty(prop(v, "name")),
@@ -235,14 +256,7 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         "crag_license": { "valid": true, "status": "open_agy", "seat_required": false },
         "payload_mode": "open_agy",
         "docker_slot": true,
-        "account": {
-            "state": if authorized { "ok" } else { "error" },
-            "email": email,
-            "principal_email": nonempty(prop(agy, "principal_email")),
-            "project_id": nonempty(prop(agy, "project_id")),
-            "plan": plan,
-            "quotas": [],
-        },
+        "account": account,
     });
     if let Some(weight) = path(v, &["policy", "weight"]).filter(|w| !w.is_null()) {
         env["weight"] = weight.clone();
@@ -446,5 +460,98 @@ mod tests {
         assert_eq!(envs.len(), 2);
         assert_eq!(envs[0]["id"], "host-1");
         assert_eq!(envs[1]["docker_slot"], true);
+    }
+
+    #[test]
+    fn docker_slot_account_propagates_quotas_catalog_and_usage() {
+        let now = vm2_core::jscompat_local::time::date_parse("2026-12-29T00:00:00Z").unwrap();
+        let mut vm = slot();
+        vm["open_agy"] = json!({
+            "auth_state": "authorized",
+            "email": "a@example.org",
+            "plan": "Google AI Ultra",
+            "plan_id": "g1-ultra-tier",
+            "project_id": "proj-1",
+            "credits": [{"type": "PRO", "amount": "2500"}],
+            "models": ["gemini-3-pro", "gemini-3.1-flash-image", "claude-sonnet-4-6"],
+            "models_discovered": true,
+            "model_catalog": [
+                {"id": "gemini-3-pro", "provider": "google", "quota_group": "gemini"},
+                {"id": "gemini-3.1-flash-image", "provider": "google", "quota_group": "gemini"},
+                {"id": "claude-sonnet-4-6", "provider": "anthropic", "quota_group": "3p"}
+            ],
+            "quotas": [
+                {"model": "gemini-3-pro", "remaining_fraction": 0.6, "reset_at": "2030-01-01T00:00:00Z"},
+                {"model": "claude-sonnet-4-6", "remaining_fraction": 0.2, "reset_at": "2030-01-01T00:00:00Z"}
+            ],
+            "quota_groups": [{
+                "name": "Gemini",
+                "windows": [
+                    {"id": "gemini-5h", "period": "5h", "remaining_fraction": 0.8,
+                     "reset_at": "2030-01-01T00:00:00Z"},
+                    {"id": "gemini-weekly", "period": "weekly", "remaining_fraction": 0.9,
+                     "reset_at": "2030-01-02T00:00:00Z"}
+                ]
+            }],
+            "usage_groups": [{
+                "name": "Gemini",
+                "buckets": [{"id": "gemini-5h", "period": "5h", "remaining_fraction": 0.8,
+                             "reset_at": "2030-01-01T00:00:00Z"}]
+            }],
+            "usage_source": "agy_usage",
+            "usage_probed_at": "2026-12-29T00:00:00Z",
+            "data_at": "2026-12-29T00:00:00Z",
+            "last_checked_at": "2026-12-29T00:00:00Z",
+            "refresh_token": "secret-rt"
+        });
+        let env = docker_gemini_env(&vm, UP).unwrap();
+        let account = &env["account"];
+        assert_eq!(account["plan_id"], "g1-ultra-tier");
+        assert_eq!(account["credits"], json!([{"type": "PRO", "amount": "2500"}]));
+        assert_eq!(
+            account["model_catalog"][1],
+            json!({"id": "gemini-3.1-flash-image", "provider": "google", "quota_group": "gemini"})
+        );
+        assert_eq!(account["quotas"].as_array().unwrap().len(), 2);
+        assert_eq!(account["quotas"][0]["model"], "gemini-3-pro");
+        assert_eq!(account["quota_groups"][0]["windows"][0]["id"], "gemini-5h");
+        assert_eq!(account["usage_groups"][0]["name"], "Gemini");
+        assert_eq!(account["usage_source"], "agy_usage");
+        assert_eq!(account["usage_probed_at"], "2026-12-29T00:00:00Z");
+        assert_eq!(account["data_at"], "2026-12-29T00:00:00Z");
+        assert_eq!(account["checked_at"], "2026-12-29T00:00:00Z");
+        assert!(!env.to_string().contains("secret-"));
+        assert!(env["models"].as_array().unwrap().iter().any(|m| m == "gemini-3.1-flash-image"));
+
+        // Scheduler telemetry sees the shared 5h/7d utilization and per-group quotas.
+        let input = TopologyInput {
+            gemini_envs: vec![env],
+            now_ms: now,
+            ..Default::default()
+        };
+        let live_ctx = crate::telemetry::LiveCtx::default();
+        let slot_live = |_: &Value| crate::telemetry::SlotLive::default();
+        let gem_ext = |_: &str, _: &str| 0.0;
+        let batch = crate::telemetry::build_telemetry_batch(
+            &input,
+            &crate::telemetry::BatchLive {
+                ipv6_enabled: false,
+                proxy_pool: None,
+                ctx: &live_ctx,
+                omit_codex_dynamic: true,
+                slot_live: &slot_live,
+                gemini_external: &gem_ext,
+            },
+        );
+        let update = batch
+            .iter()
+            .find(|u| u["node_key"] == json!("gemini_env:vm-7"))
+            .expect("gemini telemetry update");
+        let u5 = update["quota_util_5h_pct"].as_f64().expect("5h util pct");
+        assert!((u5 - 20.0).abs() < 1e-6, "{u5}");
+        let u7 = update["quota_util_7d_pct"].as_f64().expect("7d util pct");
+        assert!((u7 - 10.0).abs() < 1e-6, "{u7}");
+        assert!(update["model_group_quotas"].is_object());
+        assert!(!update["model_group_quotas"].as_object().unwrap().is_empty());
     }
 }

@@ -1,11 +1,20 @@
 import { lazy, Suspense } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
+import { RefreshCw } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
 import { expiresAtToMs } from '@/lib/fable-status'
-import { isCodexVm } from '@/lib/vm-kind'
+import { importErrorMessage } from '@/lib/import-errors'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
+import { Button } from '@/components/ui/button'
 import { usePanelCapabilities } from '@/features/auth/capabilities'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { CompactResetActions } from '@/features/vm/claude-reset-compact'
 import { OpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
 
 // Gemini 的查询按钮只在页面上有 Gemini 槽位时下载；占位与按钮同高，不跳动。
@@ -85,6 +94,48 @@ export function ClaudeQuotaObservations({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
+function DockerGeminiQuotaActions({ vm }: { vm: Vm }) {
+  const qc = useQueryClient()
+  const { geminiCredential } = useVmPerms()
+  const refresh = useMutation({
+    meta: { vmWrite: true },
+    mutationFn: () =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/gemini/refresh`, {
+        method: 'POST',
+        body: '{}',
+      }),
+    onSuccess: async () => {
+      toast.success('已刷新额度与模型')
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+      ])
+    },
+    onError: (err: Error) => toast.error(importErrorMessage(err)),
+  })
+  if (!geminiCredential || !vm.has_token) return null
+  return (
+    <Button
+      type='button'
+      size='sm'
+      variant='outline'
+      className='h-6 gap-1 px-2 text-xs'
+      disabled={refresh.isPending}
+      onClick={(e) => {
+        e.stopPropagation()
+        refresh.mutate()
+      }}
+    >
+      <RefreshCw
+        className={`size-3 ${refresh.isPending ? 'animate-spin' : ''}`}
+        aria-hidden
+      />
+      刷新额度与模型
+    </Button>
+  )
+}
+
 /** GPT 槽：刷新额度和积分 / 使用重置券；Claude 完整 OAuth：原生限额查询 / 重置；Gemini：刷新数据 / 拉取模型。 */
 export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
   if (usePanelCapabilities().readOnly) return null
@@ -95,6 +146,7 @@ export function VmQuotaActions({ vm, now }: { vm: Vm; now: number }) {
       </Suspense>
     )
   }
+  if (isDockerGeminiVm(vm)) return <DockerGeminiQuotaActions vm={vm} />
   if (vm.siwc) return null
   if (isCodexVm(vm)) return <OpenaiQuotaActions vm={vm} compact now={now} />
   return (

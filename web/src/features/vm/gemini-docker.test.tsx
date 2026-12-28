@@ -20,6 +20,10 @@ import {
 } from './create-vm-form'
 import { slotKernel } from './dataplane-contract'
 import { VmTestPanel } from './detail-test-tab'
+import {
+  GeminiFamilyMiniStrip,
+  GeminiQuotaOverviewPanel,
+} from './gemini-account-quota'
 import { GeminiDockerLogin } from './gemini-docker-login'
 import { geminiSlot } from './gemini-slot'
 import { normalizeVmConfig } from './machine-spec'
@@ -112,7 +116,13 @@ describe('Docker Open AGY slots', () => {
     expect(slotKernel(docker).label).toBe('Open AGY')
     expect(credEndpointOf(docker)).toBe('oauth')
     expect(supportsOfficialCc(docker)).toBe(false)
-    expect(vmWindows(docker, Date.now())).toEqual([])
+    expect(vmWindows(docker, Date.now()).map((w) => w.key)).toEqual([
+      '5h',
+      '7d',
+    ])
+    expect(vmWindows(docker, Date.now()).every((w) => w.pct === null)).toBe(
+      true
+    )
     expect(slotQuota(docker, Date.now())).toMatchObject({
       kind: 'text',
       title: '已发现 2 个模型',
@@ -313,5 +323,125 @@ describe('Docker Open AGY slots', () => {
       label: 'CRAGGemini',
       title: '内核：CRAGGemini 0.1.0',
     })
+  })
+
+  it('surfaces 5h/7d windows and Claude, Gemini and Banana family quotas on Docker Open AGY slots', () => {
+    const now = Date.parse('2026-12-29T00:00:00Z')
+    const reset5h = '2026-12-29T04:00:00Z'
+    const reset7d = '2027-01-04T00:00:00Z'
+    const quotedDocker: Vm = {
+      ...docker,
+      open_agy: {
+        ...info,
+        project_id: 'proj-docker-123',
+        plan: 'Google AI Pro',
+        credits: [{ type: 'GOOGLE_ONE_AI', amount: '1200' }],
+        models: [
+          'gemini-4-neon',
+          'claude-sonnet-4-6',
+          'gemini-3.1-flash-image',
+        ],
+        quotas: [
+          {
+            model: 'gemini-4-neon',
+            remaining_fraction: 0.85,
+            reset_at: reset5h,
+          },
+          {
+            model: 'claude-sonnet-4-6',
+            remaining_fraction: 0.6,
+            reset_at: reset5h,
+          },
+          {
+            model: 'gemini-3.1-flash-image',
+            remaining_fraction: 0.4,
+            reset_at: reset7d,
+          },
+        ],
+        quota_groups: [
+          {
+            name: 'Gemini',
+            windows: [
+              {
+                id: 'gemini-5h',
+                period: '5h',
+                remaining_fraction: 0.85,
+                reset_at: reset5h,
+              },
+              {
+                id: 'gemini-weekly',
+                period: 'weekly',
+                remaining_fraction: 0.92,
+                reset_at: reset7d,
+              },
+            ],
+          },
+          {
+            name: 'Claude / 3P',
+            windows: [
+              {
+                id: '3p-5h',
+                period: '5h',
+                remaining_fraction: 0.6,
+                reset_at: reset5h,
+              },
+              {
+                id: '3p-weekly',
+                period: 'weekly',
+                remaining_fraction: 0.75,
+                reset_at: reset7d,
+              },
+            ],
+          },
+        ],
+        quota_status: {
+          state: 'available',
+          probe_supported: true,
+          model_count: 3,
+          available_count: 3,
+          exhausted_models: [],
+          unknown_count: 0,
+          reset_at: null,
+          checked_at: '2026-12-28T23:55:00Z',
+          snapshot_state: 'fresh',
+        },
+      },
+    }
+
+    const windows = vmWindows(quotedDocker, now)
+    expect(windows.map((w) => w.key)).toEqual(['5h', '7d'])
+    expect(windows[0].pct).toBeCloseTo(15, 5)
+    expect(windows[1].pct).toBeCloseTo(8, 5)
+
+    const quota = slotQuota(quotedDocker, now)
+    expect(quota.kind).toBe('readings')
+    if (quota.kind === 'readings') {
+      expect(quota.items.map((i) => [i.key, Math.round(i.left ?? -1)])).toEqual(
+        [
+          ['claude', 60],
+          ['gemini', 85],
+          ['banana', 40],
+        ]
+      )
+    }
+
+    const strip = renderToStaticMarkup(
+      <GeminiFamilyMiniStrip vm={quotedDocker} now={now} />
+    )
+    expect(strip).toContain('60%')
+    expect(strip).toContain('85%')
+    expect(strip).toContain('40%')
+
+    const overview = renderToStaticMarkup(
+      <GeminiQuotaOverviewPanel vm={quotedDocker} now={now} />
+    )
+    expect(overview).toContain('5H 窗口剩余')
+    expect(overview).toContain('7D 窗口剩余')
+    expect(overview).toContain('85%')
+    expect(overview).toContain('92%')
+    expect(overview).toContain('Claude')
+    expect(overview).toContain('Gemini')
+    expect(overview).toContain('Banana')
+    expect(overview).toContain('proj-docker-123')
   })
 })

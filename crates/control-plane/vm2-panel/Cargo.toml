@@ -42,6 +42,7 @@ tracing.workspace = true
 url.workspace = true
 # P4: usage_logs / statistics / billing reads and the dashboard aggregator job.
 vm2-core.workspace = true
+vm2-catalog.workspace = true
 vm2-jobs.workspace = true
 # P3+: business handlers read/write through the shared store (Node-identical SQL).
 vm2-store.workspace = true

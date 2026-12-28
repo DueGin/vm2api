@@ -4487,6 +4487,7 @@ dependencies = [
  "tracing",
  "url",
  "vm2-admission",
+ "vm2-catalog",
  "vm2-cluster",
  "vm2-core",
  "vm2-crag",
