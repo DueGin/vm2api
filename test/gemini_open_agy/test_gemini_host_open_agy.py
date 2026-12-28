@@ -783,6 +783,33 @@ class OAuthReadbackTests(unittest.TestCase):
                 self.assertFalse(account._write_token(profile, new, name=account.TOKEN_NAME))
             self.assertEqual(json.loads(path.read_text()), old)
 
+    def test_verified_open_agy_binary_caches_by_stat_and_invalidates_on_tamper(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "agy"
+            binary.write_bytes(b"#!/bin/sh\necho 1.6.0\n")
+            binary.chmod(0o755)
+
+            host._OPEN_AGY_BINARY_CACHE.clear()
+            first = host._verified_open_agy_binary(binary)
+            self.assertIsNotNone(first)
+
+            # Second call on unchanged file must hit stat cache without re-reading the file.
+            with patch.object(host.os, "fdopen", side_effect=AssertionError("should hit stat cache")):
+                second = host._verified_open_agy_binary(binary)
+            self.assertEqual(second, first)
+
+            # Loose permissions immediately fail closed even though inode/size match.
+            binary.chmod(0o775)
+            self.assertIsNone(host._verified_open_agy_binary(binary))
+
+            # Replacing with a symlink immediately fails closed.
+            binary.unlink()
+            other = Path(temp) / "real"
+            other.write_bytes(b"#!/bin/sh\necho 1.6.0\n")
+            other.chmod(0o755)
+            binary.symlink_to(other)
+            self.assertIsNone(host._verified_open_agy_binary(binary))
+
 
 if __name__ == "__main__":
     unittest.main()

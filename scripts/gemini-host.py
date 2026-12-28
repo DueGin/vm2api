@@ -1347,26 +1347,54 @@ def derive_open_agy_fingerprint(seed, env_id):
     }
 
 
+_OPEN_AGY_BINARY_CACHE_LOCK = threading.Lock()
+_OPEN_AGY_BINARY_CACHE = {}
+
+
 def _verified_open_agy_binary(path):
     try:
         target = Path(path)
         if not target.is_absolute():
             return None
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_mode & 0o022
-            or not info.st_mode & 0o111
-            or (os.geteuid() == 0 and info.st_uid != 0)
-        ):
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o022
+                or not info.st_mode & 0o111
+                or (os.geteuid() == 0 and info.st_uid != 0)
+            ):
+                os.close(fd)
+                return None
+            stat_key = (
+                str(target),
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_ctime_ns,
+                info.st_mtime_ns,
+                info.st_mode,
+                info.st_uid,
+            )
+            with _OPEN_AGY_BINARY_CACHE_LOCK:
+                cached = _OPEN_AGY_BINARY_CACHE.get(stat_key)
+            if cached is not None:
+                os.close(fd)
+                return cached
+        except BaseException:
             os.close(fd)
-            return None
+            raise
         digest = hashlib.sha256()
         with os.fdopen(fd, "rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
-        return digest.hexdigest()
+        result = digest.hexdigest()
+        with _OPEN_AGY_BINARY_CACHE_LOCK:
+            if len(_OPEN_AGY_BINARY_CACHE) >= 16:
+                _OPEN_AGY_BINARY_CACHE.clear()
+            _OPEN_AGY_BINARY_CACHE[stat_key] = result
+        return result
     except (OSError, ValueError, TypeError):
         return None
 
@@ -9171,7 +9199,10 @@ class Host:
                 self.payload_issue = "gemini_payload_invalid"
                 raise Failure(503, self.payload_issue)
             if pinned is None:
-                print(f"WARNING: open_agy uses unpinned official agy version {version or 'unknown'}", file=sys.stderr)
+                warn_key = (version or "unknown", agy_digest)
+                if getattr(self, "_open_agy_unpinned_warned", None) != warn_key:
+                    self._open_agy_unpinned_warned = warn_key
+                    print(f"WARNING: open_agy uses unpinned official agy version {version or 'unknown'}", file=sys.stderr)
             self.open_agy_sha256 = kernel_digest
             self.open_agy_agy_sha256 = agy_digest
             self.payload_state = "installed"
