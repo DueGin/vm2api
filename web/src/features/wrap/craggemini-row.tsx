@@ -788,7 +788,9 @@ export function CragGeminiKernelRow({
               </Link>
             </Button>
             <Button className='h-11' asChild>
-              <Link to='/import'>管理 Google 环境</Link>
+              <Link to='/import' search={{ tab: 'gemini' }}>
+                管理 Google 环境
+              </Link>
             </Button>
           </>
         ) : (
