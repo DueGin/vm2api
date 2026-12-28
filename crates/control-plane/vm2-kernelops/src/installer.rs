@@ -283,7 +283,14 @@ impl vm2_panel::p8::wiring::KernelInstaller for SlotKernelInstaller {
                 let Some(vm) = lc.read_record(&vm_id).map(|r| to_serde(&JsValue::Object(r))) else {
                     return (404, json!({ "ok": false, "error": { "message": "vm not found" } }));
                 };
-                if vm2_slot::kind::is_codex_vm(&from_serde(&vm)) {
+                let js = from_serde(&vm);
+                if vm2_slot::kind::is_gemini_vm(&js) {
+                    return (
+                        409,
+                        json!({ "ok": false, "error": { "code": "open_agy_kernel_only", "message": "Gemini 槽只使用 Open AGY kernel" } }),
+                    );
+                }
+                if vm2_slot::kind::is_codex_vm(&js) {
                     return (
                         409,
                         json!({ "ok": false, "error": { "code": "codex_kernel_only", "message": "Codex 槽只使用控制面 Codex kernel" } }),

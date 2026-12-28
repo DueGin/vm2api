@@ -282,7 +282,8 @@ impl SpecReloadCoordinator {
                 let is_crag = vm.dataplane.eq_ignore_ascii_case("crag")
                     || vm.crag_kernel_version.is_some()
                     || vm.kernel_socket.is_some();
-                if !is_crag {
+                // An Open AGY kernel has no Claude spec to reload.
+                if !is_crag || vm.is_docker_gemini_slot {
                     continue;
                 }
                 crag_slots.attempted += 1;
@@ -697,6 +698,8 @@ const HANDOVER_LOAD_MAX_AGE_MS: u64 = 15_000;
 const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 const DEFAULT_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 10_000;
 const MIN_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 500;
+/// A kernel health answer older than this no longer describes a Docker Gemini slot.
+const DOCKER_GEMINI_HEALTH_MAX_AGE_MS: f64 = 60_000.0;
 /// Cap max `/list` timeout at 15s (combined with freshness reuse + 5s promotion budget,
 /// concurrent background tick + `SIGUSR2` promotion always finishes well inside `bg-deploy.sh`'s
 /// 40s activation window).
@@ -805,7 +808,10 @@ struct LastTopologyBuild {
 }
 
 struct DiskTopologyScan {
+    /// Every record except Docker Gemini slots.
     raw_vms: Vec<Value>,
+    /// Docker Gemini slots, and whether each one's `kernel.sock` exists.
+    docker_gemini: Vec<(Value, bool)>,
     raw_by_id: HashMap<String, Value>,
     records_fingerprint: u64,
     worker_files: HashMap<String, (vm2_schedcfg::gate::WorkerProxy, String)>,
@@ -814,10 +820,10 @@ struct DiskTopologyScan {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct GeminiHostListView {
-    environments: Vec<Value>,
-    payload_mode_subscription: bool,
-    oauth_runtime_issue: bool,
+pub(crate) struct GeminiHostListView {
+    pub(crate) environments: Vec<Value>,
+    pub(crate) payload_mode_subscription: bool,
+    pub(crate) oauth_runtime_issue: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1195,7 +1201,7 @@ impl TopologyDataPort for StoreTopologyDataPort {
 }
 
 #[cfg(any(unix, test))]
-fn parse_gemini_host_list(body: &[u8]) -> Result<GeminiHostListView, &'static str> {
+pub(crate) fn parse_gemini_host_list(body: &[u8]) -> Result<GeminiHostListView, &'static str> {
     let mut parsed: Value = serde_json::from_slice(body).map_err(|_| "json_parse")?;
     if parsed.get("ok") == Some(&Value::Bool(false)) {
         return Err("host_error");
@@ -1269,6 +1275,18 @@ struct GatheredTopology {
     codex_runtime_read: crate::codex_cooldown_revalidation::RuntimeRows,
 }
 
+impl GatheredTopology {
+    /// Node keys of the Docker Gemini slots, which do not depend on the Gemini host.
+    fn docker_gemini_keys(&self) -> HashSet<CompactString> {
+        self.input
+            .gemini_envs
+            .iter()
+            .filter(|env| vm2_schedcfg::gemini_docker::is_docker_env(env))
+            .filter_map(|env| Some(CompactString::from(format!("gemini_env:{}", env["id"].as_str()?))))
+            .collect()
+    }
+}
+
 fn current_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1304,6 +1322,7 @@ fn scan_disk_topology(
 
     let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
     let mut raw_vms = Vec::with_capacity(entries.len());
+    let mut docker_gemini = Vec::new();
     let mut raw_by_id = HashMap::with_capacity(entries.len());
     let mut worker_files = HashMap::with_capacity(entries.len());
     let mut slot_account_uuids = HashMap::with_capacity(entries.len());
@@ -1336,6 +1355,19 @@ fn scan_disk_topology(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if vm2_schedcfg::gemini_docker::is_docker_gemini_slot(&doc) {
+                let socket = doc
+                    .pointer("/runtime/kernel_socket")
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.trim().is_empty())
+                    .map_or_else(
+                        || project_root.join("vms").join(id).join("run/kernel.sock"),
+                        PathBuf::from,
+                    );
+                raw_by_id.insert(id.to_owned(), doc.clone());
+                docker_gemini.push((doc, socket.exists()));
+                continue;
+            }
             worker_files.insert(id.to_owned(), read_worker_files(&project_str, id, run_root));
             let home = project_root.join("vms").join(id).join("cli-home");
             if let Some(uuid) =
@@ -1355,6 +1387,7 @@ fn scan_disk_topology(
     let external_in_flight = read_handover_external_load(data_dir, now_ms);
     DiskTopologyScan {
         raw_vms,
+        docker_gemini,
         raw_by_id,
         records_fingerprint: fp,
         worker_files,
@@ -1626,10 +1659,17 @@ fn restrict_gemini_pool(pool: &mut PoolConfig, old: &PoolConfig) -> bool {
 
 /// Compare against what admission could actually see, not the raw PG build used
 /// for drift detection. Each failed refresh starts from the last restricted graph.
-fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) {
+///
+/// `docker` slots are described by their own records, which stay authoritative while the Gemini
+/// host is away.
+fn restrict_stale_gemini(
+    snap: &mut ConfigSnapshot,
+    previous: &IndexedSnapshot,
+    docker: &HashSet<CompactString>,
+) {
     let mut retained = HashSet::new();
     for node in &mut snap.nodes {
-        if node.node_type != NodeType::GeminiEnv {
+        if node.node_type != NodeType::GeminiEnv || docker.contains(&node.node_key) {
             continue;
         }
         let Some(old) = previous.get_node(&node.node_key) else {
@@ -1673,7 +1713,7 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
         let has_gemini = pool
             .members
             .iter()
-            .any(|m| m.node_type == NodeType::GeminiEnv);
+            .any(|m| m.node_type == NodeType::GeminiEnv && !docker.contains(&m.node_key));
         if !has_gemini {
             continue;
         }
@@ -1688,6 +1728,7 @@ fn restrict_stale_gemini(snap: &mut ConfigSnapshot, previous: &IndexedSnapshot) 
             .collect();
         pool.members.retain(|member| {
             member.node_type != NodeType::GeminiEnv
+                || docker.contains(&member.node_key)
                 || (member.enabled
                     && retained.contains(&member.node_key)
                     && old_members.get(&member.node_key) == Some(&member.member_role))
@@ -1893,6 +1934,7 @@ impl RustTopologyController {
 
         let disk = disk_res.unwrap_or(DiskTopologyScan {
             raw_vms: Vec::new(),
+            docker_gemini: Vec::new(),
             raw_by_id: HashMap::new(),
             records_fingerprint: 0,
             worker_files: HashMap::new(),
@@ -2066,6 +2108,32 @@ impl RustTopologyController {
                 true
             });
         }
+        // Docker slots need no Gemini host: their records are read from disk on every gather.
+        let live = self.inner.live_sources.get();
+        let docker_envs = disk
+            .docker_gemini
+            .iter()
+            .filter_map(|(vm, socket_exists)| {
+                let proxy_ready = vm2_schedcfg::gemini_docker::proxy_id(vm)
+                    .is_some_and(|id| is_proxy_usable_for_gemini(id, &proxy_rows, ipv6_enabled));
+                let health = live
+                    .zip(vm.get("id").and_then(Value::as_str))
+                    .and_then(|(live, id)| live.health.get(id))
+                    .filter(|h| now_f64 - h.at_ms <= DOCKER_GEMINI_HEALTH_MAX_AGE_MS);
+                vm2_schedcfg::gemini_docker::docker_gemini_env(
+                    vm,
+                    vm2_schedcfg::gemini_docker::DockerFacts {
+                        proxy_ready,
+                        socket_exists: *socket_exists,
+                        health: health.as_ref().map(|h| &h.value),
+                        memory_pressure: live
+                            .is_some_and(|live| live.host_memory_critical_for_value(vm)),
+                        now_ms: now_f64,
+                    },
+                )
+            })
+            .collect();
+        vm2_schedcfg::gemini_docker::merge_docker_envs(&mut gemini_envs, docker_envs);
 
         let vms = vm2_schedcfg::list_vms(&disk.raw_vms, &routing, now_f64);
         let codex_daily_image_gate_enabled = vm2_schedcfg::pools::codex_quota(&routing)
@@ -2225,7 +2293,10 @@ impl RustTopologyController {
             let view = scope_account_from_vm(Some(&to_js(&slot)), None)?;
             Some((format!("{kind}:{id}"), Arc::new(from_js(&view))))
         });
-        let envs = gathered.input.gemini_envs.iter().filter_map(|env| {
+        // A Docker slot is already among the slots, with the same `gemini_env:` key.
+        let host_envs = gathered.input.gemini_envs.iter();
+        let host_envs = host_envs.filter(|env| !vm2_schedcfg::gemini_docker::is_docker_env(env));
+        let envs = host_envs.filter_map(|env| {
             let id = env.get("id")?.as_str()?;
             let view = scope_account_from_gemini_env(&to_js(env))?;
             Some((format!("gemini_env:{id}"), Arc::new(from_js(&view))))
@@ -2377,6 +2448,7 @@ impl RustTopologyController {
             gemini_external: &gemini_external,
         };
         let batch = vm2_schedcfg::telemetry::build_telemetry_batch(&gathered.input, &batch_live);
+        let docker_gemini = gathered.docker_gemini_keys();
         // Serialize through engine publication so a newer plugin push cannot be overwritten
         // between selecting this diff and applying it. No I/O under the lock.
         let mut pushed = self.inner.pushed.lock();
@@ -2389,7 +2461,8 @@ impl RustTopologyController {
                 // or authoritative model table. Handover load is read separately.
                 Ok(update)
                     if gathered.gemini_retry.is_some()
-                        && update.node_key.starts_with("gemini_env:") =>
+                        && update.node_key.starts_with("gemini_env:")
+                        && !docker_gemini.contains(&update.node_key) =>
                 {
                     nodes.push(NodeTelemetryUpdate {
                         node_key: update.node_key,
@@ -2503,7 +2576,7 @@ impl RustTopologyController {
         };
         snap.gemini_inventory_unavailable = gathered.gemini_inventory_unavailable;
         if gathered.gemini_retry.is_some() {
-            restrict_stale_gemini(&mut snap, &previous);
+            restrict_stale_gemini(&mut snap, &previous, &gathered.docker_gemini_keys());
         }
         let node_count = snap.nodes.len();
         let pool_count = snap.pools.len();

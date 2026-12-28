@@ -844,6 +844,8 @@ fn family_limits(
 ) -> (Option<f64>, Option<f64>, f64, Option<f64>, Option<f64>) {
     let vendor = if super::summary::is_codex_vm_val(v) {
         "openai"
+    } else if super::gemini::is_gemini_vm_val(v) {
+        "google"
     } else {
         "anthropic"
     };
@@ -1591,6 +1593,7 @@ pub fn enrich_vm_with(
     }
     let vid = string(v.get("id"));
     let is_codex = super::summary::is_codex_vm_val(&v);
+    let is_gemini = super::gemini::is_gemini_vm_val(&v);
     let mut open_ai_global =
         super::summary::normalize_openai_quota_policy(path(Some(routing), &["codex", "quota"]));
     open_ai_global["max_concurrency"] = vm2_core::routing::capacity::row(
@@ -1610,9 +1613,13 @@ pub fn enrich_vm_with(
     let acc = i
         .account_index
         .get_or_init(|| AccountIndex::new(accs))
-        .find(accs, &v);
+        .find(accs, &v)
+        // The account table holds Claude accounts.
+        .filter(|_| !is_gemini);
     let limits = vm2_core::routing::capacity::Capacity::resolve(routing, raw_v, acc, is_codex);
-    limits.project(&mut v, is_codex);
+    if !is_gemini {
+        limits.project(&mut v, is_codex);
+    }
     let runtime = find_runtime(i, &v, acc, now);
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
@@ -1636,7 +1643,13 @@ pub fn enrich_vm_with(
     );
     let q = quota_from_account(Some(&Value::Object(acc_for_q)), Some(&vm_quota_config), now);
     let fable_pool = fable_pool_fields(acc, rt, &i.pool, routing, &v, now);
-    let expected_node_type = if is_codex { "codex_vm" } else { "claude_vm" };
+    let expected_node_type = if is_gemini {
+        "gemini_env"
+    } else if is_codex {
+        "codex_vm"
+    } else {
+        "claude_vm"
+    };
     let node_key = if vid.trim().is_empty() {
         String::new()
     } else {
@@ -1652,7 +1665,16 @@ pub fn enrich_vm_with(
     } else {
         None
     };
-    let active_seat_row = if is_codex { codex_seat_row } else { seat_row };
+    let gemini_seat_row = if is_gemini {
+        path(Some(&i.pool), &["gemini_seats", &vid]).filter(|x| truthy(Some(x)))
+    } else {
+        None
+    };
+    let active_seat_row = if is_codex {
+        codex_seat_row
+    } else {
+        gemini_seat_row.or(seat_row)
+    };
     let live_node = i.live_nodes.get(&node_key).or(active_seat_row);
     let live_reset_7d_ms = at(live_node, "quota_reset_7d_at_ms")
         .and_then(Value::as_f64)
@@ -1667,7 +1689,13 @@ pub fn enrich_vm_with(
     });
     let reset_priority = vm2_core::routing::vendors::scheduler(
         routing,
-        if is_codex { "openai" } else { "anthropic" },
+        if is_gemini {
+            "google"
+        } else if is_codex {
+            "openai"
+        } else {
+            "anthropic"
+        },
     )
     .and_then(|p| p.get("reset_priority"))
         != Some(&Value::Bool(false));
@@ -3144,7 +3172,11 @@ pub fn enrich_vm_with(
     .set("schedule_hold", or_null(&[v.get("schedule_hold")]))
     .set("created_at", or_null(&[v.get("created_at")]))
     .set("auto_stop", auto_stop_for_role(v.get("auto_stop"), role));
-    o.build()
+    let mut out = o.build();
+    if is_gemini {
+        super::gemini::overlay_view(&mut out, &v, gemini_seat_row.or(live_node));
+    }
+    out
 }
 
 fn auto_stop_for_role(a: Option<&Value>, role: &str) -> Value {

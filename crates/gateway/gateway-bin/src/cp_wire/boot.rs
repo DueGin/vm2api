@@ -476,6 +476,28 @@ impl LocalSlots {
         self.project_root.to_string_lossy().to_string()
     }
 
+    /// Both binaries a Gemini container mounts from the host must be there and executable.
+    fn check_open_agy_binaries(&self) -> Result<(), Value> {
+        let dir = PathBuf::from(vm2_slot::spec::open_agy_bin_dir(&self.root(), &self.env));
+        for bin in ["kin-agy-kernel", "agy"] {
+            let path = dir.join(bin);
+            let executable = std::fs::metadata(&path).is_ok_and(|m| {
+                use std::os::unix::fs::PermissionsExt as _;
+                m.is_file() && m.permissions().mode() & 0o111 != 0
+            });
+            if !executable {
+                return Err(fail(
+                    "open_agy_binary_missing",
+                    format!(
+                        "Open AGY 可执行文件不存在或不可执行: {}（可用 KIN_OPEN_AGY_BIN_DIR 指定目录）",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn is_in_container(&self) -> bool {
         Path::new(concat!("/", ".dockerenv")).exists()
             || Path::new("/run/.containerenv").exists()
@@ -894,6 +916,12 @@ impl LocalSlots {
             return json!({ "ok": true, "host": true, "action": "host-ready", "runtime": vm["runtime"] });
         }
         let is_codex = vm2_slot::kind::is_codex_vm(&js_init);
+        // The slot runs the mounted Open AGY binaries: no Claude kernel, CLI or home layout.
+        let is_gemini = vm2_slot::kind::is_gemini_vm(&js_init);
+        if is_gemini && let Err(r) = self.check_open_agy_binaries() {
+            return r;
+        }
+        let claude_slot = !is_codex && !is_gemini;
         let dataplane =
             vm2_slot::engine::resolve_kernel_dataplane(&js_init, &rjs).map(str::to_owned);
         let crag = dataplane.as_deref() == Some("crag");
@@ -1079,9 +1107,10 @@ impl LocalSlots {
         let home = self.project_root.join("vms").join(&id).join("cli-home");
         let _ = std::fs::create_dir_all(&home);
         let (uid, gid) = owner_ids(vm, &self.env);
-        if let Err(e) = self
-            .host
-            .claude_ownership(&home, uid.unwrap_or(0), gid.unwrap_or(0))
+        if !is_gemini
+            && let Err(e) =
+                self.host
+                    .claude_ownership(&home, uid.unwrap_or(0), gid.unwrap_or(0))
         {
             if !kvm {
                 return refuse(e);
@@ -1274,7 +1303,7 @@ impl LocalSlots {
             // carrying legacy V3 caps, inspect the incoming package manifest first so we fail
             // closed BEFORE `layout()` writes into ephemeral container overlayfs.
             let pkg_v4_custom_docker =
-                if !pre_v4_custom_docker && !is_codex && !preserve_crag && crag && !kvm {
+                if !pre_v4_custom_docker && claude_slot && !preserve_crag && crag && !kvm {
                     let mut probe = js.as_object().cloned().unwrap_or_default();
                     probe.set("id", "");
                     let pkg_caps = vm2_slot::kernel_config::active_crag_manifest_for_slot(
@@ -1301,18 +1330,19 @@ impl LocalSlots {
             }
         }
         // :2070 the resolved kernel's layout (wrap sample / CRAG tree; Claude slots only).
-        if !is_codex && !preserve_crag {
+        if claude_slot && !preserve_crag {
             let dp = dataplane.clone().unwrap_or_else(|| "wrap".into());
             let laid = self.host.layout(vm, &dp, uid, gid);
             if (crag || kvm) && laid["ok"] == false {
                 return laid;
             }
         }
-        // :2084 a kernel to run (Codex containers run `sleep infinity`, not Claude `kin-kernel`).
+        // :2084 a kernel to run (Codex and Gemini containers run `sleep infinity`, not Claude
+        // `kin-kernel`).
         let wrap_kernel = home.join(".kin").join("kin-kernel");
         let kernel_bin = self.env.trimmed("KIN_KERNEL_BIN");
-        let mount_kernel = !is_codex && !kernel_bin.is_empty() && Path::new(&kernel_bin).exists();
-        if !is_codex && !wrap_kernel.exists() && !mount_kernel {
+        let mount_kernel = claude_slot && !kernel_bin.is_empty() && Path::new(&kernel_bin).exists();
+        if claude_slot && !wrap_kernel.exists() && !mount_kernel {
             return refuse("kin-kernel missing; wrap CLI sample not materialized");
         }
         // Re-check shared store mount and recreate decision after layout() (in case layout
@@ -1554,7 +1584,7 @@ impl LocalSlots {
                 && !store_dir.is_empty()
                 && (std::fs::symlink_metadata(&store_dir).is_ok() || auto_create)
             {
-                if !preserve_crag && !is_codex && (crag || custom_kvm) {
+                if !preserve_crag && claude_slot && (crag || custom_kvm) {
                     if let Err((code, err)) = self.host.sync_shared_store(
                         vm,
                         Path::new(&store_dir),

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { storedUser } from '@/lib/session'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm } from '@/lib/vm-kind'
 import { groupSlots, type SlotGroup } from './vm-brief-model'
 import { PLATFORM_LABELS, VM_PLATFORMS } from './vm-platform'
 import { moveCol } from './vm-table-columns'
@@ -145,7 +145,11 @@ function branchesOf(vm: Vm, by: TreeGroupBy) {
     }))
   }
   if (by === 'platform') {
-    const platform = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
+    const platform = isGeminiVm(vm)
+      ? 'gemini'
+      : isCodexVm(vm)
+        ? 'gpt'
+        : 'claude'
     return [
       {
         key: `platform:${platform}`,

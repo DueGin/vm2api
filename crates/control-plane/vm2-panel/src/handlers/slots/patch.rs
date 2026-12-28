@@ -431,6 +431,7 @@ async fn run_patch(
     };
     let cur = obj_value(&current);
     let is_codex = super::summary::is_codex_vm_val(&cur);
+    let is_gemini = super::gemini::is_gemini_vm_val(&cur);
     let b = match &body {
         Value::Object(m) => m.clone(),
         _ => Map::new(),
@@ -532,6 +533,14 @@ async fn run_patch(
     {
         return bad(REQUIRED_MSG);
     }
+    if is_gemini
+        && let Some(field) = super::gemini::unsupported_patch_field(&b)
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": { "code": "gemini_slot_unsupported", "message": format!("Gemini 槽位不支持设置 {field}"), "param": field } }),
+        );
+    }
     if has_name {
         if let Err(msg) = vm2_slot::slot_code::parse_vm_display_name(&from_serde(
             b.get("name").unwrap_or(&Value::Null),
@@ -564,7 +573,8 @@ async fn run_patch(
             has_conc && !next_conc.is_null(),
             &next_conc,
             1.0,
-            256.0,
+            // The Open AGY kernel runs at most eight turns per account.
+            if is_gemini { 8.0 } else { 256.0 },
             "max_concurrency",
         ),
         (
@@ -664,7 +674,7 @@ async fn run_patch(
             );
         }
     }
-    if has_max_sessions && !is_codex {
+    if has_max_sessions && !is_codex && !is_gemini {
         return fail(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": { "code": "claude_max_sessions_forbidden", "message": "Claude 槽不使用 OpenAI 会话容量上限" } }),
@@ -774,13 +784,14 @@ async fn run_patch(
         };
         if has_conc
             && !is_codex
+            && !is_gemini
             && let Some(ops) = &svc.ops_runtime
         {
             ops.account_limits(&obj_value(&record), true, false);
         }
         if let Some(runtime) = rt {
-            // The Codex kernel enforces the account's request limit itself.
-            if has_slots || (has_conc && is_codex) {
+            // The Codex and Open AGY kernels enforce the account's request limit themselves.
+            if has_slots || (has_conc && (is_codex || is_gemini)) {
                 runtime.project_kernel_config(&obj_value(&record)).await;
             }
             runtime.scheduler_changed();
@@ -803,10 +814,13 @@ async fn run_patch(
     if has_conc || has_rpm {
         notify(rt, lc);
     }
-    if has_max_sessions && is_codex {
+    if has_max_sessions && (is_codex || is_gemini) {
         let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
-        let openai_pol =
-            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]));
+        let openai_pol = if is_gemini {
+            json!({ "max_sessions": super::gemini::DEFAULT_SESSIONS })
+        } else {
+            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]))
+        };
         policy_patch(lc, id, |p| {
             if raw_ms.is_null() {
                 p.set("sessionsOverride", false);
@@ -1245,6 +1259,9 @@ fn path_v<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 
 /// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
+    if super::gemini::is_gemini_vm_val(vm) {
+        return (f64::from(super::gemini::DEFAULT_CONCURRENCY), 0.0);
+    }
     if super::summary::is_codex_vm_val(vm) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
         return (

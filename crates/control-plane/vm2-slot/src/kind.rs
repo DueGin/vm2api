@@ -36,11 +36,21 @@ fn is_claude_label(v: &str) -> bool {
     matches!(v, "anthropic" | "claude" | "claude_vm")
 }
 
+pub const GEMINI_SLOT_ROLE: &str = "gemini";
+
+pub fn is_gemini_label(v: &str) -> bool {
+    matches!(
+        v,
+        "google" | "gemini" | "gemini_vm" | "antigravity" | "open_agy" | "open-agy" | "agy"
+    )
+}
+
 /// Credential platform of a slot record (`normalizeVmKind(vm).platform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmKind {
     Claude,
     Codex,
+    Gemini,
 }
 
 impl VmKind {
@@ -48,6 +58,7 @@ impl VmKind {
         match self {
             VmKind::Claude => "anthropic",
             VmKind::Codex => "openai",
+            VmKind::Gemini => "google",
         }
     }
 
@@ -55,12 +66,29 @@ impl VmKind {
         match self {
             VmKind::Claude => "claude",
             VmKind::Codex => "codex",
+            VmKind::Gemini => "gemini",
+        }
+    }
+
+    /// The scheduler node type a slot of this kind is published as.
+    pub fn node_type(self) -> &'static str {
+        match self {
+            VmKind::Claude => "claude_vm",
+            VmKind::Codex => "codex_vm",
+            VmKind::Gemini => "gemini_env",
         }
     }
 }
 
 /// `normalizeVmKind(vm)`.
 pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
+    if ["platform", "family", "kind", "credential_kind", "node_type"]
+        .into_iter()
+        .any(|key| is_gemini_label(&label_of(vm, key)))
+        || matches!(label_of(vm, "dataplane").as_str(), "open_agy" | "open-agy")
+    {
+        return VmKind::Gemini;
+    }
     let platform = label_of(vm, "platform");
     let family = label_of(vm, "family");
     let mut kind = label_of(vm, "kind");
@@ -90,11 +118,21 @@ pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
     if trimmed(vm.get("runtime").and_then(|r| r.get("codex_kernel"))) == "1" {
         return VmKind::Codex;
     }
+    if matches!(vm.get("open_agy"), Some(JsValue::Object(_)))
+        && !vm.get("claude").is_some_and(JsValue::truthy)
+        && !vm.get("codex").is_some_and(JsValue::truthy)
+    {
+        return VmKind::Gemini;
+    }
     VmKind::Claude
 }
 
 pub fn is_codex_vm(vm: &JsValue) -> bool {
     normalize_vm_kind(vm) == VmKind::Codex
+}
+
+pub fn is_gemini_vm(vm: &JsValue) -> bool {
+    normalize_vm_kind(vm) == VmKind::Gemini
 }
 
 /// `stampVmKind(vm, input = vm)` (`vm/vm-kind.mjs:61-75`).
@@ -109,6 +147,39 @@ pub fn stamp_vm_kind(vm: &mut JsObject, input: &JsValue) -> VmKind {
                 vm.set("codex", JsObject::new());
             }
             vm.remove("claude");
+        }
+        VmKind::Gemini => {
+            let mut agy = vm
+                .get("open_agy")
+                .and_then(JsValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in [
+                ("auth_state", JsValue::from("unverified")),
+                ("auth_method", JsValue::from("oauth")),
+                ("kernel_backend", JsValue::from("open_agy")),
+                ("docker_slot", JsValue::Bool(true)),
+                ("models", JsValue::Array(Vec::new())),
+                ("models_discovered", JsValue::Bool(false)),
+                ("runtime_ready", JsValue::Bool(false)),
+                ("billing_ready", JsValue::Bool(false)),
+                ("credential_generation", JsValue::Number(0.0)),
+                ("email", JsValue::Null),
+                ("principal_email", JsValue::Null),
+                ("project_id", JsValue::Null),
+                ("plan", JsValue::Null),
+                ("authorized_at", JsValue::Null),
+                ("last_checked_at", JsValue::Null),
+                ("last_error", JsValue::Null),
+            ] {
+                if agy.get(key).is_none() {
+                    agy.set(key, value);
+                }
+            }
+            vm.set("open_agy", agy);
+            vm.remove("claude");
+            vm.remove("codex");
+            vm.remove("codex_kernel");
         }
         VmKind::Claude => {
             if !matches!(vm.get("claude"), Some(JsValue::Object(_))) {
@@ -498,6 +569,56 @@ pub fn slot_guest_uid_gid(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> (u32,
 #[cfg(test)]
 mod slot_user_tests {
     use super::*;
+
+    #[test]
+    fn gemini_kind_normalizes_and_stamps_without_losing_state() {
+        for key in ["platform", "family", "kind", "credential_kind", "node_type"] {
+            for label in [
+                "google",
+                "gemini",
+                "gemini_vm",
+                "antigravity",
+                "open_agy",
+                "open-agy",
+                "agy",
+            ] {
+                assert!(is_gemini_vm(&JsValue::Object(
+                    JsObject::new().with(key, label)
+                )));
+            }
+        }
+        for value in ["open_agy", "open-agy"] {
+            assert!(is_gemini_vm(&JsValue::Object(
+                JsObject::new().with("dataplane", value)
+            )));
+        }
+        let mut vm = JsObject::new().with(
+            "open_agy",
+            JsObject::new().with("email", "user@example.org"),
+        );
+        assert!(is_gemini_vm(&JsValue::Object(vm.clone())));
+        vm.set("claude", JsObject::new());
+        assert!(!is_gemini_vm(&JsValue::Object(vm.clone())));
+        vm.set("codex", JsObject::new());
+        vm.set("codex_kernel", true);
+        let input = JsValue::Object(JsObject::new().with("platform", " Google "));
+        assert_eq!(stamp_vm_kind(&mut vm, &input), VmKind::Gemini);
+        assert_eq!(vm.get("platform").and_then(JsValue::as_str), Some("google"));
+        assert_eq!(vm.get("family").and_then(JsValue::as_str), Some("gemini"));
+        let agy = vm.get("open_agy").unwrap();
+        assert_eq!(
+            agy.get("auth_state").and_then(JsValue::as_str),
+            Some("unverified")
+        );
+        assert_eq!(
+            agy.get("email").and_then(JsValue::as_str),
+            Some("user@example.org")
+        );
+        assert_eq!(agy.get("models"), Some(&JsValue::Array(vec![])));
+        for key in ["claude", "codex", "codex_kernel", "gemini"] {
+            assert!(vm.get(key).is_none());
+        }
+    }
 
     #[test]
     fn guest_safe_locale_keeps_only_locales_the_guest_image_compiles() {

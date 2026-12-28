@@ -1,6 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   Dialog,
   DialogContent,
@@ -32,7 +33,9 @@ export function VmReauthDialog({
             {vm ? <SlotIdentity vm={vm} compact /> : null}
           </DialogTitle>
           <DialogDescription>
-            生成授权链接换取新凭证，写入后覆盖当前槽位的令牌。
+            {isDockerGeminiVm(vm)
+              ? '导入 Google 账号后，将替换当前容器的凭据。'
+              : '生成授权链接换取新凭证，写入后覆盖当前槽位的令牌。'}
           </DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>

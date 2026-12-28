@@ -425,6 +425,27 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
                     "kin-gateway: the credential runtime is not attached".to_owned(),
                 ));
             };
+            if vm2_slot::kind::is_gemini_vm(&vm2_slot::json_bridge::from_serde(existing))
+                || oauth.get("provider") == Some(&json!("gemini"))
+            {
+                let actor = if actor.is_empty() { "operator" } else { actor };
+                let done = rt
+                    .gemini_import_credential(vm_id, oauth, actor, "native_login")
+                    .await;
+                return Ok(match done {
+                    Ok(done) => json!({
+                        "ok": true,
+                        "official_cc_bootstrap": null,
+                        "email": done["email"],
+                        "models": done["models"],
+                    }),
+                    Err(e) => json!({
+                        "ok": false,
+                        "status": e.status,
+                        "error": { "code": e.code, "message": e.message },
+                    }),
+                });
+            }
             use vm2_panel::handlers::slots::credw::commit::{
                 CommitArgs, CommitCtx, commit_imported_oauth,
             };

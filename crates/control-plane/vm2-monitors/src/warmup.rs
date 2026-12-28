@@ -348,7 +348,9 @@ pub async fn pool_member_vm_ids(
 
 /// `isEnabledClaudeVm(vm)`.
 fn is_enabled_claude_vm(vm: &Value) -> bool {
-    if vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm)) {
+    // Warm-up ramps the request rate of a new Claude account.
+    let kind = vm2_slot::kind::normalize_vm_kind(&vm2_slot::json_bridge::from_serde(vm));
+    if kind != vm2_slot::kind::VmKind::Claude {
         return false;
     }
     let st = string(

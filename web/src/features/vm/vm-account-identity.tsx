@@ -3,12 +3,25 @@ import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import OpenAI from '@lobehub/icons/es/OpenAI/components/Mono'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm, isGeminiVm } from '@/lib/vm-kind'
+import { PlatformChip } from '@/components/platform-chip'
+import { RuntimeChip } from './runtime-chip'
+
+export function DockerGeminiChips({ vm }: { vm: Vm }) {
+  if (!isDockerGeminiVm(vm)) return null
+  return (
+    <>
+      <PlatformChip kind='gemini' />
+      <RuntimeChip vm={vm} />
+    </>
+  )
+}
 
 export function PlatformMark({ vm }: { vm: Vm }) {
+  const gemini = isGeminiVm(vm)
   const gpt = isCodexVm(vm)
-  const Icon = vm.gemini ? GeminiColor : gpt ? OpenAI : ClaudeColor
-  const label = vm.gemini ? 'Gemini' : gpt ? 'openai' : 'anthropic'
+  const Icon = gemini ? GeminiColor : gpt ? OpenAI : ClaudeColor
+  const label = gemini ? 'Gemini' : gpt ? 'openai' : 'anthropic'
   return (
     <span
       className='inline-flex size-4 shrink-0 items-center justify-center'

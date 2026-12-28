@@ -25,7 +25,7 @@ use vm2_slot::engine::{
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::jscompat_local::time::iso_from_ms;
-use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
+use vm2_slot::kind::{VmKind, is_kvm_runtime, normalize_vm_kind};
 
 use crate::common::{ActionLog, Holds, auto_skip_reason, node_id, vm_id};
 use crate::world::{BoxFut, NodeHooks, SlotRecords};
@@ -437,7 +437,8 @@ impl CapacityReconciler {
         let pending = self.d.records.pending_deletes();
         for vm in &all {
             let jv = JsValue::Object((**vm).clone());
-            if is_codex_vm(&jv) {
+            // Only Claude slots are resized by their session seats.
+            if normalize_vm_kind(&jv) != VmKind::Claude {
                 continue;
             }
             let st = vm.get("status");

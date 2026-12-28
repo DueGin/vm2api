@@ -554,7 +554,7 @@ impl crate::p8::SlotLicenses for FsSlotLicenses {
             return;
         };
         for vm in (self.list_vms)() {
-            if super::super::handlers::crag::is_codex(&vm) {
+            if !super::super::handlers::crag::is_claude(&vm) {
                 continue;
             }
             let node = vm

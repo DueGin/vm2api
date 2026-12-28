@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use crate::env::SlotEnv;
 use crate::executor::{ExecError, SlotExecutor};
 use crate::jscompat_local::json::{JsObject, JsValue};
-use crate::kind::{is_codex_vm, str_or_empty};
+use crate::kind::{VmKind, normalize_vm_kind, str_or_empty};
 use crate::schedule_state::{apply_unschedulable, migrate_schedule_record};
 use crate::state::migration_blocks;
 use crate::trash::SlotTrash;
@@ -397,10 +397,9 @@ impl SlotLifecycle {
     }
 
     pub(crate) fn provider_of(vm: &JsObject) -> &'static str {
-        if is_codex_vm(&JsValue::Object(vm.clone())) {
-            "openai"
-        } else {
-            "anthropic"
+        match normalize_vm_kind(&JsValue::Object(vm.clone())) {
+            VmKind::Gemini => "gemini",
+            kind => kind.platform(),
         }
     }
 
@@ -464,11 +463,11 @@ impl SlotLifecycle {
 /// `(isCodexVm(vm) ? vm.codex?.email : vm.claude?.email) || vm.email || null`.
 pub fn vm_email(vm: &JsObject) -> JsValue {
     let v = JsValue::Object(vm.clone());
-    let primary = if is_codex_vm(&v) {
-        vm.get("codex").and_then(|c| c.get("email"))
-    } else {
-        vm.get("claude").and_then(|c| c.get("email"))
+    let key = match normalize_vm_kind(&v) {
+        VmKind::Gemini => "open_agy",
+        kind => kind.family(),
     };
+    let primary = vm.get(key).and_then(|c| c.get("email"));
     primary
         .filter(|e| e.truthy())
         .or_else(|| vm.get("email").filter(|e| e.truthy()))

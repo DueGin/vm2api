@@ -792,7 +792,11 @@ fn is_target(vm: &Value, now: f64) -> bool {
 }
 
 fn vm_platform(vm: &Value) -> &'static str {
-    if str_or_empty(vm.get("platform")).to_lowercase() == "openai" || truthy(vm.get("codex_kernel"))
+    if crate::gemini_chat::is_gemini_vm(vm) {
+        // A Gemini slot answers no Anthropic or OpenAI health probe.
+        "gemini"
+    } else if str_or_empty(vm.get("platform")).to_lowercase() == "openai"
+        || truthy(vm.get("codex_kernel"))
     {
         "openai"
     } else {

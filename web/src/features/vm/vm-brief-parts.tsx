@@ -9,6 +9,7 @@ import {
   type HealthTone,
   type SlotState,
 } from '@/lib/vm-health'
+import { isGeminiVm } from '@/lib/vm-kind'
 import { claudeTier } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { slotKernel } from './dataplane-contract'
@@ -52,7 +53,7 @@ export function TierBadge({ vm }: { vm: Vm }) {
     : credTypeOf(vm) === 'apikey'
   const label = byKey
     ? 'API Key'
-    : vm.gemini
+    : isGeminiVm(vm)
       ? compactGeminiPlanBadge(plan)
       : claudeTier(vm).label
   if (!label || label === '—') return null

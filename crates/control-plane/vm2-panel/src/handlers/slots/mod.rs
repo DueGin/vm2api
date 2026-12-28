@@ -1,5 +1,5 @@
 //! 槽/虚拟机 routes (package P6; the directory is `slots/` because the repo .gitignore ignores `vms/`): `/api/panel/vms*` and the slot-scoped helpers of the same
-//! inventory group (`panel-api.json` `group = 槽/虚拟机`, 84 kept endpoints).
+//! inventory group (`panel-api.json` `group = 槽/虚拟机`, 86 kept endpoints).
 //!
 //! Node sources (2.0.148.2): `src/lib/admin/panel-routes.mjs` (the `/vms` branches),
 //! `src/lib/admin/panel-api.mjs` (`buildVmList` / `buildVmDetail` / `enrichVm` and helpers),
@@ -10,7 +10,7 @@
 //! controller. The gate in [`crate::app`] has already applied RBAC, the tenant 404 (a user only
 //! reaches their own slots) and the migration 409 before any handler here runs.
 //!
-//! Route checklist (P6, 84 endpoints). `owned by X` = registered in this group's table but
+//! Route checklist (P6, 86 endpoints). `owned by X` = registered in this group's table but
 //! implemented by another package; `remaining` = answers 501 until ported.
 //!
 //! | route | status |
@@ -27,6 +27,7 @@
 //! | `POST /vms/:id/update-claude-code` | done (fixed 410, panel-routes.mjs:7480) |
 //! | `GET/POST /vms/:id/shell-ticket`, `desktop-ticket`, `GET /vms/:id/shell`, `/desktop/ws` | owned by P2 (done) |
 //! | `GET /vms/:id/oauth/credential`, `GET /vms/:id/oauth/setup-token-session` | done (cred.rs, file reads) |
+//! | `POST /vms/:id/gemini/{credential,refresh}` | done (credw/gemini.rs, Docker Gemini slots; no Node source) |
 //! | `PUT /vms/:id/oauth/credential`, `POST /vms/:id/oauth/{exchange-code,generate-auth-url,refresh,to-setup-token}`, `POST /vms/:id/credential/clear`, `POST /vms/:id/reset-fingerprint`, `GET/PUT /vms/:id/seed-settings`, `POST /vms/import` | done (P6b, credw/ over `SlotCredRuntime` + vm2-oauth's single writer; golden tests/p6b_golden.rs) |
 
 // The handlers answer early with an axum `Response` as their error value (`Result<_, Response>`,
@@ -41,6 +42,7 @@ pub mod cred;
 pub mod credw;
 pub mod detail;
 pub mod fleet;
+pub mod gemini;
 pub mod js;
 pub mod lifecycle;
 pub mod lifecycle_view;
@@ -410,6 +412,16 @@ fn credw_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             Method::Post,
             "/api/panel/vms/:id/oauth/refresh",
             post(credw::refresh::refresh),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/gemini/credential",
+            post(credw::gemini::import_credential),
+        ),
+        (
+            Method::Post,
+            "/api/panel/vms/:id/gemini/refresh",
+            post(credw::gemini::refresh),
         ),
         (
             Method::Post,

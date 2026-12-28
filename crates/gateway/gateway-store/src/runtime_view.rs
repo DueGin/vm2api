@@ -900,10 +900,12 @@ pub fn parse_vm_runtime_record(
         return None;
     }
 
-    let is_gemini_env = obj
-        .get("node_type")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("gemini_env"))
+    let is_docker_gemini_slot = vm2_schedcfg::gemini_docker::is_docker_gemini_slot(val);
+    let is_gemini_env = is_docker_gemini_slot
+        || obj
+            .get("node_type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("gemini_env"))
         || obj
             .get("platform")
             .and_then(|v| v.as_str())
@@ -934,7 +936,11 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown"),
     );
-    let dataplane = resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing);
+    let dataplane = if is_docker_gemini_slot {
+        CompactString::const_new("open_agy")
+    } else {
+        resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing)
+    };
     let kernel_capabilities = parse_kernel_capabilities(val);
     let crag_kernel_version = obj
         .get("crag_kernel_version")
@@ -986,7 +992,9 @@ pub fn parse_vm_runtime_record(
         .or_else(|| {
             if let Some(sock_dir) = kernel_socket.as_deref().and_then(Path::parent) {
                 let sock_internal = sock_dir.join("internal.token");
-                if sock_internal.exists() {
+                // A Docker Gemini slot has no other token source, so name the file even before
+                // the first kernel start mints it.
+                if is_docker_gemini_slot || sock_internal.exists() {
                     return Some(sock_internal);
                 }
             }
@@ -1017,7 +1025,10 @@ pub fn parse_vm_runtime_record(
             }
         });
 
-    let account_id = if is_gemini_env {
+    let account_id = if is_docker_gemini_slot {
+        // The slot kernel registers its single account under the slot id.
+        Some(CompactString::from(id))
+    } else if is_gemini_env {
         obj.get("gemini")
             .and_then(|g| g.get("account_id").or_else(|| g.get("email")))
             .or_else(|| obj.get("account_id"))
@@ -1041,6 +1052,13 @@ pub fn parse_vm_runtime_record(
             .or_else(|| obj.get("plan_type"))
             .or_else(|| obj.get("chatgpt_plan_type"))
             .or_else(|| obj.get("account_tier"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    } else if is_docker_gemini_slot {
+        obj.get("open_agy")
+            .and_then(|a| a.get("plan"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1514,6 +1532,7 @@ pub fn parse_vm_runtime_record(
         session_id_seed,
         slot_epoch,
         kernel_capabilities,
+        is_docker_gemini_slot,
     })
 }
 
@@ -2509,6 +2528,58 @@ mod tests {
             "fingerprint": { "username": "slotuser" }
         }));
         assert_eq!(plain_linux.slot_os_family.as_deref(), Some("linux"));
+    }
+
+    #[test]
+    fn docker_gemini_slot_records_resolve_to_their_own_kernel_as_gemini_env() {
+        let root = Path::new("/tmp/vm2-docker-gemini");
+        let parse =
+            |raw: serde_json::Value| parse_vm_runtime_record(root, &raw, &serde_json::json!({})).unwrap();
+        let run = root.join("vms/vm-7/run");
+        for raw in [
+            serde_json::json!({"id":"vm-7","platform":"google","family":"gemini","dataplane":"open_agy",
+                "runtime":{"type":"docker"},"open_agy":{"email":"a@example.org","plan":"pro"}}),
+            serde_json::json!({"id":"vm-7","dataplane":"open_agy","runtime":{"type":"docker"},"open_agy":{"plan":"pro"}}),
+            serde_json::json!({"id":"vm-7","open_agy":{"plan":"pro"}}),
+        ] {
+            let rec = parse(raw);
+            assert!(rec.is_docker_gemini_slot);
+            assert_eq!(rec.node_key, "gemini_env:vm-7");
+            assert_eq!(rec.dataplane, "open_agy");
+            assert_eq!(rec.account_id.as_deref(), Some("vm-7"));
+            assert_eq!(rec.plan_tier.as_deref(), Some("pro"));
+            assert_eq!(
+                rec.kernel_socket.as_deref(),
+                Some(run.join("kernel.sock").as_path())
+            );
+            assert_eq!(
+                rec.worker_token_file.as_deref(),
+                Some(run.join("internal.token").as_path())
+            );
+        }
+        let moved = parse(serde_json::json!({"id":"vm-7","platform":"google",
+            "runtime":{"type":"docker","kernel_socket":"/srv/run/kernel.sock"}}));
+        assert_eq!(
+            moved.kernel_socket.as_deref(),
+            Some(Path::new("/srv/run/kernel.sock"))
+        );
+        assert_eq!(
+            moved.worker_token_file.as_deref(),
+            Some(Path::new("/srv/run/internal.token"))
+        );
+        // Host environments keep their node key but never count as Docker slots.
+        for raw in [
+            serde_json::json!({"id":"env-1","platform":"gemini","gemini":{"account_id":"acct"}}),
+            serde_json::json!({"id":"env-1","node_type":"gemini_env"}),
+            serde_json::json!({"id":"env-1","platform":"google","runtime":{"type":"host"}}),
+        ] {
+            let rec = parse(raw);
+            assert!(!rec.is_docker_gemini_slot);
+            assert_eq!(rec.node_key, "gemini_env:env-1");
+        }
+        let claude = parse(serde_json::json!({"id":"cc","platform":"anthropic","runtime":{"type":"docker"}}));
+        assert!(!claude.is_docker_gemini_slot);
+        assert_eq!(claude.node_key, "claude_vm:cc");
     }
 
     #[test]

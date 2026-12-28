@@ -845,7 +845,14 @@ impl VmTestScheduleRunner {
 
     fn default_dialog(&self, vm: &Value) -> R<Value> {
         let codex = is_codex(vm);
-        let model = self.world.default_test_model(codex).unwrap_or_default();
+        let model = if crate::gemini_chat::is_gemini_vm(vm) {
+            let known = crate::gemini_chat::discovered_model(vm);
+            known
+                .unwrap_or(crate::gemini_chat::FALLBACK_MODEL)
+                .to_owned()
+        } else {
+            self.world.default_test_model(codex).unwrap_or_default()
+        };
         if model.is_empty() {
             return Err(ScheduleError::coded(
                 "no test model available for this vm",
@@ -1198,7 +1205,9 @@ impl VmTestScheduleRunner {
     fn apply_full_test(&self, vm_id: &str, structure: &Value, full: &SyncTest) -> R<()> {
         let vm = self.vm(vm_id).unwrap_or(Value::Null);
         let previous = self.previous(vm_id);
-        let dialog = if is_codex(&vm) == full.codex {
+        // A shared dialog names a Claude or a GPT model; a Gemini slot keeps its own.
+        let same_kind = is_codex(&vm) == full.codex && !crate::gemini_chat::is_gemini_vm(&vm);
+        let dialog = if same_kind {
             full.dialog.clone()
         } else if truthy(previous.get("model")) && truthy(previous.get("prompt")) {
             json!({

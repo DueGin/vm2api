@@ -220,6 +220,9 @@ pub async fn import(
         return msg(404, "vm not found, 请先创建种子虚拟机");
     }
     let mut existing = existing.unwrap_or_default();
+    if let Some(refused) = super::gemini::refuse_gemini(&existing) {
+        return refused;
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
         let key_probe = [&api_key_raw, &session_key, &access_token]
             .into_iter()

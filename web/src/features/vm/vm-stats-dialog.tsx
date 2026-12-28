@@ -36,7 +36,12 @@ import {
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isDockerGeminiVm,
+  slotCodeOf,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
@@ -788,12 +793,14 @@ function StatsBody({
         </div>
       </div>
 
-      <QuotaWindows
-        vm={vm}
-        accounts={accounts}
-        billing={billing}
-        loading={detail.isLoading}
-      />
+      {!isDockerGeminiVm(vm) ? (
+        <QuotaWindows
+          vm={vm}
+          accounts={accounts}
+          billing={billing}
+          loading={detail.isLoading}
+        />
+      ) : null}
 
       <CredentialLifecyclePanel
         lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}

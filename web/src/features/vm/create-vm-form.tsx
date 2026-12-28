@@ -18,6 +18,7 @@ import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { importErrorMessage } from '@/lib/import-errors'
+import { validTimezone } from '@/lib/timezone'
 import { cn } from '@/lib/utils'
 import { vmIdOf } from '@/lib/vm-name'
 import { Button } from '@/components/ui/button'
@@ -91,17 +92,23 @@ import {
   vmCreateOptionsQueryOptions,
   vmsListQueryOptions,
 } from '@/features/vm/queries'
+import { TimezonePicker } from './timezone-picker'
 
 /** 「之后」的 5 档，对齐 index.html `createVmFromPage()` 的派生逻辑。 */
 export type CreateVmAfter = 'idle' | 'start' | 'proxy' | 'active' | 'full'
 
-type Platform = 'anthropic' | 'openai'
+type Platform = 'anthropic' | 'openai' | 'google'
 
-type CreateVmDataplane = 'wrap' | 'crag'
+type CreateVmDataplane = 'wrap' | 'crag' | 'open_agy'
 
 const DATAPLANE_LABEL: Record<CreateVmDataplane, string> = {
   wrap: 'cli-node（标准，默认）',
   crag: 'CRAG（需授权）',
+  open_agy: 'Open AGY（开源 ACP，默认）',
+}
+
+function belowGeminiMinimum(memory: string) {
+  return memory === '256m' || memory === '512m'
 }
 
 const CRAG_UNSUPPORTED = '此机器不支持 CRAG，只安装标准内核'
@@ -185,6 +192,8 @@ export interface CreateVmDraft {
   setAfter: (next: string) => void
   region: string
   setRegion: (next: string) => void
+  timezone: string
+  setTimezone: (next: string) => void
   locale: string
   setLocale: (next: string) => void
   /** 模拟计算机系统（仅 Claude 槽提交）。 */
@@ -234,6 +243,7 @@ export function resolveCreateVmDefaults(input: {
   platformOverride: Platform | null
   dataplaneOverride: CreateVmDataplane | null
   kernelOverride: string | null
+  memoryOverride?: string | null
   regionOverride: string | null
   localeOverride: string | null
   computerOsOverride?: ComputerOsOption | null
@@ -242,6 +252,7 @@ export function resolveCreateVmDefaults(input: {
   platform: Platform
   kernel: string
   dataplane: CreateVmDataplane
+  memory?: string
   region: string
   locale: string
   computerOs: ComputerOsOption
@@ -250,7 +261,7 @@ export function resolveCreateVmDefaults(input: {
 } {
   const platform = input.platformOverride ?? input.vmCfg.default_platform
   const cragOsDisabledReason =
-    platform === 'openai'
+    platform !== 'anthropic'
       ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
       : input.cragDisabledReason
   const preferredKernel = input.kernelOverride ?? input.vmCfg.default_kernel
@@ -262,12 +273,15 @@ export function resolveCreateVmDefaults(input: {
   const preferredDataplane =
     input.dataplaneOverride ?? input.vmCfg.default_dataplane
   const dataplane: CreateVmDataplane =
-    platform === 'anthropic' && input.cragDisabledReason === null
-      ? cragOsSelected
+    platform === 'google'
+      ? 'open_agy'
+      : platform === 'anthropic' &&
+          input.cragDisabledReason === null &&
+          (cragOsSelected || preferredDataplane === 'crag')
         ? 'crag'
-        : preferredDataplane
-      : 'wrap'
+        : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
+  const memory = input.memoryOverride ?? input.vmCfg.memory
   const locale = input.localeOverride ?? input.vmCfg.default_locale
   const computerOs =
     input.computerOsOverride ??
@@ -277,6 +291,9 @@ export function resolveCreateVmDefaults(input: {
     platform,
     kernel,
     dataplane,
+    ...(platform === 'google'
+      ? { memory: belowGeminiMinimum(memory) ? '1g' : memory }
+      : {}),
     region,
     locale,
     computerOs,
@@ -292,6 +309,7 @@ export function resolveCreateVmRuntime(input: {
   runtimeOverride: RuntimeType | null
   kvmBlocked: boolean
 }): RuntimeType {
+  if (input.platform === 'google') return 'docker'
   const fallback: RuntimeType =
     input.platform === 'openai'
       ? 'host'
@@ -337,6 +355,7 @@ export function useCreateVmDraft({
   const [name, setName] = useState('')
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
   const [regionOverride, setRegionOverride] = useState<string | null>(null)
+  const [timezone, setTimezone] = useState('UTC')
   const [localeOverride, setLocaleOverride] = useState<string | null>(null)
   const [computerOsOverride, setComputerOsOverride] =
     useState<ComputerOsOption | null>(null)
@@ -355,13 +374,15 @@ export function useCreateVmDraft({
   const vmCfg = normalizeVmConfig(createOptions.data?.vm)
   const platform = platformOverride ?? vmCfg.default_platform
   const preferredRuntime: RuntimeType =
-    runtimeOverride ?? (platform === 'openai' ? 'host' : vmCfg.default_runtime)
-  const memory = memoryOverride ?? vmCfg.memory
+    platform === 'google'
+      ? 'docker'
+      : (runtimeOverride ??
+        (platform === 'openai' ? 'host' : vmCfg.default_runtime))
   const vcpus = vcpusOverride ?? vmCfg.vcpus
   const diskGb = diskOverride ?? vmCfg.disk_gb
   const rawPreferredKernel = kernelOverride ?? vmCfg.default_kernel
   const placementKernel =
-    platform === 'openai' && isCragDebian13Kernel(rawPreferredKernel)
+    platform !== 'anthropic' && isCragDebian13Kernel(rawPreferredKernel)
       ? KERNELS[0].id
       : rawPreferredKernel
 
@@ -381,6 +402,7 @@ export function useCreateVmDraft({
     platformOverride,
     dataplaneOverride,
     kernelOverride,
+    memoryOverride,
     regionOverride,
     localeOverride,
     computerOsOverride,
@@ -389,6 +411,7 @@ export function useCreateVmDraft({
   const {
     kernel: effectiveKernel,
     dataplane,
+    memory = memoryOverride ?? vmCfg.memory,
     region,
     locale,
     computerOs,
@@ -410,6 +433,7 @@ export function useCreateVmDraft({
   useEffect(() => {
     if (
       optionsSettled &&
+      dataplane !== 'open_agy' &&
       dataplaneOverride !== null &&
       dataplaneOverride !== dataplane
     ) {
@@ -502,12 +526,17 @@ export function useCreateVmDraft({
               localeOverride,
               locale,
             }),
-            // 「自动」是纯 UI 哨兵值，不发给后端。
-            region: region === VM_REGION_AUTO ? undefined : region,
+            // Gemini 接口接受 auto；其余平台沿用省略区域的约定。
+            region:
+              platform !== 'google' && region === VM_REGION_AUTO
+                ? undefined
+                : region,
             // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
             ...deriveAfter(after),
             platform,
-            family: platform === 'openai' ? 'codex' : 'claude',
+            ...(platform === 'google'
+              ? { dataplane, timezone: timezone.trim() }
+              : { family: platform === 'openai' ? 'codex' : 'claude' }),
             ...(platform === 'anthropic'
               ? claudeComputerFields({
                   dataplane,
@@ -603,6 +632,8 @@ export function useCreateVmDraft({
     setAfter,
     region,
     setRegion: (next: string) => setRegionOverride(next),
+    timezone,
+    setTimezone,
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
     computerOs: submitComputerOs,
@@ -639,6 +670,7 @@ export function useCreateVmDraft({
     blocked: isHostCodex
       ? false
       : (platform !== 'openai' && placement.blocked) ||
+        (platform === 'google' && !validTimezone(timezone.trim())) ||
         kvmPending ||
         computerSourceBlocked !== null,
     placementChecks:
@@ -721,10 +753,18 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
     {
       label: '平台',
       value: (
-        <PlatformChip kind={d.platform === 'openai' ? 'codex' : 'claude'} />
+        <PlatformChip
+          kind={
+            d.platform === 'google'
+              ? 'gemini'
+              : d.platform === 'openai'
+                ? 'codex'
+                : 'claude'
+          }
+        />
       ),
     },
-    ...(d.platform === 'anthropic'
+    ...(d.platform !== 'openai'
       ? [{ label: '推理内核', value: DATAPLANE_LABEL[d.dataplane] }]
       : []),
     {
@@ -882,7 +922,7 @@ export function CreateVmForm({
   const cragOs = d.cragOsSelected ?? isCragDebian13Kernel(d.kernel)
   const cragOsDisabled =
     d.cragOsDisabledReason ??
-    (d.platform === 'openai'
+    (d.platform !== 'anthropic'
       ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
       : (d.cragDisabledReason ?? null))
 
@@ -905,6 +945,7 @@ export function CreateVmForm({
       >
         <ChoiceTiles
           label='槽位平台'
+          className='lg:grid-cols-3'
           value={d.platform}
           onChange={d.setPlatform}
           choices={[
@@ -919,21 +960,31 @@ export function CreateVmForm({
               detail:
                 '支持宿主机服务直跑（默认，不使用容器 / KVM），也可按需选择 Docker 或 KVM。',
             },
+            {
+              value: 'google',
+              title: <PlatformChip kind='gemini' />,
+              detail:
+                '使用开源 Open AGY 内核在独立 Docker 容器中运行，支持容器内 Google 授权与独立代理出口。',
+            },
           ]}
         />
-        {d.isAdmin ? (
-          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground'>
-            <span>
-              Gemini（Open AGY / CRAGGemini）使用宿主机多账号隔离环境，不创建容器或虚拟机。
-            </span>
-            <Link
-              to='/import'
-              search={{ tab: 'gemini' }}
-              className='font-medium text-primary underline underline-offset-4'
-            >
-              前往「导入 › Gemini」创建与授权
-            </Link>
+        {d.platform === 'google' ? (
+          <div
+            role='note'
+            className='rounded-md border bg-muted/30 px-3 py-2 text-xs'
+          >
+            Open AGY 开源内核 · Docker 容器隔离（独立网络出口、MAC
+            与机器指纹，无需商业 CRAG 授权）
           </div>
+        ) : null}
+        {d.isAdmin ? (
+          <Link
+            to='/import'
+            search={{ tab: 'gemini' }}
+            className='inline-flex text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground'
+          >
+            也可在「导入 › Gemini」使用宿主机轻量沙箱模式
+          </Link>
         ) : null}
       </Section>
 
@@ -1115,9 +1166,11 @@ export function CreateVmForm({
             summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
             summaryCaution={d.memory === '256m' || d.memory === '512m'}
             hint={
-              kvm
-                ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
-                : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
+              d.platform === 'google'
+                ? 'Open AGY 容器至少需要 1 GB 内存。'
+                : kvm
+                  ? '固化到槽位，开机后不变（Max 账号低于 2 GB 时自动提至 2 GB）。'
+                  : '容器只用内存上限；vCPU 与磁盘只对虚拟机生效。'
             }
             action={
               d.isAdmin ? (
@@ -1137,7 +1190,9 @@ export function CreateVmForm({
                   label='槽位内存'
                   value={d.memory as VmMemoryOption}
                   onChange={d.setMemory}
-                  options={VM_MEMORY_OPTIONS.map((id) => ({
+                  options={VM_MEMORY_OPTIONS.filter(
+                    (id) => d.platform !== 'google' || !belowGeminiMinimum(id)
+                  ).map((id) => ({
                     value: id,
                     label: MEMORY_SHORT[id],
                   }))}
@@ -1201,7 +1256,11 @@ export function CreateVmForm({
       <Section
         id='jump-slot-env'
         title='环境'
-        hint='写进槽位的地区标签与系统语言（LANG）。时区不在这里选：绑定出口并完成地理探测后自动写入。'
+        hint={
+          d.platform === 'google'
+            ? '将区域、时区与语言写入容器。'
+            : '写进槽位的地区标签与系统语言（LANG）。时区不在这里选：绑定出口并完成地理探测后自动写入。'
+        }
       >
         <div className='space-y-4'>
           <div className='space-y-1.5'>
@@ -1213,6 +1272,15 @@ export function CreateVmForm({
               options={VM_REGIONS.map(([value, label]) => ({ value, label }))}
             />
           </div>
+          {d.platform === 'google' ? (
+            <Field label='时区' htmlFor={formId + '-timezone'}>
+              <TimezonePicker
+                id={formId + '-timezone'}
+                value={d.timezone}
+                onChange={d.setTimezone}
+              />
+            </Field>
+          ) : null}
           <div className='space-y-1.5'>
             <Label>语言</Label>
             <Segmented
@@ -1252,9 +1320,11 @@ export function CreateVmForm({
           value={d.name}
           onChange={(e) => d.setName(e.target.value)}
           placeholder={
-            d.platform === 'openai'
-              ? '留空自动编号，如 vm-c-01'
-              : '留空自动编号，如 vm-a-01'
+            d.platform === 'google'
+              ? '留空自动编号，如 g-01'
+              : d.platform === 'openai'
+                ? '留空自动编号，如 vm-c-01'
+                : '留空自动编号，如 vm-a-01'
           }
           className='max-w-sm'
         />

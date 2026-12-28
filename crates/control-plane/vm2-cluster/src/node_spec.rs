@@ -17,7 +17,7 @@ use vm2_slot::engine::{
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsValue, js_number_to_string};
 use vm2_slot::kind::{
-    DEFAULT_SLOT_USER, KVM_MODE_CUSTOM_EROFS, ModeOpts, guest_safe_locale, is_codex_vm,
+    DEFAULT_SLOT_USER, KVM_MODE_CUSTOM_EROFS, ModeOpts, VmKind, guest_safe_locale, is_codex_vm, normalize_vm_kind,
     is_crag_debian13_kernel, is_custom_kvm_mode, is_custom_os_slot, is_kvm_runtime, runtime_kind,
     slot_claude_dir, slot_guest_uid_gid, slot_home, slot_user,
 };
@@ -70,7 +70,7 @@ fn has_node(vm: &JsValue) -> bool {
 
 /// `clusterDockerClaude(vm)`.
 pub fn cluster_docker_claude(vm: &JsValue) -> bool {
-    !is_codex_vm(vm) && !is_kvm_runtime(vm) && has_node(vm)
+    normalize_vm_kind(vm) == VmKind::Claude && !is_kvm_runtime(vm) && has_node(vm)
 }
 
 /// `isV4CustomOsRemoteSlot(vm, { runtimeMode, capabilities, headlessBridge })`.

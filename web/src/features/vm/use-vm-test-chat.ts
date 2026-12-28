@@ -3,16 +3,28 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { TestModelsPayload, Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import { testModelsQueryOptions } from '@/features/vm/queries'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 import { useVmPerms } from '@/features/vm/vm-perms'
+
+export function geminiTestModels(discovered: string[] = []) {
+  const ids = new Set([
+    ...discovered.map((id) => id.trim()).filter(Boolean),
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-3-pro',
+    'gemini-3-flash',
+  ])
+  return Array.from(ids, (id) => ({ id }))
+}
 
 /** 详情页测试 Tab 与列表弹窗共用：模型列表、参数、发送与结果。 */
 export function useVmTestChat(vm: Vm, enabled = true) {
   const id = vm.id
   const qc = useQueryClient()
-  const canTest = useVmPerms().testModels
+  const gemini = isDockerGeminiVm(vm)
+  const canTest = useVmPerms().testModels && !gemini
   const testModels = useQuery({
     ...testModelsQueryOptions(id),
     enabled: enabled && canTest && !!id,
@@ -29,16 +41,22 @@ export function useVmTestChat(vm: Vm, enabled = true) {
     reasoningEffort: false,
   })
   const models = useMemo(
-    () => testModels.data?.items || testModels.data?.models || [],
-    [testModels.data]
+    () =>
+      gemini
+        ? geminiTestModels(vm.open_agy?.models)
+        : testModels.data?.items || testModels.data?.models || [],
+    [gemini, vm.open_agy?.models, testModels.data]
   )
 
   useEffect(() => {
     if (!models.length) return
-    if (!model || !models.some((item) => item.id === model)) {
+    if (
+      (gemini && !edited.current.model) ||
+      !models.some((item) => item.id === model)
+    ) {
       setModel(models[0].id)
     }
-  }, [models, model])
+  }, [gemini, models, model])
 
   const onModelChange = useCallback((value: string) => {
     edited.current.model = true
@@ -78,20 +96,29 @@ export function useVmTestChat(vm: Vm, enabled = true) {
 
   const send = useMutation({
     mutationFn: () =>
-      api<TestChatResult>(
+      api<TestChatResult & { latency_ms?: number }>(
         `/api/panel/vms/${encodeURIComponent(id)}/test-chat`,
         {
           method: 'POST',
           body: JSON.stringify({
             model: model || models[0]?.id,
             prompt,
-            ...(isCodexVm(vm)
-              ? { reasoning_effort: reasoningEffort }
-              : { max_tokens: maxTokens }),
+            ...(gemini
+              ? { max_tokens: 64, timeout_ms: 60000 }
+              : isCodexVm(vm)
+                ? { reasoning_effort: reasoningEffort }
+                : { max_tokens: maxTokens }),
           }),
         }
       ),
-    onSuccess: (data) => {
+    onSuccess: (response) => {
+      const data = gemini
+        ? {
+            ...response,
+            duration_ms: response.duration_ms ?? response.latency_ms ?? 0,
+            log: response.log ?? [],
+          }
+        : response
       setResult(data)
       // 外层 envelope 的 ok 恒为 true（业务成败在剥壳后的 data.ok），
       // 所以失败也会走到这里 —— 不能只 toast.success。
@@ -153,11 +180,12 @@ export function useVmTestChat(vm: Vm, enabled = true) {
     onReasoningEffortChange,
     onLoadSchedule,
     onTest: () => {
+      if (gemini && vm.open_agy?.auth_state !== 'authorized') return
       setResult(null)
       send.mutate()
     },
     onRefreshModels: () => {
-      if (!refreshModels.isPending) refreshModels.mutate()
+      if (canTest && !refreshModels.isPending) refreshModels.mutate()
     },
   }
 }

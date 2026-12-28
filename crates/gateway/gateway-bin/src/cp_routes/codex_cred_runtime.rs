@@ -2504,10 +2504,9 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             .ok()
             .flatten()
             .map(|v| {
-                if vm2_slot::kind::is_codex_vm(&JsValue::Object(v)) {
-                    "openai"
-                } else {
-                    "anthropic"
+                match vm2_slot::kind::normalize_vm_kind(&JsValue::Object(v)) {
+                    vm2_slot::kind::VmKind::Gemini => "gemini",
+                    kind => kind.platform(),
                 }
             })
             .unwrap_or("openai");
@@ -2537,17 +2536,15 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
     }
 
     async fn unrest_node(&self, vm_id: &str) {
-        let is_codex = self
+        let kind = self
             .vm_store
             .read(vm_id)
             .ok()
             .flatten()
-            .is_some_and(|v| vm2_slot::kind::is_codex_vm(&JsValue::Object(v)));
-        let node_key = if is_codex {
-            format!("codex_vm:{vm_id}")
-        } else {
-            format!("claude_vm:{vm_id}")
-        };
+            .map_or(vm2_slot::kind::VmKind::Claude, |v| {
+                vm2_slot::kind::normalize_vm_kind(&JsValue::Object(v))
+            });
+        let node_key = format!("{}:{vm_id}", kind.node_type());
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(node_key),
             model_scope: None,

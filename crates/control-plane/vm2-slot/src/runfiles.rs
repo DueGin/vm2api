@@ -668,6 +668,136 @@ pub fn ensure_run_dir(
     Ok(())
 }
 
+/// Open AGY runs as the slot user and consumes a root-owned, group-readable config.
+pub(crate) fn ensure_open_agy_dir(
+    path: &std::path::Path,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<fs::File> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)?;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)?;
+    protect_open_agy_dir(dir, mode, ids)
+}
+
+/// Resolve each guest-owned home component with a pinned parent descriptor.
+pub(crate) fn ensure_open_agy_child_dir(
+    parent: &fs::File,
+    name: &std::ffi::CStr,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let parent = parent.as_raw_fd();
+    // SAFETY: parent stays open for this call and name is NUL terminated.
+    if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o700) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    // SAFETY: same arguments as mkdirat. Ownership of a successful fd passes to File.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    protect_open_agy_dir(unsafe { fs::File::from_raw_fd(fd) }, 0o700, ids)
+}
+
+fn protect_open_agy_dir(
+    dir: fs::File,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<fs::File> {
+    dir.set_permissions(fs::Permissions::from_mode(mode))?;
+    if let Some((uid, gid)) = ids {
+        std::os::unix::fs::fchown(&dir, Some(uid), Some(gid))?;
+    }
+    Ok(dir)
+}
+
+/// Read only regular files with the expected owner and mode, without following guest-controlled links.
+pub(crate) fn read_open_agy_file(
+    path: &std::path::Path,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.mode() & 0o777 != mode
+        || ids.is_some_and(|(uid, gid)| meta.uid() != uid || meta.gid() != gid)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsafe Open AGY file permissions or ownership",
+        ));
+    }
+    let mut body = String::new();
+    file.take(2 * 1024 * 1024 + 1).read_to_string(&mut body)?;
+    if body.len() > 2 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Open AGY file exceeds size limit",
+        ));
+    }
+    Ok(Some(body))
+}
+
+/// Write with the final owner and mode before publishing. For new secrets, a concurrent
+/// writer must keep the same value, so publish with a link that cannot replace the winner.
+pub(crate) fn write_open_agy_file(
+    path: &std::path::Path,
+    body: &str,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+    replace: bool,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", random_hex(16)?));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        file.write_all(body.as_bytes())?;
+        if let Some((uid, gid)) = ids {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        if replace {
+            fs::rename(&tmp, path)
+        } else {
+            fs::hard_link(&tmp, path)
+        }
+    })();
+    if !replace || result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Read `internal.token` (trimmed) or mint `randomBytes(32).hex` (writeWorkerFiles).
 pub fn read_or_mint_token(token_path: &str) -> std::io::Result<String> {
     let existing = fs::read_to_string(token_path)

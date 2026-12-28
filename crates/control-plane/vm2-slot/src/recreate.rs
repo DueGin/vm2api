@@ -38,7 +38,8 @@ use crate::engine::{CragOpts, is_crag_v2, is_native_multisession_slot};
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsValue, js_trim};
 use crate::kind::{
-    ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
+    GEMINI_SLOT_ROLE, ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
+    is_gemini_vm,
     is_host_runtime, is_kvm_runtime, runtime_kind, str_or_empty,
 };
 use crate::naming::{
@@ -307,6 +308,11 @@ pub fn slot_kernel_alive(info: &InspectInfo, vm: &JsValue, kernel_socket_exists:
     }
     if is_codex_vm(vm) {
         return info.role.as_deref() == Some(CODEX_SLOT_ROLE);
+    }
+    // PID 1 is `sleep infinity`: the container stays up without a kernel (no login yet, or one
+    // that is being restarted), so a missing socket says nothing about it.
+    if is_gemini_vm(vm) {
+        return info.role.as_deref() == Some(GEMINI_SLOT_ROLE);
     }
     kernel_socket_exists
 }
@@ -987,6 +993,19 @@ mod tests {
             ]),
             init: true,
         }
+    }
+
+    #[test]
+    fn gemini_container_without_a_kernel_socket_is_kept() {
+        let vm = crate::json_bridge::from_serde(&serde_json::json!({
+            "id": "vm-7", "platform": "google", "runtime": {"type": "docker"}
+        }));
+        let mut info = base_info(&vm, &SlotEnv::empty(), true);
+        info.role = Some(GEMINI_SLOT_ROLE.into());
+        assert!(slot_kernel_alive(&info, &vm, false));
+        // A container of another role (the slot was rebuilt as Gemini) is replaced.
+        info.role = None;
+        assert!(!slot_kernel_alive(&info, &vm, true));
     }
 
     #[test]

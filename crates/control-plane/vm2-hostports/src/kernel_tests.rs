@@ -3379,3 +3379,51 @@ async fn spec_51_custom_kvm_mode_identification() {
     assert_eq!(res["ok"], true, "{res}");
     assert!(agent.connections.load(AtomicOrd::SeqCst) >= 2);
 }
+
+#[test]
+fn open_agy_launch_runs_the_guest_kernel_detached_with_slot_home() {
+    let (argv, opts) = open_agy_launch("/home/alice");
+    assert_eq!(
+        argv,
+        [
+            "/opt/kin-open-agy/kin-agy-kernel",
+            "--gateway-worker",
+            "--config",
+            "/run/kin/kernel.json"
+        ]
+    );
+    assert!(opts.detach);
+    for env in [
+        "HOME=/home/alice",
+        "XDG_CONFIG_HOME=/home/alice/.config",
+        "XDG_CACHE_HOME=/home/alice/.cache",
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+        "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22",
+    ] {
+        assert!(opts.env.contains(&env.to_owned()), "{env}");
+    }
+    assert!(KILL_WRAP_DATAPLANE.contains("*/kin-agy-kernel*"));
+}
+
+#[test]
+fn open_agy_health_accepts_native_readiness_without_a_claude_process() {
+    assert!(process_up(&json!({"engine":"open_agy"})));
+    for allow_missing in [true, false] {
+        assert!(runtime_ready(
+            &json!({"engine":"open_agy", "healthy":true}),
+            allow_missing
+        ));
+        assert!(runtime_ready(
+            &json!({"engine":"open_agy", "ready":true, "credential_ready":false}),
+            allow_missing
+        ));
+        assert!(!runtime_ready(
+            &json!({"engine":"open_agy", "ready":false, "ok":true}),
+            allow_missing
+        ));
+        assert!(!runtime_ready(
+            &json!({"engine":"open_agy", "ready":true, "healthy":false}),
+            allow_missing
+        ));
+    }
+}

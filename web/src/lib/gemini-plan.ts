@@ -42,6 +42,7 @@ export function isPlanHidden(vm: PlanHiddenSlot): boolean {
 export function slotGeminiPlanLabel(
   vm:
     | (NonNullable<PlanHiddenSlot> & {
+        open_agy?: GeminiPlanAccount
         gemini?: {
           account?: GeminiPlanAccount
           plan_hidden?: boolean | null
@@ -50,6 +51,6 @@ export function slotGeminiPlanLabel(
     | null
     | undefined
 ): string | null {
-  if (!vm?.gemini || isPlanHidden(vm)) return null
-  return geminiPlanLabel(vm.gemini.account)
+  if (isPlanHidden(vm)) return null
+  return geminiPlanLabel(vm?.gemini?.account ?? vm?.open_agy)
 }

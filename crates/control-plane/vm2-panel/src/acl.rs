@@ -360,6 +360,8 @@ fn user_vm_path_allowed(method: &str, path: &str) -> bool {
                     | "stop"
                     | "auto-stop/cancel"
                     | "recover"
+                    | "gemini/credential"
+                    | "gemini/refresh"
                     | "openai-quota/refresh"
                     | "openai-quota/reset"
                     | "claude-reset/query"

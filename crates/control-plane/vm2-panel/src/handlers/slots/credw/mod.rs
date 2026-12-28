@@ -13,6 +13,7 @@
 //! | `GET /vms/:id/seed-settings` | :8267 | seed.rs |
 //! | `PUT /vms/:id/seed-settings` | :8300 | seed.rs |
 //! | `POST /vms/:id/reset-fingerprint` | :7945 | fingerprint.rs |
+//! | `POST /vms/:id/gemini/{credential,refresh}` | — | gemini.rs |
 //!
 //! The import commit (`ctx.commitImportedOauth`, oauth/import-commit.mjs) is [`commit`]; the
 //! execution layer is [`port::SlotCredRuntime`]. Credential files are written only by vm2-oauth's
@@ -24,6 +25,7 @@ pub mod clear;
 pub mod commit;
 pub mod edit;
 pub mod fingerprint;
+pub mod gemini;
 pub mod import;
 pub mod port;
 pub mod refresh;

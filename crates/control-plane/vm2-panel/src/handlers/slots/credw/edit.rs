@@ -164,6 +164,9 @@ pub async fn put_credential(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&existing) {
+        return refused;
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
         return match cx
             .rt
@@ -249,6 +252,9 @@ pub async fn to_setup_token(
     let Some(mut existing) = read_existing(&cx, &id) else {
         return vm_not_found();
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&existing) {
+        return refused;
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(&existing)) {
         return err(
             409,

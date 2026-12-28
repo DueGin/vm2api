@@ -811,7 +811,7 @@ pub async fn warmup(
     };
     let id = seg4(&meta.path);
     let body = read_json_body_or_empty(body, 1 << 20).await;
-    if read_vm(&lc, &id).is_some_and(|v| is_codex(&v)) {
+    if read_vm(&lc, &id).is_some_and(|v| is_codex(&v) || super::gemini::is_gemini_vm_val(&v)) {
         return msg(400, "warmup 仅支持 Claude 槽位");
     }
     let routing = rt.routing();
@@ -1414,7 +1414,7 @@ pub async fn credentials_sync(
     }) else {
         return err(404, "vm_not_found", "VM not found");
     };
-    if is_codex(&vm) {
+    if is_codex(&vm) || super::gemini::is_gemini_vm_val(&vm) {
         return err(
             409,
             "credential_kind_mismatch",

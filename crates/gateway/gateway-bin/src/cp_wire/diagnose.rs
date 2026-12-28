@@ -251,6 +251,9 @@ pub fn record_check(vm: &Value) -> Value {
 /// Codex slots check `codex-credentials.json` (`accounts[0]`) and `vm.codex`; Claude slots check
 /// `vm.claude`, then an unexpired access token or no recorded refresh failure.
 pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) -> bool {
+    if vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+        return crate::cp_wire::inference::slot_has_credential(project_root, vm);
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         return crate::cp_routes::vm_codex::has_codex_credential(project_root, vm);
     }
@@ -267,6 +270,9 @@ pub fn vm_has_schedulable_credential(project_root: &Path, vm: &Value, now: f64) 
 /// `isCredentialRefreshFailed({ vm, now })` scoped to the slot's real platform so a Codex slot's
 /// `vm.claude` stub (`refresh_error: "credential_required"`) is never misread.
 pub fn vm_credential_refresh_failed(vm: &Value, now: f64) -> bool {
+    if vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+        return vm.pointer("/open_agy/auth_state") == Some(&json!("reauth_required"));
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         if vm.pointer("/codex/refresh_error").and_then(Value::as_str) == Some("oauth_revoked") {
             return true;
@@ -710,6 +716,29 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
             None,
         );
     }
+    if engine == "open_agy" {
+        let up = vm2_hostports::kernel::runtime_ready(health, false);
+        return match (up, has_credential) {
+            (true, _) => check("kernel", LABEL, "ok", None, "Open AGY 内核在线".into(), None),
+            // The kernel is only started once the slot is signed in.
+            (false, false) => check(
+                "kernel",
+                LABEL,
+                "skip",
+                None,
+                "未授权，Open AGY 内核尚未启动".into(),
+                None,
+            ),
+            (false, true) => check(
+                "kernel",
+                LABEL,
+                "error",
+                Some("kernel_unhealthy"),
+                "Open AGY 内核未响应".into(),
+                None,
+            ),
+        };
+    }
     if engine != "rust" {
         return check(
             "kernel",
@@ -863,7 +892,7 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
 /// `watchdogCheck(vm, engine, watchdog, internal)`.
 pub fn watchdog_check(engine: &str, fault: Option<&str>, restarts: usize, internal: bool) -> Value {
     const LABEL: &str = "自动恢复";
-    if engine != "rust" {
+    if !matches!(engine, "rust" | "open_agy") {
         return check(
             "watchdog",
             LABEL,
@@ -924,7 +953,7 @@ pub fn schedule_check(vm: &Value) -> Value {
 
 /// The diagnosis document (without `checked_at`, which the caller stamps).
 pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
-    let credential_available = f.has_credential && (f.engine != "codex" || !f.refresh_failed);
+    let credential_available = f.has_credential && (f.engine == "rust" || !f.refresh_failed);
     let mut checks = vec![
         record_check(vm),
         credential_check(credential_available, f.refresh_failed),
@@ -1101,10 +1130,10 @@ pub async fn diagnose_slot(
 ) -> Value {
     let now = vm2_jscompat::time::now_millis();
     let js_vm = from_serde(vm);
-    let engine = if vm2_slot::kind::is_codex_vm(&js_vm) {
-        "codex"
-    } else {
-        "rust"
+    let engine = match vm2_slot::kind::normalize_vm_kind(&js_vm) {
+        vm2_slot::kind::VmKind::Codex => "codex",
+        vm2_slot::kind::VmKind::Gemini => "open_agy",
+        vm2_slot::kind::VmKind::Claude => "rust",
     };
     // Only the pool config is read: a bounded read that answers the last copy while the prober or
     // an exit write holds `ctl` across its PostgreSQL save (an unbounded wait here made a diagnose

@@ -75,7 +75,7 @@ impl ChatTransport for InProcessChat {
             if let Ok(v) = http::HeaderValue::from_str(&body.len().to_string()) {
                 headers.insert(http::header::CONTENT_LENGTH, v);
             }
-            let mut builder = axum::http::Request::builder().method("POST").uri(req.path);
+            let mut builder = axum::http::Request::builder().method("POST").uri(req.path.as_ref());
             if let Some(h) = builder.headers_mut() {
                 *h = headers;
             }
@@ -550,7 +550,7 @@ impl Shared {
             45_000.0
         };
         let req = ChatRequest {
-            path: "/v1/messages/count_tokens",
+            path: "/v1/messages/count_tokens".into(),
             headers: vec![
                 ("content-type".into(), "application/json".into()),
                 ("authorization".into(), format!("Bearer {key}")),
@@ -612,7 +612,12 @@ impl Shared {
         let policy_now = self.policy.claude.load();
         let policy = &*policy_now;
         let gpt_policy = is_codex.then(|| self.gpt_policy.policy());
-        let default_model = if let Some(ref gp) = gpt_policy {
+        let is_gemini = vm.as_ref().is_some_and(vm2_monitors::gemini_chat::is_gemini_vm);
+        let default_model = if is_gemini {
+            let ids = self.policy.gemini_catalog_ids();
+            ids.into_iter()
+                .find(|id| id.contains("flash") && !id.contains("image"))
+        } else if let Some(ref gp) = gpt_policy {
             vm2_monitors::test_chat::default_gpt_test_model(gp)
         } else {
             vm2_monitors::test_chat::default_test_model(policy)

@@ -72,6 +72,17 @@ pub struct KernelPaths {
 /// `rustKernelPaths(exec)` over `workerPaths(exec)`.
 pub fn kernel_paths(exec: &KernelExec) -> KernelPaths {
     let id = exec.vm_id();
+    if vm2_slot::kind::is_gemini_vm(&vm2_slot::json_bridge::from_serde(&exec.vm)) {
+        let run_dir = exec
+            .home_dir()
+            .and_then(|h| h.parent().map(|p| p.join("run")));
+        return KernelPaths {
+            socket_path: run_dir.as_ref().map(|d| d.join("kernel.sock")),
+            token_path: run_dir.as_ref().map(|d| d.join("internal.token")),
+            config_path: run_dir.as_ref().map(|d| d.join("kernel.json")),
+            run_dir,
+        };
+    }
     let run_dir = if !exec.run_root.is_empty() && !id.is_empty() {
         Some(Path::new(&exec.run_root).join(id))
     } else if let Some(d) = exec.runtime_str("worker_run_dir") {
@@ -338,7 +349,10 @@ pub fn process_up(h: &Value) -> bool {
     }
     truthy(h.get("ok"))
         || num(h.get("status")) == 200.0
-        || h.get("engine").and_then(Value::as_str) == Some("rust")
+        || matches!(
+            h.get("engine").and_then(Value::as_str),
+            Some("rust" | "open_agy")
+        )
         || truthy(h.get("worker_version"))
 }
 

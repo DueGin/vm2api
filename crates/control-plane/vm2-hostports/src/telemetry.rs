@@ -1452,6 +1452,7 @@ fn vm_kind_label(kind: VmKind) -> &'static str {
     match kind {
         VmKind::Claude => "claude",
         VmKind::Codex => "codex",
+        VmKind::Gemini => "gemini",
     }
 }
 

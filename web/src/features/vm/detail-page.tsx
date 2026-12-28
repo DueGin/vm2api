@@ -22,7 +22,12 @@ import {
 import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
 import { untilNextPoll } from '@/lib/query-poll'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
-import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isDockerGeminiVm,
+  slotCodeOf,
+  slotDisplayTitle,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -175,29 +180,38 @@ export function VmDetailBody({
     ...vmQueryOptions(id),
     refetchInterval:
       wantedTab === 'seed'
-        ? ({ state }) => untilNextPoll(state, SEED_TAB_POLL_MS)
+        ? ({ state }) =>
+            isDockerGeminiVm(state.data?.vm)
+              ? false
+              : untilNextPoll(state, SEED_TAB_POLL_MS)
         : false,
   })
+  const slotList: Vm[] = slots.data?.items || []
+  const listVm = slotList.find((v) => v.id === id)
+  const detailVm = detail.data?.vm
+  const currentVm = detailVm ?? listVm
+  const dockerGemini = isDockerGeminiVm(currentVm)
+  const seedActive =
+    perms.admin && wantedTab === 'seed' && !!currentVm && !dockerGemini
   const seed = useQuery({
     ...vmSeedQueryOptions(id),
-    enabled: perms.admin && wantedTab === 'seed',
-    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
+    enabled: seedActive,
+    refetchInterval: seedActive ? SEED_TAB_POLL_MS : false,
   })
   const cragTelemetry =
     detail.data?.kernel?.telemetry?.state === 'launch_policy' ||
     detail.data?.vm?.resolved_dataplane === 'crag'
   const seedUploadLog = useQuery({
     ...vmSeedUploadLogQueryOptions(id),
-    enabled: perms.admin && wantedTab === 'seed' && seedDebug,
-    refetchInterval:
-      seedDebug && wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
+    enabled: seedActive && seedDebug,
+    refetchInterval: seedDebug && seedActive ? SEED_TAB_POLL_MS : false,
   })
   usePoolSeatStream()
 
   const desktopSupported =
     detail.data?.desktop_supported ??
     (!!detail.data?.vm && !isCodexVm(detail.data.vm))
-  const tabs = vmDetailTabs(perms).filter(
+  const tabs = vmDetailTabs(perms, currentVm).filter(
     (t) => t !== 'desktop' || desktopSupported
   )
   const tab = visibleTab(wantedTab, tabs)
@@ -210,9 +224,6 @@ export function VmDetailBody({
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const data = detail.data || {}
-  const slotList: Vm[] = slots.data?.items || []
-  const listVm = slotList.find((v) => v.id === id)
-  const detailVm = data.vm as Vm | undefined
   const rawVm = useMemo(
     () => (detailVm || listVm || { id }) as Vm,
     [detailVm, listVm, id]
@@ -516,7 +527,9 @@ export function VmDetailBody({
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
           <StatusMark tone={accountStatus(vm)} variant='pill' />
           {isCodexVm(vm) ? <OpenAiDegradationBadge vm={vm} /> : null}
-          {claudeTier(vm).key !== 'none' ? (
+          {dockerGemini ? (
+            <span className='text-xs text-muted-foreground'>Open AGY</span>
+          ) : claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
           ) : null}
           <Tooltip>
@@ -567,14 +580,16 @@ export function VmDetailBody({
                     : '有凭证时开机会重新开启调度'}
                 </TooltipContent>
               </Tooltip>
-              <Button
-                size='sm'
-                variant='outline'
-                loading={busy('/probe')}
-                onClick={() => act('/probe', {})}
-              >
-                探测
-              </Button>
+              {!dockerGemini ? (
+                <Button
+                  size='sm'
+                  variant='outline'
+                  loading={busy('/probe')}
+                  onClick={() => act('/probe', {})}
+                >
+                  探测
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -605,7 +620,9 @@ export function VmDetailBody({
           <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             <TabsTrigger value='account'>账号</TabsTrigger>
-            <TabsTrigger value='proxy'>代理</TabsTrigger>
+            {tabs.includes('proxy') ? (
+              <TabsTrigger value='proxy'>代理</TabsTrigger>
+            ) : null}
             {tabs.includes('test') ? (
               <TabsTrigger value='test'>测试</TabsTrigger>
             ) : null}
@@ -776,36 +793,38 @@ export function VmDetailBody({
                   <VmDesktopCard vm={vm} active={tab === 'desktop'} />
                 </TabsContent>
               ) : null}
-              <TabsContent value='seed' className='pt-4'>
-                {seed.data ? (
-                  <Suspense fallback={<p role='status'>正在加载种子策略…</p>}>
-                    <SeedPolicyCard
-                      key={id}
-                      seed={seed.data}
-                      slot={seedSlot}
-                      telemetry={kernel?.telemetry}
-                      cragTelemetry={cragTelemetry}
-                      saving={saveSeed.isPending}
-                      readError={seed.isError ? seed.error.message : null}
-                      debug={seedDebug}
-                      onDebug={setSeedDebug}
-                      uploadLog={seedUploadLog.data}
-                      uploadLoading={seedUploadLog.isPending && seedDebug}
-                      uploadError={
-                        seedUploadLog.isError
-                          ? seedUploadLog.error.message
-                          : null
-                      }
-                      proxyTimezone={proxy.geo?.timezone || ''}
-                      onSave={(next) => saveSeed.mutateAsync(next)}
-                    />
-                  </Suspense>
-                ) : (
-                  <p className='text-sm text-muted-foreground'>
-                    {seed.isError ? '种子策略读取失败' : '读取种子策略…'}
-                  </p>
-                )}
-              </TabsContent>
+              {tabs.includes('seed') ? (
+                <TabsContent value='seed' className='pt-4'>
+                  {seed.data ? (
+                    <Suspense fallback={<p role='status'>正在加载种子策略…</p>}>
+                      <SeedPolicyCard
+                        key={id}
+                        seed={seed.data}
+                        slot={seedSlot}
+                        telemetry={kernel?.telemetry}
+                        cragTelemetry={cragTelemetry}
+                        saving={saveSeed.isPending}
+                        readError={seed.isError ? seed.error.message : null}
+                        debug={seedDebug}
+                        onDebug={setSeedDebug}
+                        uploadLog={seedUploadLog.data}
+                        uploadLoading={seedUploadLog.isPending && seedDebug}
+                        uploadError={
+                          seedUploadLog.isError
+                            ? seedUploadLog.error.message
+                            : null
+                        }
+                        proxyTimezone={proxy.geo?.timezone || ''}
+                        onSave={(next) => saveSeed.mutateAsync(next)}
+                      />
+                    </Suspense>
+                  ) : (
+                    <p className='text-sm text-muted-foreground'>
+                      {seed.isError ? '种子策略读取失败' : '读取种子策略…'}
+                    </p>
+                  )}
+                </TabsContent>
+              ) : null}
             </>
           ) : null}
         </Tabs>

@@ -5,7 +5,7 @@ import type { Vm } from '@/types/panel-vm'
 import { ChevronRight, CircleCheck } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { healthSummary } from '@/lib/vm-health'
-import { slotCodeOf, slotListName } from '@/lib/vm-kind'
+import { isDockerGeminiVm, slotCodeOf, slotListName } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
@@ -159,28 +159,32 @@ function PlatformQuota({
               <VendorIcon pool={POOLS[key]} />
               <b>{PLATFORM_LABELS[key]}</b>
               <ChevronRight aria-hidden className='go' />
-              <span className='m-pair'>
-                {(['5h', '7d'] as const).map((window) => {
-                  const left = average(
-                    items.map((vm) => windowLeft(vm, window, now))
-                  )
-                  return (
-                    <span key={window} className='m-q'>
-                      <span>{window.toUpperCase()}</span>
-                      {left == null ? (
-                        <span>没有读数</span>
-                      ) : (
-                        <>
-                          <LeftTrack left={left} />
-                          <b data-level={quotaLevel(left)}>
-                            {Math.round(left)}%
-                          </b>
-                        </>
-                      )}
-                    </span>
-                  )
-                })}
-              </span>
+              {items.every(isDockerGeminiVm) ? (
+                <span>Open AGY · {items.length} 个容器</span>
+              ) : (
+                <span className='m-pair'>
+                  {(['5h', '7d'] as const).map((window) => {
+                    const left = average(
+                      items.map((vm) => windowLeft(vm, window, now))
+                    )
+                    return (
+                      <span key={window} className='m-q'>
+                        <span>{window.toUpperCase()}</span>
+                        {left == null ? (
+                          <span>没有读数</span>
+                        ) : (
+                          <>
+                            <LeftTrack left={left} />
+                            <b data-level={quotaLevel(left)}>
+                              {Math.round(left)}%
+                            </b>
+                          </>
+                        )}
+                      </span>
+                    )
+                  })}
+                </span>
+              )}
             </button>
           </li>
         ))}
@@ -284,7 +288,7 @@ export function TodoPage() {
         <PlatformQuota
           vms={slots}
           now={now}
-          showGoogle={isAdmin}
+          showGoogle={isAdmin || slots.some(isDockerGeminiVm)}
           onPick={(platform) => {
             patchPrefs({ platform, filter: MOBILE_VM_DEFAULTS.filter })
             void navigate({ to: '/vm' })

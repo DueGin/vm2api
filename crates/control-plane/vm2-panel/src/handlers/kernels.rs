@@ -352,7 +352,7 @@ async fn kernels(
                 me.is_some() && owner_of(&summary).as_deref() == me
             }
         };
-        if !visible || super::crag::is_codex(&summary) {
+        if !visible || !super::crag::is_claude(&summary) {
             continue;
         }
         let Some(id) = summary.get("id").and_then(Value::as_str) else {
@@ -938,7 +938,7 @@ async fn kernel_switch(
         Ok(p) => p,
         Err(e) => return err(400, "invalid_kernel_policy", &e),
     };
-    if super::crag::is_codex(&vm) || p8.slots.is_native_node(&vm) {
+    if !super::crag::is_claude(&vm) || p8.slots.is_native_node(&vm) {
         return err(
             400,
             "kernel_switch_unsupported",

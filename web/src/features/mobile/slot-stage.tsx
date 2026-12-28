@@ -1,4 +1,6 @@
 import { lazy, useMemo, type ReactNode } from 'react'
+import { Navigate } from '@tanstack/react-router'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import type { useVmSlots } from '@/features/vm/use-vm-slots'
 import {
   OnceOpened,
@@ -38,6 +40,7 @@ export function SlotStage({
   children: ReactNode
 }) {
   const { me, slots, vms, readOnly } = data
+  const current = slots.find((vm) => vm.id === opened?.id) ?? null
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
   return (
     <>
@@ -49,13 +52,17 @@ export function SlotStage({
       >
         {children}
         <OnceOpened open={opened != null}>
-          <VmSheet
-            vm={slots.find((vm) => vm.id === opened?.id) ?? null}
-            section={opened?.section}
-            order={order}
-            onOpen={onOpen}
-            onClose={() => onOpen(null)}
-          />
+          {current && isDockerGeminiVm(current) ? (
+            <Navigate to='/vm/$id' params={{ id: current.id }} />
+          ) : (
+            <VmSheet
+              vm={current}
+              section={opened?.section}
+              order={order}
+              onOpen={onOpen}
+              onClose={() => onOpen(null)}
+            />
+          )}
         </OnceOpened>
       </VmActionsProvider>
       {readOnly

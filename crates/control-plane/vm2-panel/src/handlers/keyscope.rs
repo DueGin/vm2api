@@ -409,6 +409,10 @@ pub fn vm_group_type(vm: &Value) -> &'static str {
             if !c.is_empty() { c } else { label("node_type") }
         }
     };
+    let gemini = |s: &str| matches!(s, "google" | "gemini" | "gemini_vm" | "gemini_env");
+    if gemini(&platform) || gemini(&family) || gemini(&kind) {
+        return "gemini";
+    }
     if codex(&platform) || codex(&family) || codex(&kind) {
         return "openai";
     }
@@ -766,8 +770,15 @@ pub fn assert_key_resource_ownership(
         }
     }
     for env in &policy.allowed_gemini_envs {
-        let owner = gemini_owner_map.get(env).map(String::as_str);
-        if !owner_matches(owner, scope) {
+        // A Docker slot is owned by its record; the owner map only lists host environments.
+        let slot = vms.iter().find(|v| {
+            get(v, "id").and_then(Value::as_str) == Some(env) && vm_group_type(v) == "gemini"
+        });
+        let owner = match slot {
+            Some(vm) => normalize_owner_id(get(vm, "owner_user_id")),
+            None => gemini_owner_map.get(env).cloned(),
+        };
+        if !owner_matches(owner.as_deref(), scope) {
             return Err(KeyError::new(
                 "scope_owner_mismatch",
                 format!("无权绑定非本归属域的 Gemini 环境: {env}"),

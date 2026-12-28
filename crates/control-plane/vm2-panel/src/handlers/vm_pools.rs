@@ -248,12 +248,19 @@ fn map_scheduler_sync_constraint(e: StoreError, remove: bool) -> StoreError {
     e
 }
 
-/// `isCodexVm(vm)`: GPT slots are not part of the Rust rewrite; only the recorded kind is read.
-fn is_codex_vm(vm: &Value) -> bool {
+/// The scheduler pool member type of a slot; only the recorded kind is read.
+fn slot_node_type(vm: &Value) -> &'static str {
     let s = |k: &str| vm.get(k).and_then(Value::as_str).unwrap_or("");
-    s("platform") == "openai"
+    if vm2_slot::kind::is_gemini_vm(&vm2_slot::json_bridge::from_serde(vm)) {
+        "gemini_env"
+    } else if s("platform") == "openai"
         || s("kind") == "codex"
         || vm.get("codex_kernel") == Some(&Value::Bool(true))
+    {
+        "codex_vm"
+    } else {
+        "claude_vm"
+    }
 }
 
 /// `disambiguateLegacyPoolSlug(baseSlug, poolId, isTaken)`.
@@ -412,9 +419,14 @@ fn build_synced_vm_pool_members(
     vm_ids: &[String],
     vms: &[Value],
 ) -> Vec<MemberRow> {
-    let is_vm = |t: &str| t == "claude_vm" || t == "codex_vm";
+    // A `gemini_env` member is a Docker slot unless it has the id of a host environment.
+    let is_vm = |m: &MemberRow| match m.node_type.as_str() {
+        "claude_vm" | "codex_vm" => true,
+        "gemini_env" => !is_gemini_env_id(&m.node_id),
+        _ => false,
+    };
     let (vm_rows, non_vm): (Vec<MemberRow>, Vec<MemberRow>) =
-        existing.into_iter().partition(|m| is_vm(&m.node_type));
+        existing.into_iter().partition(is_vm);
     let mut prev_by_vm: std::collections::HashMap<String, MemberRow> =
         std::collections::HashMap::new();
     for m in vm_rows {
@@ -429,13 +441,7 @@ fn build_synced_vm_pool_members(
             .rev()
             .find(|v| v.get("id").and_then(Value::as_str) == Some(vm_id.as_str()));
         let node_type = match (vm, prev) {
-            (Some(v), _) => {
-                if is_codex_vm(v) {
-                    "codex_vm".to_owned()
-                } else {
-                    "claude_vm".to_owned()
-                }
-            }
+            (Some(v), _) => slot_node_type(v).to_owned(),
             (None, Some(p)) => p.node_type.clone(),
             (None, None) => "claude_vm".to_owned(),
         };

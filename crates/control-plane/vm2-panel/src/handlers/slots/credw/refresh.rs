@@ -62,6 +62,16 @@ impl LifecycleSink for RuntimeLifecycle {
 /// routing Codex slots to `codex_refresh_credential` and Claude slots to `RefreshCoordinator`.
 pub async fn refresh_slot_for_admin(cx: &CommitCtx, id: &str, vm: &Value) -> Value {
     let rt = Arc::clone(&cx.rt);
+    if vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+        return match rt.gemini_refresh_credential(id).await {
+            Ok(data) => json!({ "ok": true, "vm_id": id, "data": data }),
+            Err(e) => json!({
+                "ok": false,
+                "vm_id": id,
+                "error": { "code": e.code, "message": e.message },
+            }),
+        };
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         return match rt.codex_refresh_credential(vm).await {
             Ok(data) => {
@@ -212,6 +222,9 @@ pub async fn refresh(
     let Some(vm) = read_existing(&cx, &id) else {
         return vm_not_found();
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&vm) {
+        return refused;
+    }
     let rt = Arc::clone(&cx.rt);
     if vm2_slot::kind::is_codex_vm(&from_serde(&vm)) {
         return match rt.codex_refresh_credential(&vm).await {

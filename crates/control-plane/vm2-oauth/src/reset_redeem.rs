@@ -160,7 +160,7 @@ fn load_account(host: &dyn ResetHost, vm_id: &str) -> Result<(Value, String), Va
         ])
         .filter(|v| truthy(Some(v))),
     );
-    if is_codex_vm(&vm) || is_api_key_mode(mode) {
+    if is_codex_vm(&vm) || crate::monitor::is_gemini_vm(&vm) || is_api_key_mode(mode) {
         return Err(fail(
             "CLAUDE_RESET_OAUTH_REQUIRED",
             "只有 Claude 完整 OAuth 槽可以兑换原生限额重置",

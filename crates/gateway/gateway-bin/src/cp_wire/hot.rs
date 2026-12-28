@@ -141,7 +141,12 @@ impl RoutingHooks for ProcessRoutingHooks {
         };
         let (mut updated, mut skipped, mut failed) = (0usize, 0usize, unreadable.len());
         for (id, raw) in records {
-            let is_target = |vm: &JsValue| vm2_slot::kind::is_codex_vm(vm) == (vendor == "openai");
+            let target = if vendor == "openai" {
+                vm2_slot::kind::VmKind::Codex
+            } else {
+                vm2_slot::kind::VmKind::Claude
+            };
+            let is_target = |vm: &JsValue| vm2_slot::kind::normalize_vm_kind(vm) == target;
             if !is_target(&JsValue::Object(raw.clone())) {
                 continue;
             }
@@ -416,7 +421,7 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
     let (mut updated, mut skipped) = (0u32, 0u32);
     for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
         let listed = JsValue::Object(rec.clone());
-        if vm2_slot::kind::is_codex_vm(&listed) {
+        if vm2_slot::kind::normalize_vm_kind(&listed) != vm2_slot::kind::VmKind::Claude {
             continue;
         }
         let id = rec.get("id").map(JsValue::to_js_string).unwrap_or_default();
@@ -425,7 +430,7 @@ pub fn sync_claude_kernel_configs(slots: &SlotPlane, host: &HostPlane, routing: 
             continue;
         };
         let vm = JsValue::Object(vm);
-        if vm2_slot::kind::is_codex_vm(&vm) {
+        if vm2_slot::kind::normalize_vm_kind(&vm) != vm2_slot::kind::VmKind::Claude {
             continue;
         }
         let owner = vm2_slot::owner::runtime_file_owner(&vm, env);
@@ -503,7 +508,7 @@ pub async fn reload_claude_kernels_when_idle(
     let mut waits = Vec::new();
     for (_, rec) in vm2_slot::vm_file::scan_vm_records(&slots.vm_store.vms_dir()).0 {
         let vm = JsValue::Object(rec.clone());
-        if vm2_slot::kind::is_codex_vm(&vm)
+        if vm2_slot::kind::normalize_vm_kind(&vm) != vm2_slot::kind::VmKind::Claude
             || vm.get("status").and_then(JsValue::as_str) != Some("running")
         {
             continue;

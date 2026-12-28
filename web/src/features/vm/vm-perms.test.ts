@@ -16,13 +16,14 @@ describe('vmPermsFor follows panel-acl roles', () => {
       test: true,
       testModels: true,
       usageQuery: true,
+      geminiCredential: true,
       credential: true,
       proxy: true,
       remove: true,
     })
   })
 
-  it('tenant can power and test a slot, but cannot reauth, manage proxies, or delete it', () => {
+  it('tenant can power, test and import Docker Gemini credentials on owned slots', () => {
     const p = vmPermsFor('user')
     expect(p.known).toBe(true)
     expect(p.admin).toBe(false)
@@ -32,6 +33,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
     // The backend only serves GET /api/panel/test-models to admins.
     expect(p.testModels).toBe(false)
     expect(p.usageQuery).toBe(true)
+    expect(p.geminiCredential).toBe(true)
     expect(p.credential).toBe(false)
     expect(p.proxy).toBe(false)
     expect(p.remove).toBe(false)
@@ -46,6 +48,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
       power: false,
       test: false,
       usageQuery: false,
+      geminiCredential: false,
       credential: false,
       proxy: true,
       remove: false,

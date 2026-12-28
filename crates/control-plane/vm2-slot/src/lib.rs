@@ -96,6 +96,7 @@ pub mod machine_spec;
 pub mod maintain;
 pub mod naming;
 pub mod official_cc;
+pub mod open_agy_cred;
 pub mod owner;
 pub mod package;
 pub mod package_import;

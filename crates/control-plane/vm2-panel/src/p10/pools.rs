@@ -977,6 +977,11 @@ fn is_codex_vm(vm: &Value) -> bool {
     vm2_slot::kind::is_codex_vm(&as_js(vm))
 }
 
+/// The pool member type of a slot.
+fn slot_node_type(vm: &Value) -> &'static str {
+    vm2_slot::kind::normalize_vm_kind(&as_js(vm)).node_type()
+}
+
 /// `resolveKernelDataplane(vm, routing)`.
 fn kernel_dataplane(vm: &Value, routing: &Value) -> Value {
     vm2_slot::engine::resolve_kernel_dataplane(&as_js(vm), &as_js(routing))
@@ -990,6 +995,9 @@ pub fn runtime_kind_of_vm(vm: Option<&Value>, routing: &Value) -> Value {
     };
     if is_codex_vm(vm) {
         return json!("codex");
+    }
+    if slot_node_type(vm) == "gemini_env" {
+        return json!("gemini");
     }
     if let Some(k) = vm.get("runtime_kind").and_then(Value::as_str) {
         if k == "crag" || k == "cli-node" {
@@ -1168,11 +1176,7 @@ pub fn normalize_member_list(
         if node_type == "claude_vm" || node_type == "codex_vm" {
             match vm_by_id.get(&node_id) {
                 Some(vm) => {
-                    let expected = if is_codex_vm(vm) {
-                        "codex_vm"
-                    } else {
-                        "claude_vm"
-                    };
+                    let expected = slot_node_type(vm);
                     if expected != node_type {
                         return Err(bad(
                             "member_type_mismatch",
@@ -1332,6 +1336,12 @@ pub async fn build_live_ctx(
         let id = js_trim(&id).to_owned();
         if !id.is_empty() {
             gemini_by_id.insert(id, env);
+        }
+    }
+    // Docker Gemini slots are pool members of the same type, described by their own summary.
+    for (id, vm) in &vm_by_id {
+        if slot_node_type(vm) == "gemini_env" {
+            gemini_by_id.insert(id.clone(), crate::handlers::slots::gemini::pool_env(vm));
         }
     }
     let mut penalties: HashMap<String, (i64, String)> = HashMap::new();
@@ -2241,7 +2251,9 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         // Host inventories can outlive a binding. Only a live verdict can open a
         // host slot. Standalone AI Plan members have no host inventory entry.
         let has_verdict = lnv("health_verdict").is_some_and(|v| v["gemini"].is_object());
-        let schedulable = if has_verdict {
+        // A Docker slot is not tested by the host: the scheduler's own admission decides.
+        let docker = ev("docker_slot") == Some(&Value::Bool(true));
+        let schedulable = if has_verdict || docker {
             lnv("schedulable") == Some(&Value::Bool(true))
                 && lnv("availability_state").and_then(Value::as_str) == Some("available")
         } else {
@@ -2253,7 +2265,11 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
             nn(lnv("unschedulable_reason"))
                 .or_else(|| lnv("unavailable_reasons")?.get(0))
                 .cloned()
-                .unwrap_or(json!("model_test_pending"))
+                .unwrap_or(json!(if docker {
+                    "node_unavailable"
+                } else {
+                    "model_test_pending"
+                }))
         };
         let (state, restricted, rr, ur) = two_state(
             ln,
@@ -2297,7 +2313,7 @@ pub fn enrich_member(member: &Value, ctx: &LiveCtx, live: &dyn PoolLive) -> Valu
         put("provider", json!("google"));
         put("plan_tier", first_truthy(&[ev("plan_tier"), ev("tier")]));
         put("protocol", json!("google"));
-        put("dataplane", json!("crag-gemini"));
+        put("dataplane", json!(if docker { "open_agy" } else { "crag-gemini" }));
         put("runtime_kind", json!("gemini"));
         put(
             "weight_tier_mode",

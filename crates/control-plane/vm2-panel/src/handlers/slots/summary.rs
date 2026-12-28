@@ -1351,6 +1351,9 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     );
     let mut out = o.build();
     limits.project(&mut out, is_codex);
+    if super::gemini::is_gemini_vm_val(vm) {
+        super::gemini::overlay_summary(&mut out, vm);
+    }
     out
 }
 

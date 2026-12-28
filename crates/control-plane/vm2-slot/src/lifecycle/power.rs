@@ -725,7 +725,10 @@ impl SlotLifecycle {
                     return Err(changed_grant());
                 }
             } else {
-                self.deps.scheduler.unrest_node(&format!("claude_vm:{id}"));
+                let node_type = crate::kind::normalize_vm_kind(&vm_val).node_type();
+                self.deps
+                    .scheduler
+                    .unrest_node(&format!("{node_type}:{id}"));
             }
             let key = recovered
                 .as_ref()

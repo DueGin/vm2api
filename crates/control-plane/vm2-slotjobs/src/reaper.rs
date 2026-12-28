@@ -139,6 +139,11 @@ fn email_of(vm: &JsObject) -> JsValue {
                 .and_then(|c| c.get("email"))
                 .filter(|v| v.truthy())
         })
+        .or_else(|| {
+            vm.get("open_agy")
+                .and_then(|c| c.get("email"))
+                .filter(|v| v.truthy())
+        })
         .or_else(|| vm.get("email").filter(|v| v.truthy()));
     clean(pick, 254)
 }
@@ -397,11 +402,7 @@ impl DeadSlotReaper {
             .await
             .unwrap_or_else(|| vm.clone());
         let latest_stop = sanitize(latest.get("auto_stop")).unwrap_or_else(|| auto.clone());
-        let node_type = if provider(&latest) == "openai" {
-            "codex_vm"
-        } else {
-            "claude_vm"
-        };
+        let node_type = normalize_vm_kind(&JsValue::Object(latest.clone())).node_type();
         let reason = latest
             .get("unschedulable")
             .and_then(|u| u.get("reason"))

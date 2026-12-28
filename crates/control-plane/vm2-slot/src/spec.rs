@@ -37,9 +37,9 @@ use crate::jscompat_local::json::{
 };
 use crate::jscompat_local::path as jspath;
 use crate::kind::{
-    ModeOpts, RuntimeKind, guest_safe_locale, is_codex_vm, is_crag_debian13_kernel,
-    is_custom_kvm_mode, is_custom_os_slot, runtime_kind, slot_guest_uid_gid, slot_user,
-    str_or_empty, trimmed,
+    GEMINI_SLOT_ROLE, ModeOpts, RuntimeKind, guest_safe_locale, is_codex_vm,
+    is_crag_debian13_kernel, is_custom_kvm_mode, is_custom_os_slot, is_gemini_vm, runtime_kind,
+    slot_guest_uid_gid, slot_user, str_or_empty, trimmed,
 };
 use crate::naming::{
     CRAG_HOST_MOUNT, container_name, crag_subscription_public_dir, display_name, docker_slot_image,
@@ -75,6 +75,37 @@ pub const DEFAULT_KVM_AGENT_VSOCK_PORT: u32 = 7071;
 pub const DEFAULT_KVM_STORE_MODE: &str = "auto";
 pub const LXCFS_PROC_DIR: &str = "/var/lib/lxcfs/proc";
 pub const LXCFS_PROC_FILES: [&str; 4] = ["cpuinfo", "meminfo", "stat", "uptime"];
+pub const OPEN_AGY_GUEST_BIN_DIR: &str = "/opt/kin-open-agy";
+pub const OPEN_AGY_GUEST_CLI: &str = "/opt/kin-open-agy/agy";
+
+pub fn open_agy_bin_dir(project_root: &str, env: &SlotEnv) -> String {
+    let configured = env.trimmed("KIN_OPEN_AGY_BIN_DIR");
+    if !configured.is_empty() {
+        return configured;
+    }
+    let project_dir = jspath::join(&[project_root, "bin", "open-agy"]);
+    let installed_dir = "/usr/local/lib/vm2api-gemini/bin";
+    let has_binaries = |dir: &str| {
+        ["kin-agy-kernel", "agy"]
+            .iter()
+            .all(|bin| std::path::Path::new(dir).join(bin).is_file())
+    };
+    if !has_binaries(&project_dir) && has_binaries(installed_dir) {
+        installed_dir.to_owned()
+    } else {
+        project_dir
+    }
+}
+
+pub fn open_agy_guest_env(home: &str) -> Vec<String> {
+    vec![
+        "AGY_CLI_DISABLE_AUTO_UPDATE=true".to_owned(),
+        "SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22".to_owned(),
+        format!("XDG_CONFIG_HOME={home}/.config"),
+        format!("XDG_CACHE_HOME={home}/.cache"),
+    ]
+}
+
 pub const DOCKER_GUEST_BIN_DIR: &str = "/usr/local/bin";
 pub const KVM_GUEST_BIN_DIR: &str = "/opt/kin-guest/usr/local/bin";
 pub const CRAG_V2_SECCOMP_FILE: &str = "crag-v2-seccomp.json";
@@ -1079,7 +1110,7 @@ pub fn slot_container_command(
     wrap_kernel: bool,
     env: &SlotEnv,
 ) -> Vec<String> {
-    if is_codex_vm(vm) {
+    if is_codex_vm(vm) || is_gemini_vm(vm) {
         return vec!["sleep".into(), "infinity".into()];
     }
     let exe = if wrap_kernel {
@@ -1243,6 +1274,8 @@ pub fn build_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
 
 fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     let (vm, routing, env, h, s) = (i.vm, i.routing, i.env, i.host, i.slot);
+    let gemini = is_gemini_vm(vm);
+    let claude = !gemini && !is_codex_vm(vm);
     let cpus = slot_docker_cpus(vm)?;
     let id = str_or_empty(vm.get("id"));
     let kernel = str_or_empty(vm.get("kernel"));
@@ -1273,8 +1306,13 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Restart(slot_restart_policy(vm, routing).into()));
     // dockerSlotResourceArgs
     let limits = slot_creation_limits(vm, routing, &opts, env);
-    a.push(RunArg::Memory(limits.memory.clone()));
-    a.push(RunArg::MemorySwap(limits.memory.clone()));
+    let memory = if gemini && memory_mib(&limits.memory) < 1024.0 {
+        "1g".to_owned()
+    } else {
+        limits.memory.clone()
+    };
+    a.push(RunArg::Memory(memory.clone()));
+    a.push(RunArg::MemorySwap(memory));
     if let Some(high) = limits.memory_high() {
         a.push(RunArg::MemoryReservation(high));
     }
@@ -1292,7 +1330,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         path: "/tmp".into(),
         opts: format!(
             "rw,noexec,nosuid,size={}",
-            if native { "64m" } else { "32m" }
+            if native || gemini { "64m" } else { "32m" }
         ),
     });
     // cragDockerSandboxArgs
@@ -1319,6 +1357,19 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             key: "kin.vm.role".into(),
             value: crate::recreate::CODEX_SLOT_ROLE.into(),
         });
+    }
+    if gemini {
+        a.push(RunArg::Label {
+            key: "kin.vm.role".into(),
+            value: GEMINI_SLOT_ROLE.into(),
+        });
+        let dir = open_agy_bin_dir(&h.project_root, env);
+        let source = if std::path::Path::new(&dir).starts_with(&h.project_root) {
+            h.host_of(&dir)
+        } else {
+            dir
+        };
+        a.push(vol(source, OPEN_AGY_GUEST_BIN_DIR, true));
     }
     // dockerSlotUserArgs
     let user = slot_user(vm, &mode, env);
@@ -1411,7 +1462,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         }
     }
     // Do not mount Linux sysfs DMI into macOS-projected Docker slots (avoids Linux DMI vs darwin mismatch).
-    let is_macos_slot = s.macos.is_some() && !is_codex_vm(vm);
+    let is_macos_slot = s.macos.is_some() && claude;
     if !is_macos_slot && s.physical_persona.sys_dmi_id && h.sys_dmi_id {
         a.push(vol(
             h.host_of(&jspath::join(&[&computer_dir, "system", "dmi", "id"])),
@@ -1458,7 +1509,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     // Standard Docker Claude slots also bind-mount `managed-settings.d` (for `10-slot-preset.json`)
     // and the live `claude-code-spec.json` so `cli-node` / Official CC always see current slot preset
     // and spec defaults instead of falling back to bundled 2.1.337 constants.
-    if !is_codex_vm(vm) {
+    if claude {
         if !(is_custom_os && s.custom.managed_settings) && s.physical_persona.managed_settings_d {
             let dir = jspath::join(&[
                 &computer_dir,
@@ -1476,7 +1527,7 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     // The macOS projection: `/Users/<user>` (same host dir as the Linux home), read-only
     // `/System` and `/Library` from the computer (top-level mounts: the root is read-only).
-    let macos = s.macos.as_ref().filter(|_| !is_codex_vm(vm));
+    let macos = s.macos.as_ref().filter(|_| claude);
     if let Some(m) = macos {
         a.push(RunArg::Tmpfs {
             path: "/Users".into(),
@@ -1527,8 +1578,12 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Env(format!("HOME={user_home}")));
     a.push(RunArg::Env(format!("USER={user}")));
     a.push(RunArg::Env(format!("LOGNAME={user}")));
-    a.push(RunArg::Env(format!("CLAUDE_CONFIG_DIR={claude_dir}")));
-    if !is_codex_vm(vm) && s.physical_persona.claude_code_spec {
+    if gemini {
+        a.extend(open_agy_guest_env(&user_home).into_iter().map(RunArg::Env));
+    } else {
+        a.push(RunArg::Env(format!("CLAUDE_CONFIG_DIR={claude_dir}")));
+    }
+    if claude && s.physical_persona.claude_code_spec {
         a.push(RunArg::Env(format!(
             "KIN_CLAUDE_CODE_SPEC_PATH={CLAUDE_CODE_SPEC_GUEST_PATH}"
         )));
@@ -2140,6 +2195,70 @@ mod tests {
             } if t == target => Some((source.as_str(), *readonly)),
             _ => None,
         })
+    }
+
+    #[test]
+    fn gemini_docker_spec_uses_open_agy_with_slot_isolation() {
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("platform", "google")
+                .with("kernel", "ubuntu-24.04")
+                .with("machine", JsObject::new().with("memory", "256m"))
+                .with("proxy", JsObject::new().with("id", "proxy-1")),
+        );
+        let env = SlotEnv::empty().with("KIN_OPEN_AGY_BIN_DIR", "/outside/bin");
+        let slot = SlotFacts {
+            computer_mac: "02:aa:bb:cc:dd:ee".into(),
+            computer_hostname: "linux-pc".into(),
+            physical_persona: PhysicalPersonaFacts {
+                proc_cpuinfo: true,
+                proc_meminfo: true,
+                managed_settings_d: true,
+                claude_code_spec: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let spec = build_spec(&SpecInput {
+            vm: &vm,
+            routing: &JsValue::object(),
+            env: &env,
+            host: &host(),
+            slot: &slot,
+            zone: "UTC",
+            image: start_image(&vm, &env),
+        })
+        .unwrap();
+        assert_eq!(spec.cmd, ["sleep", "infinity"]);
+        assert_eq!(spec.memory(), Some("1g"));
+        assert!(spec.labels().contains(&("kin.vm.role", "gemini")));
+        assert_eq!(
+            mount(&spec.args, OPEN_AGY_GUEST_BIN_DIR),
+            Some(("/outside/bin", true))
+        );
+        for target in [
+            "/run/kin",
+            "/home/kincli",
+            "/etc/hostname",
+            "/proc/cpuinfo",
+            "/proc/meminfo",
+        ] {
+            assert!(mount(&spec.args, target).is_some(), "{target}");
+        }
+        for target in [CUSTOM_OS_MANAGED_SETTINGS_D, CLAUDE_CODE_SPEC_GUEST_PATH] {
+            assert!(mount(&spec.args, target).is_none(), "{target}");
+        }
+        assert!(
+            spec.to_run_argv()
+                .contains(&"/tmp:rw,noexec,nosuid,size=64m".into())
+        );
+        assert_eq!(spec.network(), "kin-eg-proxy-1");
+        assert_eq!(spec.env_value("CLAUDE_CONFIG_DIR"), None);
+        assert_eq!(
+            spec.env_value("XDG_CONFIG_HOME"),
+            Some("/home/kincli/.config")
+        );
     }
 
     /// `LANG` / `LC_ALL` carry a locale the guest image compiles (the stock images only

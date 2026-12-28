@@ -1,5 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import type { PanelRole } from '@/types/panel-auth'
+import type { Vm } from '@/types/panel-vm'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { meQueryOptions } from '@/features/auth/queries'
 
 /** VM 页面按角色能做的事，对齐后端 `vm2-panel/src/acl.rs`。 */
@@ -17,6 +19,8 @@ export type VmPerms = {
   testModels: boolean
   /** 手动刷新官方额度：管理员及槽位属主。 */
   usageQuery: boolean
+  /** Docker Gemini 的账号导入和模型刷新，租户仅限自己的槽位。 */
+  geminiCredential: boolean
   /** oauth/*、导入凭证、额度刷新、重置券、诊断与恢复服务。租户只查看。 */
   credential: boolean
   /** 槽位出口页。租户不开放代理。 */
@@ -33,6 +37,7 @@ const NONE: VmPerms = {
   test: false,
   testModels: false,
   usageQuery: false,
+  geminiCredential: false,
   credential: false,
   proxy: false,
   remove: false,
@@ -51,6 +56,7 @@ export function vmPermsFor(
       test: true,
       testModels: true,
       usageQuery: true,
+      geminiCredential: true,
       credential: true,
       proxy: true,
       remove: true,
@@ -63,6 +69,7 @@ export function vmPermsFor(
       power: true,
       test: true,
       usageQuery: true,
+      geminiCredential: true,
       credential: false,
       proxy: false,
     }
@@ -85,11 +92,14 @@ export function useVmPerms(override?: VmPerms): VmPerms {
 export type VmDetailTab =
   'overview' | 'account' | 'proxy' | 'test' | 'ops' | 'desktop' | 'seed'
 
-export function vmDetailTabs(perms: VmPerms): VmDetailTab[] {
+export function vmDetailTabs(perms: VmPerms, vm?: Vm): VmDetailTab[] {
   const tabs: VmDetailTab[] = ['overview', 'account']
   if (perms.proxy) tabs.push('proxy')
   if (perms.test) tabs.push('test')
-  if (perms.admin) tabs.push('ops', 'desktop', 'seed')
+  if (perms.admin) {
+    tabs.push('ops')
+    if (!isDockerGeminiVm(vm)) tabs.push('desktop', 'seed')
+  }
   return tabs
 }
 

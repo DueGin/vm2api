@@ -154,9 +154,17 @@ pub fn has_credential_presence(claude: Option<&Value>) -> bool {
     has_access_presence(claude) || has_refresh_presence(claude)
 }
 
+/// A slot signed in to Google: `agy` keeps that login alive, and none of its tokens belong to an
+/// Anthropic endpoint.
+pub fn is_gemini_vm(vm: &Value) -> bool {
+    vm2_sched_helpers::slot::kind::is_gemini_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
+        vm,
+    ))
+}
+
 /// `isCredentialRefreshTarget` (Codex is gone from vm2d, so there is no Codex guard).
 pub fn is_credential_refresh_target(vm: &Value, ipv6_enabled: bool) -> bool {
-    if !truthy(vm.get("id")) {
+    if !truthy(vm.get("id")) || is_gemini_vm(vm) {
         return false;
     }
     if !has_refresh_presence(vm.get("claude")) && !truthy(vm.get("has_refresh")) {
@@ -248,7 +256,7 @@ pub fn is_upgrade_parked(vm: &Value) -> bool {
 
 /// `isLocalCredentialLinkTarget`.
 pub fn is_local_credential_link_target(vm: &Value) -> bool {
-    if !truthy(vm.get("id")) || truthy(vm.get("node_id")) {
+    if !truthy(vm.get("id")) || truthy(vm.get("node_id")) || is_gemini_vm(vm) {
         return false;
     }
     if HARD_DOWN.contains(&js::str_or_empty(vm.get("status")).to_lowercase().as_str()) {
@@ -466,6 +474,7 @@ impl RefreshMonitor {
         }
         for vm in vms.iter().filter(|vm| {
             truthy(vm.get("node_id"))
+                && !is_gemini_vm(vm)
                 && vm.get("status") == Some(&json!("running"))
                 && (has_credential_presence(vm.get("claude")) || has_credential_presence(Some(vm)))
         }) {

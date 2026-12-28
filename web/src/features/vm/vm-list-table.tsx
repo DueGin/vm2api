@@ -23,6 +23,8 @@ import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
 import {
   isCodexVm,
+  isDockerGeminiVm,
+  isGeminiVm,
   slotCodeOf,
   slotCustomName,
   slotDisplayTitle,
@@ -80,7 +82,11 @@ import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
-import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
+import {
+  DockerGeminiChips,
+  PlatformMark,
+  SlotCodeBadge,
+} from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
@@ -169,8 +175,11 @@ function rowData(vm: Vm, now: number): RowData {
     seatsUsed: occ ? occ.used : null,
     seatsMax: occ ? occ.max : null,
     queue:
-      vm.gemini && vm.queue_depth == null ? null : Number(vm.queue_depth) || 0,
-    inflight: vm.gemini && vm.inflight == null ? null : vmRequestingCount(vm),
+      isGeminiVm(vm) && vm.queue_depth == null
+        ? null
+        : Number(vm.queue_depth) || 0,
+    inflight:
+      isGeminiVm(vm) && vm.inflight == null ? null : vmRequestingCount(vm),
     spend: total.cost,
     tokens: d7.tokens,
     perReq: week.req > 0 && d7.cost ? d7.cost / week.req : null,
@@ -198,7 +207,9 @@ const SORT_VALUE = {
       ? r.vm.gemini.models_discovered
         ? geminiModelAvailability(r.vm.gemini).availableCount
         : null
-      : leftOf('fable')(r),
+      : isDockerGeminiVm(r.vm)
+        ? (r.vm.open_agy?.models?.length ?? null)
+        : leftOf('fable')(r),
   today: (r: RowData) => r.today.req,
   seats: (r: RowData) =>
     !r.hasSeats || r.seatsUsed == null
@@ -336,6 +347,7 @@ function unavailableReasonDetail(
     extractDetailText(vm.unschedulable_detail),
     vm.gemini?.disabled_reason,
     vm.gemini?.last_error,
+    vm.open_agy?.last_error,
     vm.gemini?.account?.error_message,
     vm.gemini?.account_health?.reason,
     finding?.message,
@@ -397,6 +409,7 @@ function IdentityCell({
           {slotListName(vm)}
         </button>
         <div className='sub'>
+          <DockerGeminiChips vm={vm} />
           <TierBadge vm={vm} />
           <span className='shrink-0'>
             {credEndpointLabel(
@@ -425,6 +438,15 @@ function InstanceCell({ vm }: { vm: Vm }) {
   const type = (vm.runtime as { type?: unknown } | undefined)?.type
   const { revealNode } = usePanelCapabilities()
   const node = slotNodeLabel(vm, revealNode)
+  if (isDockerGeminiVm(vm))
+    return (
+      <div>
+        Docker · Open AGY
+        <div className='sub ve-ell' title={node}>
+          {node}
+        </div>
+      </div>
+    )
   return (
     <div className='min-w-0'>
       <div>
@@ -635,6 +657,7 @@ function QuotaCell({
   window: '5h' | '7d' | 'fable'
   now: number
 }) {
+  if (isDockerGeminiVm(r.vm)) return NONE
   if (r.quota.kind === 'text') {
     return (
       <span className='ve-3' title={`${r.quota.title}：${r.quota.detail}`}>
@@ -817,6 +840,16 @@ function GeminiModelsCell({ r, now }: { r: RowData; now: number }) {
 
 function PlatformCell({ r, now }: { r: RowData; now: number }) {
   if (r.vm.gemini) return <GeminiModelsCell r={r} now={now} />
+  if (isDockerGeminiVm(r.vm)) {
+    const info = r.vm.open_agy
+    return (
+      <span title={info?.models?.join(' · ')}>
+        {info?.models_discovered
+          ? info.models.length + ' 个模型'
+          : '待拉取模型'}
+      </span>
+    )
+  }
   if (isCodexVm(r.vm)) return <DegradationCell vm={r.vm} now={now} />
   return <QuotaCell r={r} window='fable' now={now} />
 }
@@ -984,10 +1017,12 @@ const COLS: Record<string, Col> = {
 export function SlotExtra({ vm, now }: { vm: Vm; now: number }) {
   const r = rowData(vm, now)
   const readOnly = useVmActions().readOnly === true
-  const scope = vm.gemini ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
+  const scope = isGeminiVm(vm) ? 'gemini' : isCodexVm(vm) ? 'gpt' : 'claude'
   const item = (id: string, node: ReactNode = COLS[id].cell(r, now)) => (
     <div key={id}>
-      <dt>{colLabel(id, scope)}</dt>
+      <dt>
+        {id === 'fable' && isDockerGeminiVm(vm) ? '模型' : colLabel(id, scope)}
+      </dt>
       <dd>{node}</dd>
     </div>
   )
@@ -1220,10 +1255,16 @@ export function VmTable({
   const now = useNow()
   const { order, hidden, firstWidth, widths, setOrder, setFirstWidth } = columns
   const readOnly = useVmActions().readOnly === true
+  const dockerOnly = vms.length > 0 && vms.every(isDockerGeminiVm)
   const shown = useMemo(
     () =>
-      order.filter((id) => !hidden.includes(id) && colAllowed(id, readOnly)),
-    [order, hidden, readOnly]
+      order.filter(
+        (id) =>
+          !hidden.includes(id) &&
+          colAllowed(id, readOnly) &&
+          !(dockerOnly && (id === '5h' || id === '7d'))
+      ),
+    [order, hidden, readOnly, dockerOnly]
   )
   const [dragging, setDragging] = useState<string | null>(null)
   const [drop, setDrop] = useState<{
@@ -1488,7 +1529,10 @@ export function VmTable({
                     )
                 }}
               >
-                {sortLabel(id, colLabel(id, scope))}
+                {sortLabel(
+                  id,
+                  dockerOnly && id === 'fable' ? '模型' : colLabel(id, scope)
+                )}
                 <ColResizer
                   id={id}
                   width={widths[id]}

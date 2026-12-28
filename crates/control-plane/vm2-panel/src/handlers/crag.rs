@@ -420,13 +420,13 @@ async fn slot_license_inner(
             &fail_body("vm_not_found", "vm not found"),
         );
     };
-    let codex = is_codex(&vm);
-    if codex || deps.slots.is_native_node(&vm) {
+    let other_kind = !is_claude(&vm);
+    if other_kind || deps.slots.is_native_node(&vm) {
         return json(
             StatusCode::BAD_REQUEST,
             &fail_body(
                 "crag_v2_unsupported_placement",
-                if codex {
+                if other_kind {
                     "请选择 Claude 虚拟机"
                 } else {
                     "CRAG v2 不支持 macOS 原生节点"
@@ -529,10 +529,10 @@ fn truthy(v: Option<&Value>) -> bool {
     crate::jscompat_local::truthy(v)
 }
 
-/// `isCodexVm(vm)` (vm-kind.mjs `normalizeVmKind`): the Rust panel has no Codex slots, but a
-/// stray record still gets Node's answer.
-pub(crate) fn is_codex(vm: &Value) -> bool {
-    vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm))
+/// Only a Claude slot can run a CRAG kernel or hold its license.
+pub(crate) fn is_claude(vm: &Value) -> bool {
+    let kind = vm2_slot::kind::normalize_vm_kind(&vm2_slot::json_bridge::from_serde(vm));
+    kind == vm2_slot::kind::VmKind::Claude
 }
 
 /// `isKvmRuntime(vm)` (runtime-kind.mjs).

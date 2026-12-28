@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { ChevronDown, Fingerprint } from 'lucide-react'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -93,6 +94,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
   } = props
 
   const [showFingerprint, setShowFingerprint] = useState(false)
+  const gemini = isDockerGeminiVm(vm)
+  const needsLogin = gemini && vm.open_agy?.auth_state !== 'authorized'
   const selectedFingerprintModel = model || models[0]?.id || ''
   return (
     <>
@@ -168,57 +171,63 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
               onChange={(event) => onPromptChange(event.target.value)}
             />
           </div>
-          <div className='space-y-1.5'>
-            <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
-            {isCodex ? (
-              <Select
-                value={reasoningEffort}
-                onValueChange={onReasoningEffortChange}
-              >
-                <SelectTrigger className='w-40'>
-                  <SelectValue placeholder='medium' />
-                </SelectTrigger>
-                <SelectContent>
-                  {CODEX_EFFORTS.map((item) => (
-                    <SelectItem key={item.id} value={item.id}>
-                      {item.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : (
-              <Input
-                type='number'
-                min={1}
-                max={128000}
-                className='w-32'
-                value={maxTokens}
-                onChange={(event) => {
-                  const value = Number(event.target.value)
-                  onMaxTokensChange(
-                    !Number.isFinite(value) || value <= 0
-                      ? 8192
-                      : Math.min(128000, Math.max(1, Math.floor(value)))
-                  )
-                }}
-              />
-            )}
-          </div>
+          {gemini ? null : (
+            <div className='space-y-1.5'>
+              <Label>{isCodex ? '思考档位' : '思考预算'}</Label>
+              {isCodex ? (
+                <Select
+                  value={reasoningEffort}
+                  onValueChange={onReasoningEffortChange}
+                >
+                  <SelectTrigger className='w-40'>
+                    <SelectValue placeholder='medium' />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CODEX_EFFORTS.map((item) => (
+                      <SelectItem key={item.id} value={item.id}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Input
+                  type='number'
+                  min={1}
+                  max={128000}
+                  className='w-32'
+                  value={maxTokens}
+                  onChange={(event) => {
+                    const value = Number(event.target.value)
+                    onMaxTokensChange(
+                      !Number.isFinite(value) || value <= 0
+                        ? 8192
+                        : Math.min(128000, Math.max(1, Math.floor(value)))
+                    )
+                  }}
+                />
+              )}
+            </div>
+          )}
           <div className='space-y-1'>
             <Label>凭证</Label>
             <p className='text-xs text-muted-foreground'>
-              {isCodex
-                ? 'GPT OAuth · Codex kernel / OpenAI Responses'
-                : credType === 'none'
-                  ? '无凭证 · 测试会被拒绝，请先导入凭证'
-                  : `${credTypeLabel(credType)}${
-                      credType === 'setup-token' || credType === 'apikey'
-                        ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
-                        : ' · 按官方 Claude Code 请求形态测试'
-                    }`}
+              {gemini
+                ? needsLogin
+                  ? '请先在「账号」页完成 Google 授权'
+                  : 'Google OAuth · Open AGY'
+                : isCodex
+                  ? 'GPT OAuth · Codex kernel / OpenAI Responses'
+                  : credType === 'none'
+                    ? '无凭证 · 测试会被拒绝，请先导入凭证'
+                    : `${credTypeLabel(credType)}${
+                        credType === 'setup-token' || credType === 'apikey'
+                          ? ' · 按通用兼容接口测试，不要求官方 Claude Code 客户端特征'
+                          : ' · 按官方 Claude Code 请求形态测试'
+                      }`}
             </p>
           </div>
-          {isCodex ? null : (
+          {gemini || isCodex ? null : (
             <div className='space-y-1'>
               <Label>内核</Label>
               <p className='text-xs text-muted-foreground'>
@@ -228,10 +237,14 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             </div>
           )}
           <div className='flex gap-2'>
-            <Button onClick={onTest} disabled={running} loading={running}>
+            <Button
+              onClick={onTest}
+              disabled={running || needsLogin}
+              loading={running}
+            >
               开始测试
             </Button>
-            {canRefreshModels ? (
+            {canRefreshModels && !gemini ? (
               <Button
                 variant='ghost'
                 onClick={onRefreshModels}
@@ -241,7 +254,7 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
               </Button>
             ) : null}
           </div>
-          {schedule}
+          {gemini ? null : schedule}
         </CardContent>
       </Card>
       <TestChatResultCard result={result} running={running} vm={vm} />

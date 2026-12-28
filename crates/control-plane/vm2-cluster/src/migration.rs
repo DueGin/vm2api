@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use vm2_slot::capacity::{VM_MEMORY_OPTIONS, slot_memory};
 use vm2_slot::engine::resolve_kernel_dataplane;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
-use vm2_slot::kind::{RuntimeKind, is_codex_vm, runtime_kind};
+use vm2_slot::kind::{RuntimeKind, VmKind, normalize_vm_kind, runtime_kind};
 use vm2_slot::schedule_state::{apply_clear_hold, apply_hold};
 use vm2_slot::vm_file::{Patch, VmStore, is_valid_vm_id};
 
@@ -67,7 +67,7 @@ pub fn migration_request(
         return Err(migration_error("vm_not_found", "槽位不存在", 404));
     };
     let v = JsValue::Object(vm.clone());
-    if runtime_kind(&v) != RuntimeKind::Kvm || is_codex_vm(&v) {
+    if runtime_kind(&v) != RuntimeKind::Kvm || normalize_vm_kind(&v) != VmKind::Claude {
         return Err(migration_error(
             "migration_unsupported",
             "仅支持 Claude KVM 槽",

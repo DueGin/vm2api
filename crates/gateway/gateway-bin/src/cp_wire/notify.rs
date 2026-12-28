@@ -1269,7 +1269,7 @@ impl ProcessPorts {
             if let Some(lic) = p8.licenses.as_ref() {
                 for summary in p8.slots.list() {
                     let (kp, _) = vm2_notify::snapshot::normalize_vm_kind(&summary);
-                    if kp == "openai" {
+                    if kp != "anthropic" {
                         continue;
                     }
                     let Some(id) = summary.get("id").and_then(Value::as_str) else {

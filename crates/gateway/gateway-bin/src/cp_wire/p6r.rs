@@ -2636,24 +2636,28 @@ impl P6Runtime {
         (self.on_resync)("official_cc_stats");
     }
 
-    /// Codex-aware scheduler node key (`codex_vm:<id>` for Codex slots, `claude_vm:<id>` otherwise).
-    pub fn slot_provider(&self, vm_id: &str) -> &'static str {
-        let is_codex = self
-            .slots
+    fn slot_kind(&self, vm_id: &str) -> vm2_slot::kind::VmKind {
+        self.slots
             .vm_store
             .read(vm_id)
             .ok()
             .flatten()
-            .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
-        if is_codex { "openai" } else { "anthropic" }
+            .map_or(vm2_slot::kind::VmKind::Claude, |vm| {
+                vm2_slot::kind::normalize_vm_kind(&JsValue::Object(vm))
+            })
     }
 
-    pub fn node_key(&self, vm_id: &str) -> String {
-        if self.slot_provider(vm_id) == "openai" {
-            format!("codex_vm:{vm_id}")
-        } else {
-            format!("claude_vm:{vm_id}")
+    /// The slot-code registry's provider name.
+    pub fn slot_provider(&self, vm_id: &str) -> &'static str {
+        match self.slot_kind(vm_id) {
+            vm2_slot::kind::VmKind::Gemini => "gemini",
+            kind => kind.platform(),
         }
+    }
+
+    /// The slot's scheduler node key (`claude_vm:` / `codex_vm:` / `gemini_env:`).
+    pub fn node_key(&self, vm_id: &str) -> String {
+        format!("{}:{vm_id}", self.slot_kind(vm_id).node_type())
     }
 
     pub async fn apply_tier_limits(&self, vm_id: &str, conc: Option<f64>, rpm: Option<f64>) {
@@ -2820,6 +2824,22 @@ impl P6Runtime {
 
     fn slot_dir(&self, id: &str) -> PathBuf {
         self.project_root().join("vms").join(id)
+    }
+
+    fn docker_gemini(&self) -> crate::cp_wire::gemini_docker::DockerGemini {
+        use crate::cp_wire::gemini_docker::{DockerGemini, DockerGuest};
+        DockerGemini {
+            lifecycle: self.slots.lifecycle.clone(),
+            guest: Arc::new(DockerGuest {
+                docker: self.host.docker.clone(),
+                supervisor: self.host.supervisor.clone(),
+                env: self.host.env.clone(),
+            }),
+            project_root: self.host.project_root.clone(),
+            env: self.host.env.clone(),
+            on_resync: self.on_resync.clone(),
+            now_ms: Arc::new(now_ms),
+        }
     }
 
     fn ensure_slot_value(
@@ -3495,6 +3515,8 @@ impl SlotFleetRuntime for P6Runtime {
             json!({ "scheduled": false, "reason": if e == "no_exit" { "no_exit" } else { "start_failed" } })
         } else if vm2_slot::kind::is_codex_vm(&JsValue::Object(js.clone())) {
             json!({ "scheduled": false, "reason": "gpt_slot" })
+        } else if vm2_slot::kind::is_gemini_vm(&JsValue::Object(js.clone())) {
+            json!({ "scheduled": false, "reason": "gemini_slot" })
         } else if !has_cred {
             json!({ "scheduled": false, "reason": "no_credential" })
         } else if !vm2_slot::official_cc::can_official_cc(&js) {
@@ -4073,13 +4095,8 @@ impl SlotOpsRuntime for P6Runtime {
     }
     async fn test_models(&self, vm_id: &str, platform: &str, refresh: bool) -> Value {
         let slot_kind = if !vm_id.is_empty() {
-            self.slots.vm_store.read(vm_id).ok().flatten().map(|vm| {
-                if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
-                    "openai"
-                } else {
-                    "anthropic"
-                }
-            })
+            let vm = self.slots.vm_store.read(vm_id).ok().flatten();
+            vm.map(|vm| vm2_slot::kind::normalize_vm_kind(&JsValue::Object(vm)).platform())
         } else {
             None
         };
@@ -5118,6 +5135,68 @@ impl SlotCredRuntime for P6Runtime {
         if let Some(u) = self.usage.get() {
             u.probe_now(vm_id, "post_import");
         }
+    }
+
+    // ------------------------------------------------------------------ Docker Gemini slots
+
+    async fn gemini_import_credential(
+        &self,
+        vm_id: &str,
+        oauth: Value,
+        actor: &str,
+        load_source: &str,
+    ) -> Result<Value, CodexCredError> {
+        let cx = self.docker_gemini();
+        let done =
+            crate::cp_wire::gemini_docker::commit_docker_gemini_oauth(&cx, vm_id, oauth).await?;
+        // What the scheduler learned about the previous credential does not hold for this one.
+        self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(format!("gemini_env:{vm_id}")),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: false,
+            credential_replaced: true,
+        });
+        if done.swapped {
+            self.engine_delete_sticky(vm_id);
+        }
+        let name = done.vm.get("name").and_then(Value::as_str);
+        let slot = self.ensure_slot_value(vm_id, done.email.as_deref(), name);
+        let key = match &done.email {
+            Some(email) => format!("gemini:email:{}", email.to_lowercase()),
+            None => format!("gemini:slot:{vm_id}"),
+        };
+        self.slots
+            .tracker
+            .call(TrackerCall::CredentialLoaded(vm2_oauth::lifecycle::CredentialLoaded {
+                slot_id: vm2_slot::slot_code::canonical_slot_id(vm_id, "gemini"),
+                provider: "gemini".into(),
+                credential_key: key,
+                auth_method: "oauth".into(),
+                external_account_id: None,
+                email: done.email.clone(),
+                owner_user_id: done.vm["owner_user_id"].as_str().map(str::to_owned),
+                load_source: Some(load_source.to_owned()),
+                actor: Some(actor.to_owned()),
+                slot_code: slot.and_then(|s| s["slot_code"].as_str().map(str::to_owned)),
+                healthy: done.vm["schedulable"] != false,
+            }));
+        if let Some(b) = self.billing.get() {
+            b.invalidate_slot_bindings();
+        }
+        Ok(json!({ "email": done.email, "models": done.models }))
+    }
+
+    async fn gemini_refresh_credential(&self, vm_id: &str) -> Result<Value, CodexCredError> {
+        let done = self.docker_gemini().refresh(vm_id).await?;
+        if let Some(email) = &done.email {
+            SlotCredRuntime::sync_slot_metadata(self, vm_id, Some(email), false);
+        }
+        Ok(json!({ "email": done.email, "models": done.models }))
+    }
+
+    async fn gemini_clear_credential(&self, vm: &Value) -> Result<Vec<String>, CodexCredError> {
+        self.docker_gemini().clear(vm).await
     }
 
     // ------------------------------------------------------------------ PR #4294 Codex OAuth flows

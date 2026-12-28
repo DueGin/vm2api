@@ -2,11 +2,12 @@ import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import { expiresAtToMs } from '@/lib/fable-status'
 import { pct } from '@/lib/format'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
   isRestrictedSchedule,
   vmManuallyOff,
+  vmSessionOccupancy,
 } from '@/lib/vm-status'
 import { fableRow } from '@/features/vm/usage-meter'
 import { degradationKey } from './openai-degradation-state'
@@ -148,7 +149,7 @@ export function leftPct(used: number): number {
 
 /** 5H → 7D → Fable；Codex 若为自定义周期（如 24h）或仅探测到 7d 的单周号则只按实际窗口展示；Gemini API Key 无订阅窗口。 */
 export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
-  if (vm.gemini?.auth_method === 'api_key') return []
+  if (isDockerGeminiVm(vm) || vm.gemini?.auth_method === 'api_key') return []
   const codex = isCodexVm(vm) ? vm.codex_usage : undefined
   const mode = codexWindowMode(vm)
   const read = (w: WindowReadout): WindowReadout => {
@@ -212,7 +213,12 @@ export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
 
 /** GPT 的会话窗口会在请求结束后保留，不能用 session_active 代替在途请求。 */
 export function rackCapacity(vm: Vm) {
-  if (!vm.gemini && isCodexVm(vm)) {
+  if (isGeminiVm(vm)) {
+    const occ = vmSessionOccupancy(vm)
+    if (occ?.max == null) return null
+    return { kind: 'gemini' as const, used: occ.used, max: occ.max }
+  }
+  if (isCodexVm(vm)) {
     const max = vm.max_concurrency
     if (max == null || !Number.isSafeInteger(max) || max <= 0) return null
     const n = vm.inflight
@@ -221,9 +227,8 @@ export function rackCapacity(vm: Vm) {
   }
   if (vm.seats_max == null) return null
   return {
-    kind: vm.gemini ? ('gemini' as const) : ('claude' as const),
-    used:
-      vm.gemini && vm.seats_used == null ? null : Number(vm.seats_used) || 0,
+    kind: 'claude' as const,
+    used: Number(vm.seats_used) || 0,
     max: vm.seats_max,
   }
 }

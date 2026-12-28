@@ -19,7 +19,7 @@ use vm2_slot::capacity::{
 };
 use vm2_slot::engine::CragOpts;
 use vm2_slot::env::SlotEnv;
-use vm2_slot::kind::{RuntimeKind, is_codex_vm, is_kvm_runtime, runtime_kind};
+use vm2_slot::kind::{RuntimeKind, VmKind, is_kvm_runtime, normalize_vm_kind, runtime_kind};
 
 use crate::js::to_js;
 
@@ -137,7 +137,7 @@ pub fn booked_mib(vm: &Value, routing: &Value, policy: &AutoPlacement, env: &Slo
         .as_deref()
         .map_or(0.0, memory_mib);
     let capacity = slot_capacity_config(&jr, None, &CragOpts::none(), env);
-    if !capacity.enabled || is_codex_vm(&jv) || is_kvm_runtime(&jv) {
+    if !capacity.enabled || normalize_vm_kind(&jv) != VmKind::Claude || is_kvm_runtime(&jv) {
         return limit.max(reserve);
     }
     if slot_plan_of(&jv) == "default" {

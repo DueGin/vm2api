@@ -17,6 +17,7 @@ pub const SLOT_ENV_KEYS: &[&str] = &[
     "KIN_VM_UID_BASE",
     "KIN_VM_GID",
     "KIN_SLOT_RUN_ROOT",
+    "KIN_OPEN_AGY_BIN_DIR",
     "KIN_KVM_MODE",
     "KIN_OS_RUNTIME_MODE",
     "KIN_DATA_DIR",

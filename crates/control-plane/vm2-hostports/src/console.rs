@@ -30,8 +30,43 @@ use vm2_slot::docker_engine::ExecSpec;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::from_serde;
-use vm2_slot::kind::ModeOpts;
+use vm2_slot::kind::{ModeOpts, is_gemini_vm};
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_cmd, slot_exec_container};
+use vm2_slot::spec::{OPEN_AGY_GUEST_BIN_DIR, OPEN_AGY_GUEST_CLI};
+
+const OPEN_AGY_LOGIN_SCRIPT: &str = include_str!("open_agy_login.py");
+
+fn open_agy_login_command(action: &str, token: &str) -> Vec<String> {
+    vec![
+        "python3".into(),
+        "-c".into(),
+        OPEN_AGY_LOGIN_SCRIPT.into(),
+        action.into(),
+        config_dir(token),
+    ]
+}
+
+fn read_open_agy_login_result(code: i32, stdout: &str) -> Result<Value, (Option<String>, String)> {
+    let oauth = serde_json::from_str::<Value>(stdout).ok().filter(|v| {
+        code == 0
+            && v.get("provider").and_then(Value::as_str) == Some("gemini")
+            && v.get("unified").is_some_and(Value::is_boolean)
+            && v.get("token_json").is_some_and(|doc| {
+                // agy nests the OAuth token; an older layout is flat.
+                let token = doc.get("token").unwrap_or(doc);
+                ["access_token", "refresh_token"].into_iter().any(|key| {
+                    let field = token.get(key).and_then(Value::as_str);
+                    field.is_some_and(|t| !t.trim().is_empty())
+                })
+            })
+    });
+    oauth.ok_or_else(|| {
+        (
+            Some("gemini_login_token_missing".into()),
+            "Gemini 授权未产生有效的 OAuth 凭据".into(),
+        )
+    })
+}
 
 /// `LOGIN_STEP_TIMEOUT_MS`.
 pub const LOGIN_STEP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -306,7 +341,14 @@ impl SlotConsole for DockerSlotConsole {
         let Some(vm) = self.slot.get(vm_id) else {
             return SlotShellCheck::Missing;
         };
-        if vm2_slot::kind::is_codex_vm(&Self::js(&vm)) {
+        let js = Self::js(&vm);
+        if is_gemini_vm(&js) {
+            return SlotShellCheck::Ok {
+                exit_ready: self.exit_ready(&vm),
+                cli_bin: Some(OPEN_AGY_GUEST_CLI.into()),
+            };
+        }
+        if vm2_slot::kind::is_codex_vm(&js) {
             return SlotShellCheck::NoContainer;
         }
         if self.slot.native(&vm) {
@@ -322,6 +364,39 @@ impl SlotConsole for DockerSlotConsole {
         let Some(vm) = self.slot.get(vm_id) else {
             return Err(("vm_not_found".into(), "vm not found".into()));
         };
+        let js = Self::js(&vm);
+        if is_gemini_vm(&js) {
+            let docker = self
+                .docker
+                .docker_for(&vm)
+                .await
+                .map_err(|m| ("docker_unavailable".into(), m))?;
+            let container = slot_exec_container(&js);
+            let running = if crate::host::node_id(&vm).is_some() {
+                docker
+                    .inspect_container(&container)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|info| info.pointer("/State/Running") == Some(&Value::Bool(true)))
+            } else {
+                self.slot.local_running(&vm).await
+            };
+            if !running {
+                return Err((
+                    "container_not_ready".into(),
+                    "虚拟机尚未运行，请先启动再打开终端".into(),
+                ));
+            }
+            let argv = ["test".into(), "-x".into(), OPEN_AGY_GUEST_CLI.into()];
+            if !self.probe_auth_cli(&docker, &vm, &container, &argv).await {
+                return Err((
+                    "open_agy_cli_missing".into(),
+                    "Gemini 容器中的 agy 不可执行".into(),
+                ));
+            }
+            return Ok(());
+        }
         self.assert_auth_login_ready(&vm).await.map(|_| ())
     }
 
@@ -341,6 +416,9 @@ impl SlotConsole for DockerSlotConsole {
             {
                 return SyncOutcome::Skipped;
             }
+        }
+        if is_gemini_vm(&Self::js(&current)) {
+            return SyncOutcome::Ok;
         }
         match self.slot.prepare_client_credentials(&current).await {
             Err(()) => SyncOutcome::Threw,
@@ -369,7 +447,12 @@ impl SlotConsole for DockerSlotConsole {
         let js = Self::js(&vm);
         let docker = self.docker.docker_for(&vm).await?;
         let container = slot_exec_container(&js);
-        let cli = self.slot.cli_bin(&vm);
+        let gemini = is_gemini_vm(&js);
+        let cli = if gemini {
+            OPEN_AGY_GUEST_CLI.into()
+        } else {
+            self.slot.cli_bin(&vm)
+        };
         // Register before the exec so a reap after a failed open still finds the session.
         self.sessions.lock().insert(
             token.to_owned(),
@@ -389,7 +472,23 @@ impl SlotConsole for DockerSlotConsole {
         let user_home = vm2_slot::kind::slot_home(&js, &mode, &self.env);
         let user_name = vm2_slot::kind::slot_user(&js, &mode, &self.env);
         let claude_dir = vm2_slot::kind::slot_claude_dir(&js, &mode, &self.env);
-        let (cmd, extra_env) = if login {
+        let (cmd, extra_env) = if gemini && login {
+            let mut cmd = open_agy_login_command("login", token);
+            cmd.push(
+                vm2_slot::kernel_config::open_agy_installation_id(&js)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            cmd.push(cli.clone());
+            (cmd, Vec::new())
+        } else if gemini {
+            (
+                vec!["/bin/bash".into(), "-l".into()],
+                vec![format!(
+                    "PATH={OPEN_AGY_GUEST_BIN_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                )],
+            )
+        } else if login {
             vm2_oauth::native_login::native_login_launch(&cli, &config_dir(token))
         } else {
             let l = crate::shell::panel_shell_launch(&cli, Some(&user_home))?;
@@ -515,7 +614,12 @@ impl SlotConsole for DockerSlotConsole {
         };
         let deadline = deadline.unwrap_or_else(|| Instant::now() + self.commit_deadline);
         let run = async {
-            let argv = vm2_oauth::native_login::native_login_read_argv(&config_dir(token));
+            let gemini = is_gemini_vm(&Self::js(&vm));
+            let argv = if gemini {
+                open_agy_login_command("read", token)
+            } else {
+                vm2_oauth::native_login::native_login_read_argv(&config_dir(token))
+            };
             let read = self
                 .capture(
                     &docker,
@@ -533,16 +637,19 @@ impl SlotConsole for DockerSlotConsole {
                 }
                 Err(e) => return Err((Some(e.code.to_owned()), e.message)),
             };
-            let oauth = vm2_oauth::native_login::read_native_login_result(
-                code,
-                &stdout,
-                self.slot.now_ms(),
-            )
-            .map_err(|e| (Some(e.code.to_string()), e.message.to_string()))?;
+            let oauth = if gemini {
+                read_open_agy_login_result(code, &stdout)?
+            } else {
+                vm2_oauth::native_login::read_native_login_result(code, &stdout, self.slot.now_ms())
+                    .map_err(|e| (Some(e.code.to_string()), e.message.to_string()))?
+            };
             let existing = self.slot.get(vm_id);
             let moved = existing.as_ref().is_none_or(|e| {
                 e.get("node_id") != vm.get("node_id")
                     || slot_exec_container(&Self::js(e)) != container
+                    || (gemini
+                        && (!is_gemini_vm(&Self::js(e))
+                            || e.get("slot_generation") != vm.get("slot_generation")))
             });
             if moved {
                 return Err((None, "虚拟机已迁移或删除，请重新生成授权链接".to_owned()));
@@ -695,6 +802,60 @@ mod tests {
         fn now_ms(&self) -> i64 {
             0
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_terminal_checks_the_open_agy_executable() {
+        let dir = std::env::temp_dir().join(format!(
+            "gemini-console-{}",
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = start_mock_docker(&dir.join("docker.sock"), |cmd, _| {
+            let ok = cmd == ["test", "-x", "/opt/kin-open-agy/agy"];
+            (if ok { 0 } else { 1 }, String::new(), String::new())
+        });
+        let vm =
+            json!({"id":"vm-7", "platform":"google", "proxy":{"id":"px-local","kind":"local"}});
+        let console = DockerSlotConsole::new(
+            Arc::new(PathSlot {
+                vm,
+                env: SlotEnv::empty(),
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        );
+        assert!(
+            matches!(console.check_shell("vm-7"), SlotShellCheck::Ok { exit_ready: true, cli_bin: Some(bin) } if bin == OPEN_AGY_GUEST_CLI)
+        );
+        assert_eq!(console.check_claude("vm-7").await, Ok(()));
+        assert!(matches!(
+            console.sync_credentials("vm-7").await,
+            SyncOutcome::Ok
+        ));
+        assert_eq!(docker.exec_calls.lock().unwrap().len(), 1);
+        drop(docker);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_terminal_validates_import_envelope() {
+        let payload =
+            json!({"provider":"gemini", "unified": true, "token_json": {"refresh_token":"sample"}});
+        assert_eq!(
+            read_open_agy_login_result(0, &payload.to_string()).unwrap(),
+            payload
+        );
+        let nested = json!({"provider":"gemini", "unified": false,
+            "token_json": {"token": {"access_token":"sample"}, "auth_method":"consumer"}});
+        assert_eq!(
+            read_open_agy_login_result(0, &nested.to_string()).unwrap(),
+            nested
+        );
+        assert!(read_open_agy_login_result(1, &payload.to_string()).is_err());
+        let empty =
+            json!({"provider":"gemini", "unified": false, "token_json": {"access_token":" "}});
+        assert!(read_open_agy_login_result(0, &empty.to_string()).is_err());
     }
 
     #[tokio::test]

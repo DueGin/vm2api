@@ -911,7 +911,12 @@ impl SchedulerControl for EngineSchedulerControl {
         for m in &members {
             let member_owner: Option<&str> = match m.node_type.as_str() {
                 "claude_vm" | "codex_vm" => vm_owners.get(&m.node_id).and_then(|o| o.as_deref()),
-                "gemini_env" => gemini_owners.get(&m.node_id).map(String::as_str),
+                // A Docker slot is owned like any other slot; the owner table only knows the
+                // host's environments.
+                "gemini_env" => match vm_owners.get(&m.node_id) {
+                    Some(owner) => owner.as_deref(),
+                    None => gemini_owners.get(&m.node_id).map(String::as_str),
+                },
                 _ => None,
             };
             if is_master || owner_matches(&scope, member_owner) {

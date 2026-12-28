@@ -66,7 +66,8 @@ pub fn needs_gemini_members_sync(
     // A missing binding, or one whose `api_key` / `resources` changed, needs a config push.
     for env in envs {
         let id = env_node_id(env);
-        if id.is_empty() {
+        // A Docker slot has no binding; its record change already rebuilds the snapshot.
+        if id.is_empty() || crate::gemini_docker::is_docker_env(env) {
             continue;
         }
         let key = format_node_key("gemini_env", &id);

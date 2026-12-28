@@ -1,0 +1,277 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { Vm, VmOpenAgyInfo } from '@/types/panel-vm'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { credEndpointOf, credTypeOf, supportsOfficialCc } from '@/lib/cred-type'
+import {
+  isDockerGeminiVm,
+  isGeminiVm,
+  isHostGeminiVm,
+  kindFromModel,
+  platformLabel,
+  slotCodeOf,
+  vmKindOf,
+} from '@/lib/vm-kind'
+import { accountStatus, availabilityStateOf, mainPoolOf } from '@/lib/vm-status'
+import { parseGeminiAccountImportText } from '@/features/import/gemini-account-import'
+import {
+  resolveCreateVmDefaults,
+  resolveCreateVmRuntime,
+} from './create-vm-form'
+import { slotKernel } from './dataplane-contract'
+import { VmTestPanel } from './detail-test-tab'
+import { GeminiDockerLogin } from './gemini-docker-login'
+import { geminiSlot } from './gemini-slot'
+import { normalizeVmConfig } from './machine-spec'
+import { mergeSeatVm } from './use-pool-seat-stream'
+import { geminiTestModels, useVmTestChat } from './use-vm-test-chat'
+import { DockerGeminiChips } from './vm-account-identity'
+import { allowedAction, slotAction, slotQuota } from './vm-brief-model'
+import { vmDetailTabs, vmPermsFor } from './vm-perms'
+import { rackCapacity, vmWindows } from './vm-rack-model'
+import { filterVms } from './vm-table'
+
+const info: VmOpenAgyInfo = {
+  auth_state: 'authorized',
+  auth_method: 'oauth',
+  email: 'gemini@example.com',
+  principal_email: null,
+  project_id: null,
+  plan: 'Google AI Pro',
+  models: ['gemini-custom', 'gemini-3-flash'],
+  models_discovered: true,
+  runtime_ready: true,
+  billing_ready: true,
+  kernel_backend: 'open_agy',
+  docker_slot: true,
+  credential_generation: 1,
+  authorized_at: null,
+  last_checked_at: null,
+  last_error: null,
+}
+const docker: Vm = {
+  id: 'vm-02',
+  slot_seq: 2,
+  platform: 'google',
+  family: 'gemini',
+  dataplane: 'open_agy',
+  runtime_type: 'docker',
+  open_agy: info,
+  has_token: true,
+}
+const host = geminiSlot({
+  id: 'host',
+  name: 'Host Gemini',
+  proxy_id: 'proxy-01',
+  auth_state: 'authorized',
+  auth_method: 'oauth',
+  runtime_ready: true,
+  billing_ready: true,
+  kernel_version: '0.3.0',
+  created_at: null,
+  updated_at: null,
+  models: ['gemini-3-flash'],
+  account: null,
+})
+
+function TestPanel({ vm }: { vm: Vm }) {
+  const props = useVmTestChat(vm)
+  return <VmTestPanel vm={vm} credType={credTypeOf(vm)} {...props} />
+}
+
+describe('Docker Open AGY slots', () => {
+  it('groups host and Docker together but keeps the host API discriminator exclusive', () => {
+    expect(filterVms([host, docker, { id: 'a' }], '', 'all', 'gemini')).toEqual(
+      [host, docker]
+    )
+    expect(filterVms([host, docker], '', 'all', 'claude')).toEqual([])
+    expect(filterVms([host, docker], 'Open AGY', 'all')).toEqual([docker])
+    expect(isGeminiVm(host)).toBe(true)
+    expect(isHostGeminiVm(host)).toBe(true)
+    expect(isDockerGeminiVm(host)).toBe(false)
+    expect(isDockerGeminiVm(docker)).toBe(true)
+    expect(isHostGeminiVm(docker)).toBe(false)
+    expect(mainPoolOf(docker)).toBe('google')
+    expect(slotCodeOf(docker)).toBe('g-02')
+  })
+
+  it('recognizes all supported Gemini hints and never exposes Claude quota or bootstrap', () => {
+    for (const hint of [
+      { platform: 'google' },
+      { platform: 'gemini' },
+      { family: 'gemini' },
+      { kind: 'gemini' },
+      { dataplane: 'open_agy' as const },
+      { open_agy: info },
+    ]) {
+      expect(vmKindOf({ id: 'slot', ...hint })).toBe('gemini')
+    }
+    expect(kindFromModel('gemini-3-flash', 'openai')).toBe('gemini')
+    expect(kindFromModel('', 'google')).toBe('gemini')
+    expect(platformLabel(docker)).toBe('Gemini')
+    expect(slotKernel(docker).label).toBe('Open AGY')
+    expect(credEndpointOf(docker)).toBe('oauth')
+    expect(supportsOfficialCc(docker)).toBe(false)
+    expect(vmWindows(docker, Date.now())).toEqual([])
+    expect(slotQuota(docker, Date.now())).toMatchObject({
+      kind: 'text',
+      title: '已发现 2 个模型',
+    })
+    const chips = renderToStaticMarkup(<DockerGeminiChips vm={docker} />)
+    expect(chips).toContain('Gemini')
+    expect(chips).toContain('Docker')
+    expect(renderToStaticMarkup(<DockerGeminiChips vm={host} />)).toBe('')
+  })
+
+  it('uses only Google live counters and separates in-flight requests from active sessions', () => {
+    const slot: Vm = { ...docker, max_concurrency: 5, session_max: 10 }
+    const frame = {
+      seats: { [slot.id]: { seats_used: 2, seats_max: 2, queue_depth: 8 } },
+      queue_max: 10,
+      global_queue_depth: 0,
+      ts: 1,
+    }
+    expect(mergeSeatVm(slot, frame)).toBe(slot)
+    const update = {
+      ...frame,
+      gemini_seats: {
+        [slot.id]: {
+          seats_used: 1,
+          seats_max: 4,
+          inflight: 1,
+          active_sessions: 3,
+          queue_depth: 0,
+        },
+      },
+    }
+    const live = mergeSeatVm(slot, update)
+    expect(live).toMatchObject({
+      inflight: 1,
+      session_active: 3,
+      session_max: 10,
+      queue_depth: 0,
+    })
+    expect(rackCapacity(live)).toEqual({ kind: 'gemini', used: 1, max: 4 })
+    expect(mergeSeatVm(live, update)).toBe(live)
+    expect(mergeSeatVm(live, { ...frame, gemini_seats: {} }).inflight).toBe(0)
+    expect(mergeSeatVm(host, update)).toBe(host)
+  })
+
+  it('overrides CRAG and unsupported runtimes when switching to Google', () => {
+    const input = {
+      vmCfg: normalizeVmConfig({ default_kernel: 'crag-debian13' }),
+      platformOverride: 'google',
+      dataplaneOverride: 'crag',
+      kernelOverride: null,
+      localeOverride: null,
+      regionOverride: null,
+      cragDisabledReason: null,
+    } as const
+    expect(resolveCreateVmDefaults(input)).toMatchObject({
+      dataplane: 'open_agy',
+      memory: '1g',
+      kernel: 'ubuntu-24.04',
+      cragOsSelected: false,
+      cragOsDisabledReason: 'CRAG Debian 13 仅支持 Claude / CRAG 槽位',
+    })
+    expect(
+      resolveCreateVmDefaults({ ...input, memoryOverride: '256m' }).memory
+    ).toBe('1g')
+    expect(
+      resolveCreateVmDefaults({ ...input, memoryOverride: '2g' }).memory
+    ).toBe('2g')
+    for (const runtimeOverride of ['host', 'kvm', null] as const) {
+      expect(
+        resolveCreateVmRuntime({
+          platform: 'google',
+          defaultRuntime: 'kvm',
+          runtimeOverride,
+          kvmBlocked: false,
+        })
+      ).toBe('docker')
+    }
+  })
+
+  it('reads the Google JSON expiry_date field in milliseconds', () => {
+    const parsed = parseGeminiAccountImportText(
+      JSON.stringify({
+        access_token: 'example-access',
+        expiry_date: 1893456000000,
+      })
+    )
+    expect(parsed.accounts[0].oauth_account).toMatchObject({
+      expiry_timestamp: 1893456000,
+    })
+  })
+
+  it('limits detail tabs and credential actions by role', () => {
+    expect(vmDetailTabs(vmPermsFor('admin'), docker)).toEqual([
+      'overview',
+      'account',
+      'proxy',
+      'test',
+      'ops',
+    ])
+    expect(vmDetailTabs(vmPermsFor('user'), docker)).toEqual([
+      'overview',
+      'account',
+      'test',
+    ])
+    const render = (role: string) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <GeminiDockerLogin vm={docker} perms={vmPermsFor(role)} />
+        </QueryClientProvider>
+      )
+    const html = render('admin')
+    for (const label of [
+      'Google OAuth',
+      'RT 或 JSON',
+      '刷新账号与模型',
+      '清除凭据',
+      'gemini@example.com',
+      'Google AI Pro',
+      'gemini-custom',
+    ])
+      expect(html).toContain(label)
+    const owner = render('user')
+    expect(owner).toContain('刷新账号与模型')
+    expect(owner).toContain('导入账号')
+    expect(owner).not.toMatch(/生成授权链接|清除凭据|Google OAuth/)
+    expect(render('super')).not.toMatch(
+      /生成授权链接|清除凭据|刷新账号与模型|导入账号/
+    )
+  })
+
+  it('prefers discovered models, deduplicates defaults and requires authorized state for testing', () => {
+    expect(geminiTestModels(info.models).map((m) => m.id)).toEqual([
+      'gemini-custom',
+      'gemini-3-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-3-pro',
+    ])
+    expect(geminiTestModels()[0].id).toBe('gemini-2.5-flash')
+    const render = (vm: Vm) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <TestPanel vm={vm} />
+        </QueryClientProvider>
+      )
+    const html = render(docker)
+    expect(html).toContain('Google OAuth · Open AGY')
+    const disabledTest = /<button[^>]* disabled=""[^>]*><span[^>]*>开始测试/
+    expect(html).not.toMatch(/Claude Code|思考预算|思考档位/)
+    expect(html).not.toMatch(disabledTest)
+    const expired: Vm = {
+      ...docker,
+      open_agy: { ...info, auth_state: 'reauth_required' },
+    }
+    expect(availabilityStateOf(expired)).toBe('unavailable')
+    expect(accountStatus(expired).text).toBe('需重新授权')
+    expect(slotAction(expired).kind).toBe('reauth')
+    expect(allowedAction(expired, vmPermsFor('user')).kind).toBe('reauth')
+    expect(allowedAction(expired, vmPermsFor('super')).kind).toBe('switch')
+    expect(render(expired)).toMatch(disabledTest)
+  })
+})

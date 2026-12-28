@@ -132,7 +132,7 @@ fn restarted_organization_at(vm: &Value) -> Option<f64> {
 /// `isUsageProbeTarget(vm)` (`ipv6_enabled` is `proxyBlockedReason`'s IPv6 egress switch).
 pub fn is_usage_probe_target(vm: &Value, ipv6_enabled: bool) -> bool {
     static GRANT: OnceLock<Regex> = OnceLock::new();
-    if !truthy(vm.get("id")) {
+    if !truthy(vm.get("id")) || crate::monitor::is_gemini_vm(vm) {
         return false;
     }
     if !has_refresh_presence(vm.get("claude"))

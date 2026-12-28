@@ -28,6 +28,7 @@ pub mod credential_weight;
 pub mod drift;
 pub mod gate;
 pub mod gemini;
+pub mod gemini_docker;
 pub mod gemini_envs;
 pub mod gemini_models;
 pub mod js;
@@ -69,11 +70,13 @@ impl BuildOutput {
 /// panel package's port) of every record with an id, Claude and Codex alike, in the given
 /// (file-name) order; the builder branches on `isCodexVm` per record like Node. A Codex record
 /// gets the Codex branch of `summarizeVm` for the fields the builder reads (see
-/// [`codex_summary_overlay`]).
+/// [`codex_summary_overlay`]). Gemini slots are left out: they are `gemini_env` nodes
+/// ([`gemini_docker`]).
 pub fn list_vms(records: &[Value], routing: &Value, now_ms: f64) -> Vec<Value> {
     records
         .iter()
         .filter(|r| r.get("id").is_some_and(|id| crate::js::truthy(Some(id))))
+        .filter(|r| !gemini_docker::is_gemini_vm(r))
         .map(|r| {
             let mut summary = vm2_sched_helpers::panel::slots::summary::summarize_vm(r, now_ms);
             if codex::is_codex_vm(r) {
@@ -277,6 +280,9 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
     let mut codex_grant_versions = Map::new();
     // One loop over `listVms` like Node (:3223): `member_order` is the index in the full list.
     for (i, vm) in input.vms.iter().enumerate() {
+        if gemini_docker::is_gemini_vm(vm) {
+            continue;
+        }
         let acct = claude::find_account_for_vm(vm, &input.accounts);
         let id = vm
             .get("id")
@@ -339,7 +345,11 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
             continue;
         }
         let key = claude::format_node_key("gemini_env", &id);
-        gemini_turn_bindings.insert(key.clone(), gemini::gemini_turn_binding(env));
+        // A binding hands the node to the Gemini host's model test, which keeps it closed until
+        // the host has tested it. A Docker slot is judged by its own traffic instead.
+        if !gemini_docker::is_docker_env(env) {
+            gemini_turn_bindings.insert(key.clone(), gemini::gemini_turn_binding(env));
+        }
         let live_reset = input
             .live_reset_7d_ms
             .get(&key)

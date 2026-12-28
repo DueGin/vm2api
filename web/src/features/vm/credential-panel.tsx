@@ -39,6 +39,7 @@ import { ClaudeLogin } from '@/features/vm/claude-login'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { vmQueryOptions } from '@/features/vm/queries'
+import { GeminiDockerLogin } from './gemini-docker-login'
 
 export type CommitResult = LoginCommit & {
   oauth_email?: string
@@ -130,7 +131,18 @@ export function CredentialPanel({
   onCommitted?: (data: CommitResult, vmId: string, what: string) => void
   showConvert?: boolean
 }) {
-  if (importSurfaceFor(vm) === 'codex') {
+  const surface = importSurfaceFor(vm)
+  if (surface === 'gemini') {
+    if (vm.gemini) return null
+    return (
+      <GeminiDockerLogin
+        key={vm.id}
+        vm={vm}
+        onCommitted={() => onCommitted?.({}, vm.id, '已保存 Google 凭据')}
+      />
+    )
+  }
+  if (surface === 'codex') {
     return <CodexCredentialPanel vm={vm} onCommitted={onCommitted} />
   }
   return (

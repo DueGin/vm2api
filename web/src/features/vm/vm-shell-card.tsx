@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { api } from '@/lib/api'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { type SlashCommand, WsTerminal } from '@/components/ws-terminal-lazy'
@@ -117,6 +118,7 @@ export function VmShellCard({
   onChanged: () => void
 }) {
   const [open, setOpen] = useState(false)
+  const dockerGemini = isDockerGeminiVm(vm)
   const id = vm.id
   const container = String(
     (vm.runtime as Record<string, unknown> | undefined)?.container ||
@@ -210,7 +212,7 @@ export function VmShellCard({
               key={`${id}:${vm.resolved_dataplane}:${vm.resolved_crag_kernel_version}`}
               ticketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell-ticket`}
               socketPath={`/api/panel/vms/${encodeURIComponent(id)}/shell`}
-              commands={commands}
+              commands={dockerGemini ? undefined : commands}
             />
           </div>
         ) : (
@@ -220,9 +222,15 @@ export function VmShellCard({
             </Button>
             <span className='text-xs text-muted-foreground'>
               进入 <span className='font-mono'>{container || id}</span>{' '}
-              容器，终端运行 CRAG 内置官方 Claude Code。凭证自动同步，也可输入
-              /sync 手动刷新凭证。空行输入{' '}
-              <span className='font-mono'>/help</span> 查看快捷指令
+              {dockerGemini ? (
+                '容器，打开 Open AGY 运行环境的 Shell。'
+              ) : (
+                <>
+                  容器，终端运行 CRAG 内置官方 Claude
+                  Code。凭证自动同步，也可输入 /sync 手动刷新凭证。空行输入{' '}
+                  <span className='font-mono'>/help</span> 查看快捷指令
+                </>
+              )}
             </span>
           </div>
         )}

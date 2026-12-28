@@ -247,6 +247,7 @@ function extractExpirySeconds(
   for (const src of sources) {
     for (const key of [
       'expiry_timestamp',
+      'expiry_date',
       'expires_at',
       'expiresAt',
       'expired',

@@ -287,7 +287,11 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
             deps: self.host.exec_deps.clone(),
             bind: false,
         };
-        vm2_kernelops::install::InstallOps::write_kernel_config(&ops, vm).is_ok()
+        let written = vm2_kernelops::install::InstallOps::write_kernel_config(&ops, vm).is_ok();
+        if written && vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+            crate::cp_wire::gemini_docker::scale_kernel(&self.host.project_root, vm).await;
+        }
+        written
     }
 
     /// `pushLiveSlotTimezoneSync(projectRoot, vm, null, {})`: only a running custom KVM guest is
@@ -722,14 +726,15 @@ impl vm2_cluster::migration::MigrationWatchdog for HoldsMigrationWatchdog {
     fn reset(&self, _vm_id: &str) {}
 }
 
-/// In-flight requests of a slot from the shared `SchedulerEngine` (both Claude and Codex slots).
+/// In-flight requests of a slot of any kind from the shared `SchedulerEngine`.
 pub struct EngineDrain(pub Arc<SchedulerEngine>);
 
 impl vm2_cluster::migration::DrainSource for EngineDrain {
     fn inflight(&self, vm_id: &str) -> Option<f64> {
         let claude = self.0.node_inflight(&format!("claude_vm:{vm_id}"));
         let codex = self.0.node_inflight(&format!("codex_vm:{vm_id}"));
-        Some(f64::from(claude.saturating_add(codex)))
+        let gemini = self.0.node_inflight(&format!("gemini_env:{vm_id}"));
+        Some(f64::from(claude.saturating_add(codex).saturating_add(gemini)))
     }
 }
 

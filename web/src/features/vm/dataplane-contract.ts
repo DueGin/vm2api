@@ -1,5 +1,5 @@
 import type { Vm } from '@/types/panel-vm'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   DEFAULT_RESOLVED_ENGINE,
   inferenceEngineLabel,
@@ -37,6 +37,8 @@ export function kernelRouteHint(
  * 引擎和完整路线放悬停提示。
  */
 export function slotKernel(vm: Vm): { label: string; title: string } {
+  if (isDockerGeminiVm(vm))
+    return { label: 'Open AGY', title: '内核：Open AGY · Docker 容器' }
   if (vm.gemini) {
     const version = String(vm.gemini.kernel_version || '').trim()
     return {

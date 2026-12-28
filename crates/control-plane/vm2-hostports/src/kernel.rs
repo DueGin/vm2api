@@ -30,11 +30,12 @@ use vm2_kernelops::health::{HealthOpts, KernelExec, kernel_paths, process_up, re
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsValue, js_string_to_number};
 use vm2_slot::json_bridge::from_serde;
-use vm2_slot::kind::ModeOpts;
+use vm2_slot::kind::{ModeOpts, is_gemini_vm};
 use vm2_slot::slot_agent::{
     AgentClient, AgentReply, AgentRpc, CallOpts, sync_custom_kvm_slot_files_in,
 };
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, cli_view, slot_exec_container};
+use vm2_slot::spec::{OPEN_AGY_GUEST_BIN_DIR, open_agy_guest_env};
 
 /// `RETIRE_RAN_MARKER`.
 pub const RETIRE_RAN_MARKER: &str = "kin-retire:ran";
@@ -63,12 +64,14 @@ printf '{"ok":true}\n'
 pub const KILL_WRAP_DATAPLANE: &str = concat!(
     "for d in /proc/[0-9]*; do\n",
     "  exe=$(readlink \"$d/exe\" 2>/dev/null || true)\n",
+    // The Open AGY kernel is not dumpable: its own uid may read its command line, not its exe.
+    "  [ -n \"$exe\" ] || case \" $(tr \"\\000\" \" \" < \"$d/cmdline\" 2>/dev/null)\" in *\"/kin-agy-kernel --gateway-worker \"*) exe=/kin-agy-kernel ;; esac\n",
     "  case \"$exe\" in */qemu-*) exe=$(tr \"\\000\" \"\\n\" < \"$d/cmdline\" 2>/dev/null | sed -n 2p) ;; esac\n",
     "  case \"$exe\" in */.kin/crag-v2/crag-v2)\n",
     "    case \"$(tr \"\\000\" \" \" < \"$d/cmdline\" 2>/dev/null)\" in *\" --internal-execution-guard \"*) continue ;; esac ;;\n",
     "  esac\n",
     "  case \"$exe\" in\n",
-    "    */.kin/crag-v2/*|*/.kin/cli-node*|*/.kin/kin-kernel*|*/.kin/glibc239/ld-linux*|*/.kin/glibc239/arm64/ld-linux*|/opt/kin/cli-node*|/opt/kin/kin-kernel*|/opt/kin/glibc239/ld-linux*|/opt/kin/glibc239/arm64/ld-linux*)\n",
+    "    */kin-agy-kernel*|*/.kin/crag-v2/*|*/.kin/cli-node*|*/.kin/kin-kernel*|*/.kin/glibc239/ld-linux*|*/.kin/glibc239/arm64/ld-linux*|/opt/kin/cli-node*|/opt/kin/kin-kernel*|/opt/kin/glibc239/ld-linux*|/opt/kin/glibc239/arm64/ld-linux*)\n",
     "      kill -KILL \"${d#/proc/}\" 2>/dev/null || true\n",
     "  esac\n",
     "done\n",
@@ -90,6 +93,24 @@ pub fn build_kernel_launch_env(env: &SlotEnv) -> Vec<String> {
         v.push(format!("CRAG_PROTOCOL_SPEC_PATH={spec}"));
     }
     v
+}
+
+fn open_agy_launch(home: &str) -> (Vec<String>, SlotExecOpts) {
+    let mut env = open_agy_guest_env(home);
+    env.push(format!("HOME={home}"));
+    (
+        vec![
+            format!("{OPEN_AGY_GUEST_BIN_DIR}/kin-agy-kernel"),
+            "--gateway-worker".into(),
+            "--config".into(),
+            CONTAINER_KERNEL_CONFIG.into(),
+        ],
+        SlotExecOpts {
+            detach: true,
+            env,
+            ..SlotExecOpts::default()
+        },
+    )
 }
 
 /// The `reason` of a refused kernel launch (rust-kernel-supervisor.mjs:1393-1399).
@@ -124,6 +145,14 @@ pub fn kvm_boot_budget(vm: &Value, timeout_ms: u64) -> u64 {
 
 /// `runtimeReady(health, allowMissingCredential)`.
 pub fn runtime_ready(h: &Value, allow_missing_credential: bool) -> bool {
+    if h.get("engine").and_then(Value::as_str) == Some("open_agy") {
+        // Open AGY health currently reports readiness as "ready".
+        return h
+            .get("healthy")
+            .or_else(|| h.get("ready"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    }
     if !allow_missing_credential {
         return reachable(h);
     }
@@ -434,6 +463,22 @@ impl KernelSupervisor {
             .await;
     }
 
+    /// Stop a Gemini slot's Open AGY kernel; its container keeps running (it can sign in again).
+    pub async fn stop_open_agy(&self, vm: &Value) -> Result<(), String> {
+        self.cancel(&vm_id(vm));
+        let docker = self.docker.docker_for(vm).await?;
+        self.kill_wrap_dataplane(&docker, vm).await;
+        if node_id(vm).is_none()
+            && let Some(socket) = kernel_paths(&self.exec_of(vm)).socket_path
+        {
+            match std::fs::remove_file(socket) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `retireLegacyTelemetryChecked`: one retry, fail open on transport errors.
     async fn retire_legacy_telemetry(
         &self,
@@ -490,7 +535,9 @@ impl KernelSupervisor {
     async fn kernel_process_alive(&self, docker: &SlotDocker, vm: &Value, config: &Value) -> bool {
         let home = vm2_slot::kind::slot_home(&from_serde(vm), &ModeOpts::default(), &self.env);
         let bin = format!("{home}/.kin/kin-kernel");
-        let probe = if config.get("dataplane").and_then(Value::as_str) == Some("crag")
+        let probe = if is_gemini_vm(&from_serde(vm)) {
+            "pidof kin-agy-kernel >/dev/null".to_owned()
+        } else if config.get("dataplane").and_then(Value::as_str) == Some("crag")
             && config.get("crag_kernel_version").and_then(Value::as_str) == Some("v2")
         {
             [
@@ -637,10 +684,15 @@ impl KernelSupervisor {
         let exec = self.exec_of(vm);
         let paths = kernel_paths(&exec);
         let config = read_kernel_config(paths.config_path.as_ref());
-        let dataplane = config
-            .get("dataplane")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let gemini = is_gemini_vm(&js);
+        let dataplane = if gemini {
+            "open_agy"
+        } else {
+            config
+                .get("dataplane")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
         let licensed = self.hooks.check_license(vm, dataplane);
         if licensed.get("ok") != Some(&Value::Bool(true)) {
             let mut l = licensed.clone();
@@ -687,6 +739,38 @@ impl KernelSupervisor {
                     .await;
             }
             return self.launch_kvm(&docker, vm, o, crag, cancelled).await;
+        }
+        if gemini {
+            self.kill_wrap_dataplane(&docker, vm).await;
+            if node_id(vm).is_none() {
+                if let Some(socket) = &paths.socket_path {
+                    match std::fs::remove_file(socket) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return fail("socket_cleanup_failed", Some(e.to_string())),
+                    }
+                }
+            }
+            if cancelled.load(Ordering::SeqCst) {
+                return fail("start_cancelled", None);
+            }
+            let home = vm2_slot::kind::slot_home(&js, &ModeOpts::default(), &self.env);
+            let (argv, opts) = open_agy_launch(&home);
+            let launched = self
+                .run(&docker, vm, argv, opts, timeout_ms.min(5000))
+                .await;
+            if !launched.ok {
+                return fail(launch_failure_reason(&launched.error), Some(launched.error));
+            }
+            return self
+                .wait_health(
+                    vm,
+                    timeout_ms,
+                    allow_missing,
+                    cancelled,
+                    Some((&docker, &config)),
+                )
+                .await;
         }
         // `restartAdmittedRustKernel` (:627): kill the old dataplane, drop a host-owned socket
         // (a node slot's relay socket is not the kernel's file), then `ensureRustKernel(force)`;

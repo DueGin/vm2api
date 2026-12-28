@@ -154,7 +154,7 @@ pub fn kernel_sync(
         };
         for (_, rec) in vm2_slot::vm_file::scan_vm_records(&vm_store.vms_dir()).0 {
             let js = vm2_slot::jscompat_local::json::JsValue::Object(rec);
-            if vm2_slot::kind::is_codex_vm(&js) {
+            if vm2_slot::kind::normalize_vm_kind(&js) != vm2_slot::kind::VmKind::Claude {
                 continue;
             }
             let vm = vm2_slot::json_bridge::to_serde(&js);
@@ -464,7 +464,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
         let mut targets: Vec<Value> = Vec::new();
         for (_, rec) in vm2_slot::vm_file::scan_vm_records(&self.slots.vm_store.vms_dir()).0 {
             let js = vm2_slot::jscompat_local::json::JsValue::Object(rec);
-            if vm2_slot::kind::is_codex_vm(&js) {
+            if vm2_slot::kind::normalize_vm_kind(&js) != vm2_slot::kind::VmKind::Claude {
                 continue;
             }
             let vm = vm2_slot::json_bridge::to_serde(&js);

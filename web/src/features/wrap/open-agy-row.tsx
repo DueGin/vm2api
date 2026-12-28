@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Cpu, Loader2, TriangleAlert } from 'lucide-react'
 import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { geminiInventoryOptions } from '@/features/import/gemini-operations'
@@ -10,12 +11,18 @@ import {
   geminiPayloadLabels,
   maintenanceQueryOptions,
 } from '@/features/settings/gemini-maintenance'
+import { vmsListQueryOptions } from '@/features/vm/queries'
 
 export type OpenAgyKernelRowProps = {
   canEdit: boolean
 }
 
 export function OpenAgyKernelRow({ canEdit }: OpenAgyKernelRowProps) {
+  const slots = useQuery({
+    ...vmsListQueryOptions(),
+    enabled: canEdit,
+    select: (data) => data.items.filter(isDockerGeminiVm).length,
+  })
   const maintenance = useQuery({
     ...maintenanceQueryOptions,
     enabled: canEdit,
@@ -148,6 +155,14 @@ export function OpenAgyKernelRow({ canEdit }: OpenAgyKernelRowProps) {
                 Gemini 环境 {envCount} 个（OAuth {oauthEnvCount} 个）
               </span>
             ) : null}
+            <Link
+              to='/vm'
+              search={{ platform: 'gemini' }}
+              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
+            >
+              创建 / 管理 Docker Gemini 槽位
+              {slots.data != null ? '（' + slots.data + ' 个）' : ''}
+            </Link>
             <Link
               to='/settings/$tab'
               params={{ tab: 'google-host' }}

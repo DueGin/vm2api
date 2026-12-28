@@ -113,7 +113,16 @@ pub fn inspect_account_credential(
         ));
     }
     let json = decode_credential(&bytes)?;
-    let token = find_string(&json, &["access_token", "accessToken", "token"]);
+    let token = find_string(
+        &json,
+        &[
+            "access_token",
+            "accessToken",
+            "refresh_token",
+            "refreshToken",
+            "token",
+        ],
+    );
     let emails = collect_profile_emails(&json);
     let email = emails.first().cloned();
     let present = token.is_some_and(|value| !value.trim().is_empty());
@@ -429,5 +438,41 @@ mod tests {
         assert!(env.keys().all(|key| !key.starts_with("ANTHROPIC_")
             && !key.starts_with("OPENAI_")
             && !key.starts_with("CLAUDE_")));
+    }
+
+    #[test]
+    fn refresh_token_only_and_keyring_credentials_are_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-isolation-rt-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&app).unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        let account = AccountConfig {
+            agy_home: dir.clone(),
+            netns_transparent_egress: true,
+            ..Default::default()
+        };
+        let token_path = app.join("antigravity-oauth-token");
+        // Nested RT-only credential (as written by Docker Gemini RT import).
+        fs::write(
+            &token_path,
+            r#"{"token":{"refresh_token":"1//test-rt-only","token_type":"Bearer"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let status = inspect_account_credential(&account).unwrap();
+        assert!(status.present, "RT-only nested credential must be accepted");
+
+        // go-keyring-base64 wrapped RT-only credential.
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(r#"{"token":{"refresh_token":"1//keyring-rt"}}"#);
+        fs::write(&token_path, format!("go-keyring-base64:{encoded}")).unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let status = inspect_account_credential(&account).unwrap();
+        assert!(status.present, "keyring-wrapped RT credential must be accepted");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

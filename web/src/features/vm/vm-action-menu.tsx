@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import { canRefreshCredential, credTypeOf } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -272,24 +273,26 @@ export function slotMenuGroups(
       ],
     ]
   } else {
+    const dockerGemini = isDockerGeminiVm(vm)
+    const canReauth = dockerGemini ? perms.geminiCredential : perms.credential
     const blocked = refreshBlockedReason(vm)
     const active = isActiveVmPointer(vm)
     groups = [
       [
         perms.test ? test : null,
         stats,
-        perms.credential ? reauth : null,
-        perms.credential
+        canReauth ? reauth : null,
+        canReauth
           ? {
               key: 'refresh',
-              label: '刷新令牌',
+              label: dockerGemini ? '刷新账号与模型' : '刷新令牌',
               icon: RefreshCw,
               disabled: Boolean(blocked) || actions.refreshingId === vm.id,
               title: blocked || undefined,
               run: () => actions.refreshToken(vm),
             }
           : null,
-        pack,
+        dockerGemini ? null : pack,
         ...ownerItems(vm, actions, admin),
         actions.activate
           ? {
@@ -308,7 +311,7 @@ export function slotMenuGroups(
           : null,
       ],
       [
-        perms.power
+        perms.power && !dockerGemini
           ? {
               key: 'service',
               label: '恢复服务',
@@ -319,7 +322,7 @@ export function slotMenuGroups(
       ],
       [
         recover,
-        actions.reset
+        actions.reset && !dockerGemini
           ? {
               key: 'reset',
               label: '重置实例',

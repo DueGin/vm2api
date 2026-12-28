@@ -3,12 +3,17 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
-import { isPlanHidden } from '@/lib/gemini-plan'
+import { isPlanHidden, slotGeminiPlanLabel } from '@/lib/gemini-plan'
 import {
   verdictPrimaryView,
   type VerdictPrimaryView,
 } from '@/lib/health-verdict'
-import { isCodexVm } from '@/lib/vm-kind'
+import {
+  isCodexVm,
+  isDockerGeminiVm,
+  isGeminiVm,
+  platformLabel,
+} from '@/lib/vm-kind'
 
 export const MAIN_POOL_LABELS: Readonly<Record<MainPoolKind, string>> = {
   anthropic: 'Anthropic',
@@ -23,6 +28,7 @@ export const MAIN_POOL_ORDER: readonly MainPoolKind[] = [
 ]
 
 export function mainPoolOf(vm: Vm): MainPoolKind {
+  if (isGeminiVm(vm)) return 'google'
   if (
     vm.main_pool === 'anthropic' ||
     vm.main_pool === 'openai' ||
@@ -30,7 +36,6 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
   ) {
     return vm.main_pool
   }
-  if (vm.gemini) return 'google'
   return isCodexVm(vm) ? 'openai' : 'anthropic'
 }
 
@@ -357,10 +362,10 @@ export type VmSessionOccupancy = {
 
 /** 统一投影三平台（Claude / OpenAI / Gemini）的会话占位/占用视图（SSOT）。 */
 export function vmSessionOccupancy(vm: Vm): VmSessionOccupancy | null {
-  if (vm.gemini) {
-    if (vm.seats_max == null) return null
-    const max = Number(vm.seats_max)
-    const used = vm.seats_used == null ? null : Number(vm.seats_used) || 0
+  if (isGeminiVm(vm)) {
+    const max = vm.gemini ? vm.seats_max : requestLimit(vm) || null
+    if (max == null) return null
+    const used = (vm.gemini ? vm.seats_used : vm.inflight) ?? null
     return {
       kind: 'gemini',
       used,
@@ -446,9 +451,9 @@ export function seatStateLabel(state: string): string {
 
 /** Claude / OpenAI / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
-  if (vm.gemini)
-    return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const occ = vmSessionOccupancy(vm)
+  if (isGeminiVm(vm))
+    return `控制面当前在途请求 ${occ?.used ?? '未知'}/${occ?.max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const queued = Number(vm.queue_depth) || 0
   if (occ?.kind === 'codex') {
     const used = occ.used ?? 0
@@ -565,6 +570,8 @@ function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
 }
 
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  if (isDockerGeminiVm(vm) && vm?.open_agy?.auth_state !== 'authorized')
+    return credentialStatus(vm)
   const siwc = siwcTone(vm)
   if (siwc) return siwc
   const v = enforcedVerdictView(vm)
@@ -704,6 +711,13 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
  */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
   if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
+  if (isDockerGeminiVm(vm)) {
+    if (vm?.open_agy?.auth_state === 'authorized')
+      return { key: 'ok', cls: 'ok', text: '已授权' }
+    if (vm?.open_agy?.auth_state === 'reauth_required')
+      return { key: 'bad', cls: 'bad', text: '需重新授权' }
+    return { key: 'none', cls: 'none', text: '未授权' }
+  }
   if (vm?.siwc) return credExpiry(vm)
   const base = accountStatus(vm)
   // 休息时段同理是调度意图（排班），不是凭证状态。
@@ -740,6 +754,8 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
   if (!vm || vm.siwc) return 'unavailable'
+  if (isDockerGeminiVm(vm) && vm.open_agy?.auth_state !== 'authorized')
+    return 'unavailable'
   const v = enforcedVerdictView(vm)
   if (v) {
     if (v.availability === 'unavailable') return 'unavailable'
@@ -1056,6 +1072,8 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  if (isDockerGeminiVm(vm) && vm?.open_agy?.auth_state !== 'authorized')
+    return credentialStatus(vm)
   const siwc = siwcTone(vm)
   if (siwc) return siwc
   const v = enforcedVerdictView(vm)
@@ -1227,8 +1245,12 @@ export function teamSeat(seatTier: string | null | undefined): TeamSeat | null {
 
 export function claudeTier(vm: Vm | undefined): StatusTone {
   if (isPlanHidden(vm)) {
-    const text = isCodexVm(vm) ? 'GPT' : vm?.gemini ? 'Gemini' : 'Claude'
+    const text = platformLabel(vm)
     return { key: 'hidden', label: text, cls: 'none', text }
+  }
+  if (isGeminiVm(vm)) {
+    const text = slotGeminiPlanLabel(vm) || 'Gemini'
+    return { key: 'gemini', label: text, cls: 'gemini', text }
   }
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
@@ -1373,6 +1395,7 @@ export function mainPoolCounts(
  * 这台槽的凭证是不是已经废了（吊销 / 过期 / 后端判定不可调度）。
  */
 export function vmCredDead(vm: Vm): boolean {
+  if (isDockerGeminiVm(vm)) return vm.open_agy?.auth_state === 'reauth_required'
   if (vm.gemini) return vm.gemini.account_health?.status === 'reauth_required'
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return true
   if (unschedulableTone(vm) != null) return true

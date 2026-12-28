@@ -171,8 +171,8 @@ impl SlotSubscriptionHost {
         vm2_slot::kind::is_kvm_runtime(&js(vm))
     }
 
-    fn is_codex(vm: &Value) -> bool {
-        vm2_slot::kind::is_codex_vm(&js(vm))
+    fn supports_crag_subscription(vm: &Value) -> bool {
+        vm2_slot::kind::normalize_vm_kind(&js(vm)) == vm2_slot::kind::VmKind::Claude
     }
 
     /// `subscriptionTargetChecks(projectRoot, vm, routing, { reclaim, allowPrepared })`.
@@ -196,7 +196,7 @@ impl SlotSubscriptionHost {
             || !vm.get("id").is_some_and(Value::is_string)
             || !vm2_slot::vm_file::is_valid_vm_id(id)
             || matches!(s(vm, "node_platform"), "darwin" | "macos")
-            || Self::is_codex(vm)
+            || !Self::supports_crag_subscription(vm)
             || (!Self::is_kvm(vm) && runtime_type != "docker")
         {
             return Err(unready());
@@ -309,7 +309,10 @@ impl SlotSubscriptionHost {
 
     /// `isCragSubscriptionSlotEnabled(projectRoot, vm, routing, opts)`.
     pub async fn slot_enabled(&self, vm: &Value, opts: ReadyOpts) -> CragResult<bool> {
-        if s(vm, "status") != "running" || truthy(vm.get("node_id")) || Self::is_codex(vm) {
+        if s(vm, "status") != "running"
+            || truthy(vm.get("node_id"))
+            || !Self::supports_crag_subscription(vm)
+        {
             return Ok(false);
         }
         let dp = self.dataplane(vm).unwrap_or("");
@@ -352,7 +355,7 @@ impl SubscriptionHost for SlotSubscriptionHost {
     }
     /// `!isNativeNodeVm(vm) && !isCodexVm(vm) && (vm.node_id || isKvmRuntime(vm) || installedCragV2Root(...))`.
     fn is_local_crag_slot(&self, vm: &Value) -> bool {
-        !Self::is_codex(vm)
+        Self::supports_crag_subscription(vm)
             && (truthy(vm.get("node_id")) || Self::is_kvm(vm) || self.trust.installed_root(vm))
     }
     fn has_subscription_slot_filter(&self) -> bool {
@@ -360,10 +363,10 @@ impl SubscriptionHost for SlotSubscriptionHost {
     }
     /// `isCragSlot(vm)`.
     fn is_subscription_slot(&self, vm: &Value) -> bool {
-        !Self::is_codex(vm) && self.dataplane(vm) == Some("crag")
+        Self::supports_crag_subscription(vm) && self.dataplane(vm) == Some("crag")
     }
     fn is_cli_node_slot(&self, vm: &Value) -> bool {
-        !Self::is_codex(vm) && self.dataplane(vm) == Some("wrap")
+        Self::supports_crag_subscription(vm) && self.dataplane(vm) == Some("wrap")
     }
     fn has_slot_enabled_probe(&self) -> bool {
         true

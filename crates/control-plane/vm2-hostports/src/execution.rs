@@ -281,6 +281,12 @@ impl ExecDeps {
         now_ms: i64,
     ) -> Result<(), (String, String)> {
         let js = from_serde(vm);
+        if vm2_slot::kind::is_gemini_vm(&js) {
+            return self
+                .kernel_ctx_write(vm)
+                .map(|_| ())
+                .map_err(|e| ("open_agy_config_failed".into(), e));
+        }
         if vm2_slot::kind::runtime_kind(&js) == vm2_slot::kind::RuntimeKind::Host {
             return Ok(());
         }

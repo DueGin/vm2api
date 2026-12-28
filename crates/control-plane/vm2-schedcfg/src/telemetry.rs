@@ -115,7 +115,7 @@ fn proxy_ready(vm: &Value, ipv6_enabled: bool, pool: Option<&ProxyView<'_>>) -> 
 }
 
 /// `evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active`.
-fn active_hours_ok(vm: &Value, now: f64) -> bool {
+pub(crate) fn active_hours_ok(vm: &Value, now: f64) -> bool {
     let ah = vm2_sched_helpers::panel::slots::summary::active_hours_of(vm);
     if !ah.is_object() {
         return true;
@@ -412,7 +412,7 @@ pub fn gemini_update(env: &Value, allowlist: Option<&[String]>) -> Option<Value>
         "node_key": format_node_key("gemini_env", &id),
         "schedulable": env["schedulable"],
         "unschedulable_reason": env["unschedulable_reason"],
-        "active_hours_ok": true,
+        "active_hours_ok": prop(e, "active_hours_ok") != Some(&Value::Bool(false)),
         "host_memory_pressure": prop(e, "memory_pressure") == Some(&Value::Bool(true))
             || prop(e, "host_memory_pressure") == Some(&Value::Bool(true)),
         "proxy_ready": prop(e, "proxy_ready") != Some(&Value::Bool(false)),
@@ -462,6 +462,9 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
         default_subagents: None,
     };
     for vm in &input.vms {
+        if crate::gemini_docker::is_gemini_vm(vm) {
+            continue;
+        }
         let acct = crate::claude::find_account_for_vm(vm, &input.accounts);
         let l = (live.slot_live)(vm);
         if crate::codex::is_codex_vm(vm) {
@@ -534,7 +537,8 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                     }),
                 );
                 m.insert("model_allowlist".into(), allow_v);
-                if !live.ctx.omit_gemini_dynamic {
+                // Host backoff says nothing about a slot that runs its own kernel.
+                if !live.ctx.omit_gemini_dynamic || crate::gemini_docker::is_docker_env(env) {
                     let e = Some(env);
                     let (u5, u7) =
                         crate::tier::gemini_shared_quota_util_pcts(prop(e, "account"), now);

@@ -16,7 +16,7 @@ import type {
 } from '@/types/panel-vm'
 import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import type {
   GeminiEnvironment,
   GeminiInventory,
@@ -304,17 +304,20 @@ export function updateGeminiSeats(
 
 /**
  * 会话占位快照覆盖实时字段：
- * - Codex 行只从 `snap.codex_seats` 合并 `inflight`/`queue_depth`/`schedule_rank`/`session_active` 与二态字段，不触碰 Claude `seats_*`；
+ * - Codex 和 Docker Gemini 从各自平台的快照更新会话和在途请求，不触碰 Claude `seats_*`；
  * - Claude 行（`seats_max` 非空）从 `snap.seats` 合并，缺席即清零计数；
  * - 两者都更新执行位上限，但不改设置值 `max_concurrency`，编辑表单以它为准。
  */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (vm.gemini) return vm
-  if (isCodexVm(vm)) {
-    const codexSeats = snap.codex_seats
-    if (!codexSeats) return vm
-    const live = codexSeats[vm.id]
-    const weekly = live?.restrict_reasons?.includes('quota_7d_exhausted')
+  const dockerGemini = isDockerGeminiVm(vm)
+  if (dockerGemini || isCodexVm(vm)) {
+    const seats = dockerGemini ? snap.gemini_seats : snap.codex_seats
+    if (!seats) return vm
+    const live = seats[vm.id]
+    const weekly = dockerGemini
+      ? undefined
+      : live?.restrict_reasons?.includes('quota_7d_exhausted')
     const recovered =
       weekly === false && vm.restrict_reasons?.includes('quota_7d_exhausted')
     const until =
@@ -322,12 +325,20 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         ? (live?.restriction_until_ms ?? null)
         : vm.restriction_until
     const nextLimits = liveLimits(vm, live)
-    const nextInflight = live?.inflight ?? 0
+    // Gemini 的 seats_max 是请求并发上限，会话上限仍由 VM 配置提供。
+    if (dockerGemini && live?.seats_max > 0)
+      nextLimits.effective_max_concurrency = live.seats_max
+    const nextInflight =
+      live?.inflight ?? (dockerGemini ? live?.seats_used : 0) ?? 0
     const nextQueue = live?.queue_depth ?? 0
     const nextRank = live?.schedule_rank ?? null
     const nextRankReason = live?.schedule_rank_reason ?? null
-    const nextSessionActive = live?.seats_used ?? 0
-    const nextSessionMax = live?.seats_max ?? vm.sessions?.max ?? vm.session_max
+    const nextSessionActive =
+      (dockerGemini ? live?.active_sessions : live?.seats_used) ?? 0
+    const nextSessionMax =
+      (dockerGemini ? undefined : live?.seats_max) ??
+      vm.sessions?.max ??
+      vm.session_max
     const nextSessionItems =
       live?.sessions !== undefined
         ? live.sessions

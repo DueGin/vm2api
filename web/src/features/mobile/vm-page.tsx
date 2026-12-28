@@ -3,6 +3,7 @@ import { extensionForRole } from '@/extensions/registry'
 import type { Vm } from '@/types/panel-vm'
 import { Monitor, Search, SlidersHorizontal, X } from 'lucide-react'
 import { switchPhoneView, usePhoneView } from '@/lib/phone-view'
+import { isDockerGeminiVm, isHostGeminiVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Main } from '@/components/layout/main'
 import { QueryGate } from '@/components/query-gate'
@@ -48,8 +49,9 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const role = me.data?.role
   const onPhone = usePhoneView((s) => s.view != null)
   const { filter, sort, dir, supplier, pin, showCode } = prefs
-  // Google 只对管理员开放。
-  const kind = prefs.platform === 'gemini' && !isAdmin ? 'all' : prefs.platform
+  const showGoogle = isAdmin || slots.some(isDockerGeminiVm)
+  const kind =
+    prefs.platform === 'gemini' && !showGoogle ? 'all' : prefs.platform
   useEffect(() => {
     document.title = '虚拟机 · vm2api'
   }, [])
@@ -89,9 +91,10 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
     [scoped, q, filter, kind]
   )
   // Google 清单独立加载，先到就先显示；和电脑版一致。
-  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
+  const showGoogleFirst =
+    (kind === 'all' || kind === 'gemini') && list.some(isHostGeminiVm)
   const hasList = showGoogleFirst || vmsQ.data !== undefined
-  const listError = kind === 'gemini' ? null : vmsQ.error
+  const listError = vmsQ.error
   const rows = useMemo(
     () => groupSlots(list, pin).flatMap((group) => group.vms),
     [list, pin]
@@ -126,7 +129,7 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
   const platforms = (
     <div role='group' aria-label='平台' className='m-pfs'>
       {(['all', ...VM_PLATFORMS] as const)
-        .filter((key) => key !== 'gemini' || isAdmin)
+        .filter((key) => key !== 'gemini' || showGoogle)
         .map((key) => {
           const count = scoped.filter((vm) => matchesKind(vm, key)).length
           return (
@@ -176,9 +179,8 @@ export function MobileVmPage({ platform }: { platform?: VmPlatform }) {
       </HeaderActions>
       <QueryGate
         loading={
-          kind === 'gemini'
-            ? gemini.isLoading
-            : vmsQ.isLoading && !showGoogleFirst
+          (vmsQ.isLoading && !showGoogleFirst) ||
+          (kind === 'gemini' && gemini.isLoading && !fleet.length)
         }
         error={hasList ? null : listError}
         staleError={hasList ? listError : null}

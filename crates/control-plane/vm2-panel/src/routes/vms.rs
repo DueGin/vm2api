@@ -1,4 +1,4 @@
-//! Route table: 槽/虚拟机 (84 endpoints, inventory/panel-api.json).
+//! Route table: 槽/虚拟机 (86 endpoints, inventory/panel-api.json).
 
 use super::spec::*;
 
@@ -45,6 +45,8 @@ pub const ROUTES: &[RouteSpec] = &[
     get("/api/panel/vms/:id/diagnose").done(),
     post("/api/panel/vms/:id/exit-probe").done(),
     post("/api/panel/vms/:id/fingerprint/reset").done(),
+    post("/api/panel/vms/:id/gemini/credential").same_origin().done(),
+    post("/api/panel/vms/:id/gemini/refresh").same_origin().done(),
     get("/api/panel/vms/:id/health").done(),
     post("/api/panel/vms/:id/migrate-host").done(),
     get("/api/panel/vms/:id/oauth/credential").done(),

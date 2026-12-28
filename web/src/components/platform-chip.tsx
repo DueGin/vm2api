@@ -19,10 +19,10 @@ export function PlatformChip({
   className,
 }: {
   vm?: Vm
-  kind?: VmKind | 'gemini'
+  kind?: VmKind
   className?: string
 }) {
-  const resolved = kind ?? (vm?.gemini ? 'gemini' : vmKindOf(vm))
+  const resolved = kind ?? vmKindOf(vm)
   const gpt = resolved === 'codex'
   const gemini = resolved === 'gemini'
   return (
@@ -37,7 +37,7 @@ export function PlatformChip({
         className
       )}
     >
-      {gemini ? 'Gemini' : platformLabelOf(resolved)}
+      {platformLabelOf(resolved)}
     </span>
   )
 }
@@ -64,13 +64,11 @@ export function SlotIdentity({
   showSlotCode?: boolean
   className?: string
 }) {
-  const kind: VmKind | 'gemini' = vm?.gemini
-    ? 'gemini'
-    : vm
-      ? vmKindOf(vm)
-      : String(vmId || '').startsWith('gemini:')
-        ? 'gemini'
-        : kindFromModel(model, protocol)
+  const kind: VmKind = vm
+    ? vmKindOf(vm)
+    : String(vmId || '').startsWith('gemini:')
+      ? 'gemini'
+      : kindFromModel(model, protocol)
   const rawEmail = slotRawEmail(vm, email)
   const code = slotCodeOf(vm)
   const customName = slotCustomName(vm, email)

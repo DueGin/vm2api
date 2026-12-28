@@ -9,8 +9,12 @@
 //!   `codex_cli_rs/<version> (linux x86_64)`, `x-codex-installation-id`, `session-id`,
 //!   `reasoning.effort`, `store: false`, `stream: true`) and parse Responses SSE/JSON replies.
 //!
-//! Both paths send through [`ChatTransport`] (vm2d: the in-process data plane entry; Node: a
+//! - Gemini slots send a native `streamGenerateContent` turn ([`crate::gemini_chat`]).
+//!
+//! All paths send through [`ChatTransport`] (vm2d: the in-process data plane entry; Node: a
 //! loopback HTTP request) and turn the reply into Node's result object.
+
+use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
 use vm2_sched_helpers::dataplane::model_policy::ModelPolicy;
@@ -28,7 +32,7 @@ pub const DEFAULT_CODEX_REASONING_EFFORT: &str = "medium";
 /// One request handed to the transport (Node `postV1Loopback` arguments).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatRequest {
-    pub path: &'static str,
+    pub path: Cow<'static, str>,
     /// Header name → value, in Node's spread order (later keys win; names lower-case).
     pub headers: Vec<(String, String)>,
     pub body: Value,
@@ -95,8 +99,11 @@ fn str_or_empty(v: Option<&Value>) -> String {
     if truthy(v) { string(v) } else { String::new() }
 }
 
-/// `credentialModeOfVm` / `testChatCredentialMode` (Claude or Codex).
+/// `credentialModeOfVm` / `testChatCredentialMode` (Claude, Codex or Gemini).
 pub fn credential_mode(vm: &Value) -> &'static str {
+    if crate::gemini_chat::is_gemini_vm(vm) {
+        return "gemini";
+    }
     if vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(vm)) {
         return "codex";
     }
@@ -1288,11 +1295,12 @@ fn looks_like_codex_unauthorized(status: u16, headers: &Map<String, Value>, body
         .any(|tok| tok == "401")
 }
 
-fn log_line(log: &mut Vec<Value>, now: i64, level: &str, message: String) {
+pub(crate) fn log_line(log: &mut Vec<Value>, now: i64, level: &str, message: String) {
     log.push(json!({ "at": vm2_slot::util::iso_from_ms(now), "level": level, "message": message }));
 }
 
-/// `runVmTestChat(opts)` for both Claude (`/v1/messages`) and Codex/GPT (`/v1/responses`) slots.
+/// `runVmTestChat(opts)` for Claude (`/v1/messages`), Codex/GPT (`/v1/responses`) and Gemini
+/// ([`crate::gemini_chat`]) slots.
 pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) -> Value {
     let started = (i.now)();
     let mut log: Vec<Value> = Vec::new();
@@ -1324,6 +1332,9 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
             vm.get("schedulable") != Some(&Value::Bool(false))
         ),
     );
+    if crate::gemini_chat::is_gemini_vm(vm) {
+        return crate::gemini_chat::run(&i, vm, &vm_id, &api_key, started, log, transport).await;
+    }
     let js_vm = vm2_slot::json_bridge::from_serde(vm);
     let js_routing = vm2_slot::json_bridge::from_serde(i.routing);
     let is_codex = vm2_slot::kind::is_codex_vm(&js_vm);
@@ -1734,7 +1745,7 @@ pub async fn run_vm_test_chat(i: ChatInputs<'_>, transport: &dyn ChatTransport) 
         headers.push((k, (*v).to_owned()));
     }
     let req = ChatRequest {
-        path: v1_path,
+        path: Cow::Borrowed(v1_path),
         headers,
         body: inbound.clone(),
         timeout_ms,

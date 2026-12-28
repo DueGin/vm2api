@@ -77,6 +77,14 @@ impl CodexCredError {
     }
 }
 
+fn gemini_unavailable() -> CodexCredError {
+    CodexCredError::new(
+        503,
+        "gemini_slot_unavailable",
+        "Gemini slot runtime not configured",
+    )
+}
+
 /// `slotHost(vm).seedFiles` / `writeSlotSeedFiles` / `syncSeed` outcome of the unsupported-host
 /// seed publication (`PUT /seed-settings`), or the `applyNativeTelemetry` service answer.
 pub type ServiceOutcome = Value;
@@ -293,6 +301,28 @@ pub trait SlotCredRuntime: Send + Sync {
     ) -> Value;
     /// `ctx.probeUsageOne(vmId)` (fire and forget).
     fn probe_usage(&self, vm_id: &str);
+
+    // ------------------------------------------------------------------ Docker Gemini slots
+    /// Commit a Google credential (`oauth_account`, or the login terminal's `{ provider, unified,
+    /// token_json }`) → `{ email, models }`. Takes the slot's queue itself.
+    async fn gemini_import_credential(
+        &self,
+        _vm_id: &str,
+        _oauth: Value,
+        _actor: &str,
+        _load_source: &str,
+    ) -> Result<Value, CodexCredError> {
+        Err(gemini_unavailable())
+    }
+    /// Read the account and its models again → `{ email, models }`. Takes the slot's queue itself.
+    async fn gemini_refresh_credential(&self, _vm_id: &str) -> Result<Value, CodexCredError> {
+        Err(gemini_unavailable())
+    }
+    /// Stop the slot's kernel and delete its Google credential (call it on the slot's queue)
+    /// → the removed files.
+    async fn gemini_clear_credential(&self, _vm: &Value) -> Result<Vec<String>, CodexCredError> {
+        Err(gemini_unavailable())
+    }
 
     // ------------------------------------------------------------------ Codex OAuth credential flows
     /// `generateCodexAuthUrl({ vmId, proxyUrl })` → `{ auth_url, session_id, expires_at, ... }`.

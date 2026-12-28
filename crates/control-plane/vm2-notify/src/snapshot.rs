@@ -45,6 +45,16 @@ pub fn normalize_vm_kind(v: &Value) -> (&'static str, &'static str) {
     }
     const CODEX: (&str, &str) = ("openai", "codex");
     const CLAUDE: (&str, &str) = ("anthropic", "claude");
+    const GEMINI: (&str, &str) = ("google", "gemini");
+    let gemini = |s: &str| {
+        matches!(
+            s,
+            "google" | "gemini" | "gemini_vm" | "gemini_env" | "antigravity" | "open_agy"
+        )
+    };
+    if gemini(&platform) || gemini(&family) || gemini(&kind) || gemini(&label_of(v, "dataplane")) {
+        return GEMINI;
+    }
     if codex(&platform) || codex(&family) || codex(&kind) {
         return CODEX;
     }

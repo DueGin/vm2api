@@ -61,14 +61,18 @@ fn s(v: &Value, k: &str) -> String {
 
 // ----------------------------------------------------------------------------- small ports
 
+/// The scheduler nodes a slot id can stand for: Claude, Codex or Docker Gemini.
+fn slot_node_keys(id: &str) -> [String; 3] {
+    ["claude_vm", "codex_vm", "gemini_env"].map(|kind| format!("{kind}:{id}"))
+}
+
 /// `waitForSlotDrain(poolScheduler, [id])` (vm-registry.mjs:1182, 120 s): the embedded engine's
 /// in-flight count of the slot's node reaches 0.
 pub async fn wait_slot_drain(sched: &SchedulerEngine, id: &str) -> bool {
-    let claude_key = format!("claude_vm:{id}");
-    let codex_key = format!("codex_vm:{id}");
+    let keys = slot_node_keys(id);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
-        if sched.node_inflight(&claude_key) == 0 && sched.node_inflight(&codex_key) == 0 {
+        if keys.iter().all(|key| sched.node_inflight(key) == 0) {
             return true;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -81,7 +85,7 @@ pub async fn wait_slot_drain(sched: &SchedulerEngine, id: &str) -> bool {
 /// `clearRustHealthCache(id)` + `healthCache.delete(id)` + `unrestVmNode(id)`.
 pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id: &str) {
     health.forget(id);
-    for node_key in [format!("claude_vm:{id}"), format!("codex_vm:{id}")] {
+    for node_key in slot_node_keys(id) {
         let _ = sched.unrest(UnrestRequest {
             node_key: NodeKey::from(node_key.as_str()),
             model_scope: None,
@@ -94,6 +98,9 @@ pub fn reset_slot_health(sched: &SchedulerEngine, health: &WorkerHealthCache, id
 
 /// `vmHasSchedulableCredential(record, projectRoot)`.
 pub fn has_schedulable_credential(root: &Path, vm: &Value) -> bool {
+    if vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+        return crate::cp_wire::inference::slot_has_credential(root, vm);
+    }
     if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
         if crate::cp_routes::vm_codex::has_codex_credential(root, vm) {
             return true;
@@ -482,9 +489,24 @@ impl EngineSlotRuntime {
             }
             return out;
         }
+        let js = from_serde(vm);
+        if vm2_slot::kind::is_gemini_vm(&js) {
+            let rust = crate::cp_wire::inference::ensure_open_agy_kernel(
+                &HostInference { host, rt: self },
+                &self.project_root,
+                &self.env,
+                vm,
+                attach,
+                true,
+            )
+            .await;
+            let mut out = boot;
+            out["rust_ok"] = json!(rust["ok"] != false || rust["skipped"] == true);
+            out["rust"] = rust;
+            return out;
+        }
         let routing = (host.routing)();
         let rjs = from_serde(&routing);
-        let js = from_serde(vm);
         let lic = host.license.check_license(
             vm,
             vm2_slot::engine::resolve_kernel_dataplane(&js, &rjs).unwrap_or(""),
@@ -546,6 +568,15 @@ impl EngineSlotRuntime {
         };
         let run = async {
             if Self::is_node(&desired) {
+                // A node has no Open AGY binaries, and its boot only knows Claude and Codex.
+                if vm2_slot::kind::is_gemini_vm(&from_serde(&desired)) {
+                    return json!({
+                        "ok": false,
+                        "status": 400,
+                        "code": "remote_unsupported",
+                        "error": "Gemini 容器槽位暂不支持在集群节点上运行",
+                    });
+                }
                 let Some(node) = self.node.get() else {
                     return json!({ "ok": false, "status": 503, "code": SLOT_RUNTIME_UNWIRED });
                 };

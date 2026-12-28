@@ -37,7 +37,10 @@ pub fn fresh_slot_generation() -> String {
 use crate::exit_control::BootKind;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
-use crate::kind::{is_codex_vm, is_host_codex_slot, is_host_runtime, stamp_vm_kind, str_or_empty};
+use crate::kind::{
+    is_codex_vm, is_gemini_vm, is_host_codex_slot, is_host_runtime, normalize_vm_kind,
+    stamp_vm_kind, str_or_empty,
+};
 use crate::lifecycle::Destroy;
 use crate::machine_profile::valid_timezone;
 use crate::naming::has_bound_exit;
@@ -51,7 +54,7 @@ use super::{
 };
 
 /// `KEEP_HOME` (vm-recreate.mjs:44).
-pub const KEEP_HOME: [&str; 16] = [
+pub const KEEP_HOME: [&str; 20] = [
     "cli-home/.claude.json",
     "cli-home/.claude/.claude.json",
     "cli-home/.claude/settings.json",
@@ -63,6 +66,10 @@ pub const KEEP_HOME: [&str; 16] = [
     "cli-home/.claude/credentials.json.lock",
     "cli-home/.claude/.credentials.json",
     "cli-home/.codex/auth.json",
+    "cli-home/.gemini/antigravity-cli/antigravity-oauth-token",
+    "cli-home/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+    "cli-home/.gemini/antigravity-cli/antigravity-oauth-token-unified-session",
+    "run/open-agy-seed.json",
     "codex-credentials.json",
     crate::siwc::CREDENTIAL_FILE,
     "run/codex-installation-id",
@@ -453,8 +460,10 @@ pub fn build_recreated_vm_record(
     let next_epoch = if keep { prev_epoch } else { prev_epoch + 1.0 };
     let prev_val = JsValue::Object(prev.clone());
     let is_codex = is_codex_vm(&prev_val);
+    let is_gemini = is_gemini_vm(&prev_val);
     let host_runtime = is_host_runtime(&prev_val);
     let had_3os = !is_codex
+        && !is_gemini
         && (plain(prev.get("machine_profile")).is_some()
             || prev.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
             || prev.get("machine_profile_mode").and_then(JsValue::as_str) == Some("3os"));
@@ -694,6 +703,11 @@ pub fn build_recreated_vm_record(
                 .and_then(|c| c.get("has_refresh"))
                 .is_some_and(JsValue::truthy)
             || prev.get("has_token").is_some_and(JsValue::truthy)
+    } else if is_gemini {
+        prev.get("open_agy")
+            .and_then(|a| a.get("auth_state"))
+            .and_then(JsValue::as_str)
+            == Some("authorized")
     } else {
         prev.get("claude")
             .and_then(|c| c.get("has_access"))
@@ -712,6 +726,32 @@ pub fn build_recreated_vm_record(
         }
         if let Some(d) = prev.get("device_id").filter(|v| v.truthy()) {
             next.set("device_id", d.clone());
+        }
+    }
+    if is_gemini {
+        if let Some(sessions) = policy.get("maxSessions").cloned()
+            && let Some(JsValue::Object(pol)) = next.get_mut("policy")
+        {
+            pol.set("maxSessions", sessions);
+        }
+        if keep {
+            let kept = [
+                "open_agy",
+                "email",
+                "has_token",
+                "installation_id",
+                "machine_id",
+            ];
+            for key in kept {
+                if let Some(v) = prev.get(key) {
+                    next.set(key, v.clone());
+                }
+            }
+            if let Some(JsValue::Object(agy)) = next.get_mut("open_agy") {
+                agy.set("runtime_ready", false);
+            }
+        } else {
+            next.set("installation_id", super::power::uuid_v4());
         }
     }
     next
@@ -1346,7 +1386,7 @@ impl SlotLifecycle {
             self.deps.events.credential_ended(ev);
             self.deps
                 .scheduler
-                .delete_sticky(if is_codex { "codex_vm" } else { "claude_vm" }, id);
+                .delete_sticky(normalize_vm_kind(&prev_val).node_type(), id);
             if is_codex && !is_host_codex_slot(&prev_val) {
                 let computer_dir =
                     jspath::join(&[&self.deps.project_root, "data", "computers", id]);

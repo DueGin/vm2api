@@ -16,6 +16,7 @@ import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import {
   isCodexVm,
+  isDockerGeminiVm,
   isRemoteVm,
   REMOTE_UNSUPPORTED_TEXT,
   slotRawEmail,
@@ -53,6 +54,7 @@ import {
 import { SubscriptionExpiryDialog } from '@/features/vm/subscription-expiry-dialog'
 import { VmPackageButton } from '@/features/vm/vm-package-dialog'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { GeminiDockerLogin } from './gemini-docker-login'
 
 type VmAccountTabProps = {
   id: string
@@ -101,6 +103,22 @@ export function VmAccountTab(props: VmAccountTabProps) {
   const perms = useVmPerms()
   const now = useNow(60_000)
   const [subDialogOpen, setSubDialogOpen] = useState(false)
+  if (isDockerGeminiVm(vm)) {
+    return (
+      <TabsContent
+        value='account'
+        forceMount
+        className='pt-3 data-[state=inactive]:hidden'
+      >
+        <GeminiDockerLogin
+          key={id}
+          vm={vm}
+          perms={perms}
+          onNeedProxy={perms.proxy ? onNeedProxy : undefined}
+        />
+      </TabsContent>
+    )
+  }
   const subExpiry = resolveSubscriptionExpiry(vm, now)
   const blocked = vm.can_import_credential === false
   const gpt = isCodexVm(vm)

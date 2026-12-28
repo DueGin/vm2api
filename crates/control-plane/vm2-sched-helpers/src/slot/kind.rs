@@ -36,11 +36,21 @@ fn is_claude_label(v: &str) -> bool {
     matches!(v, "anthropic" | "claude" | "claude_vm")
 }
 
+pub const GEMINI_SLOT_ROLE: &str = "gemini";
+
+pub fn is_gemini_label(v: &str) -> bool {
+    matches!(
+        v,
+        "google" | "gemini" | "gemini_vm" | "antigravity" | "open_agy" | "open-agy" | "agy"
+    )
+}
+
 /// Credential platform of a slot record (`normalizeVmKind(vm).platform`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmKind {
     Claude,
     Codex,
+    Gemini,
 }
 
 impl VmKind {
@@ -48,12 +58,28 @@ impl VmKind {
         match self {
             VmKind::Claude => "anthropic",
             VmKind::Codex => "openai",
+            VmKind::Gemini => "google",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            VmKind::Claude => "claude",
+            VmKind::Codex => "codex",
+            VmKind::Gemini => "gemini",
         }
     }
 }
 
 /// `normalizeVmKind(vm)`.
 pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
+    if ["platform", "family", "kind", "credential_kind", "node_type"]
+        .into_iter()
+        .any(|key| is_gemini_label(&label_of(vm, key)))
+        || matches!(label_of(vm, "dataplane").as_str(), "open_agy" | "open-agy")
+    {
+        return VmKind::Gemini;
+    }
     let platform = label_of(vm, "platform");
     let family = label_of(vm, "family");
     let mut kind = label_of(vm, "kind");
@@ -83,11 +109,21 @@ pub fn normalize_vm_kind(vm: &JsValue) -> VmKind {
     if trimmed(vm.get("runtime").and_then(|r| r.get("codex_kernel"))) == "1" {
         return VmKind::Codex;
     }
+    if matches!(vm.get("open_agy"), Some(JsValue::Object(_)))
+        && !vm.get("claude").is_some_and(JsValue::truthy)
+        && !vm.get("codex").is_some_and(JsValue::truthy)
+    {
+        return VmKind::Gemini;
+    }
     VmKind::Claude
 }
 
 pub fn is_codex_vm(vm: &JsValue) -> bool {
     normalize_vm_kind(vm) == VmKind::Codex
+}
+
+pub fn is_gemini_vm(vm: &JsValue) -> bool {
+    normalize_vm_kind(vm) == VmKind::Gemini
 }
 
 /// Slot hypervisor kind.
@@ -407,5 +443,25 @@ pub fn slot_guest_uid_gid(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> (u32,
         (999, 987)
     } else {
         (1000, 1000)
+    }
+}
+
+#[cfg(test)]
+mod gemini_tests {
+    use super::*;
+    use crate::slot::jscompat_local::json::JsObject;
+
+    #[test]
+    fn gemini_kind_matches_explicit_identifiers_and_open_agy_records() {
+        let explicit = JsObject::new()
+            .with("kind", "legacy")
+            .with("credential_kind", "Antigravity");
+        let agy = JsObject::new().with("open_agy", JsObject::new());
+        let existing = agy.clone().with("codex", JsObject::new());
+        assert!(is_gemini_vm(&JsValue::Object(explicit)));
+        assert!(is_gemini_vm(&JsValue::Object(agy)));
+        assert!(is_codex_vm(&JsValue::Object(existing)));
+        assert_eq!(VmKind::Gemini.platform(), "google");
+        assert_eq!(VmKind::Gemini.family(), "gemini");
     }
 }

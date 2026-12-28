@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { Link } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import { extensionForRole } from '@/extensions/registry'
 import {
@@ -26,6 +26,7 @@ import {
 } from 'lucide-react'
 import { fmtAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { isDockerGeminiVm, isHostGeminiVm } from '@/lib/vm-kind'
 import { useBoolFlag } from '@/hooks/use-bool-flag'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useNow } from '@/hooks/use-now'
@@ -228,8 +229,10 @@ export function VmListPage({
     loaded: vmsLoaded,
   } = useVmSlots()
   const VmSummary = extensionForRole(me.data?.role)?.slots?.vmSummary
-  // Google 只对管理员开放：普通账号打开带 gemini 的链接时看全部，并把网址改回来。
-  const googleDenied = platform === 'gemini' && !isAdmin
+  // 宿主环境只对管理员开放，Docker 槽由 VM 清单按权限返回。
+  const showGoogle = isAdmin || vms.some(isDockerGeminiVm)
+  const googleDenied =
+    platform === 'gemini' && !showGoogle && vmsQ.data !== undefined
   const kind: VmKindFilter = googleDenied ? 'all' : (platform ?? 'all')
   // 模式是个人偏好，刷新或新开标签页都沿用上次的。
   const [detail, setDetail] = useBoolFlag(DETAIL_MODE_STORAGE_KEY, false)
@@ -321,9 +324,16 @@ export function VmListPage({
     id: string
     section?: SlotSection
   } | null>(null)
+  const navigate = useNavigate()
   const handleOpen: OpenSlot = useCallback(
-    (vm, section) => setOpenSlot({ id: vm.id, section }),
-    []
+    (vm, section) => {
+      if (isDockerGeminiVm(vm)) {
+        void navigate({ to: '/vm/$id', params: { id: vm.id } })
+        return
+      }
+      setOpenSlot({ id: vm.id, section })
+    },
+    [navigate]
   )
   /** 换模式只换排版：筛选、搜索、供应商和已选都留着，从第一页顶部看起。 */
   const changeMode = (next: VmListMode) => {
@@ -400,9 +410,10 @@ export function VmListPage({
     [supplierScoped, q, filter, kind, sort, dir]
   )
   // Google 清单独立加载。全部页已有可见账号时，也可以先显示这一批。
-  const showGoogleFirst = kind === 'all' && list.some((vm) => vm.gemini)
+  const showGoogleFirst =
+    (kind === 'all' || kind === 'gemini') && list.some(isHostGeminiVm)
   const hasList = showGoogleFirst || vmsQ.data !== undefined
-  const listError = kind === 'gemini' ? null : vmsQ.error
+  const listError = vmsQ.error
   const slotById = useMemo(
     () => new Map(slots.map((vm) => [vm.id, vm])),
     [slots]
@@ -573,9 +584,8 @@ export function VmListPage({
       </header>
       <QueryGate
         loading={
-          kind === 'gemini'
-            ? gemini.isLoading
-            : vmsQ.isLoading && !showGoogleFirst
+          (vmsQ.isLoading && !showGoogleFirst) ||
+          (kind === 'gemini' && gemini.isLoading && !scoped.length)
         }
         error={hasList ? null : listError}
         staleError={hasList ? listError : null}
@@ -586,7 +596,7 @@ export function VmListPage({
         <VmPlatformTabs
           vms={supplierScoped}
           kind={kind}
-          showGoogle={isAdmin}
+          showGoogle={showGoogle}
           onChange={changeKind}
         />
         <GeminiListNotice
@@ -601,7 +611,7 @@ export function VmListPage({
             vms={scoped}
             kind={kind}
             filter={filter}
-            showGoogle={isAdmin}
+            showGoogle={showGoogle}
             onFilter={changeFilter}
             onPlatform={changeKind}
             summary={summary}
@@ -915,7 +925,10 @@ export function VmListPage({
               vm={(openSlot && slotById.get(openSlot.id)) ?? null}
               section={openSlot?.section}
               order={orderedVisibleIds}
-              onOpen={(id, section) => setOpenSlot({ id, section })}
+              onOpen={(id, section) => {
+                const next = slotById.get(id)
+                if (next) handleOpen(next, section)
+              }}
               onClose={() => setOpenSlot(null)}
             />
           </OnceOpened>

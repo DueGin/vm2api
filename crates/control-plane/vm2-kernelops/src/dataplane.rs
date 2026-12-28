@@ -155,7 +155,13 @@ impl DataplaneSwitch {
 
     /// `kernelSyncIds(project, { ids })`: every slot record, filtered by the explicit ids.
     fn sync_ids(&self, targets: &Targets) -> Vec<String> {
-        let all = vm2_slot::vm_file::list_slot_ids(&self.lifecycle.deps.store.vms_dir());
+        let all: Vec<_> = vm2_slot::vm_file::list_slot_ids(&self.lifecycle.deps.store.vms_dir())
+            .into_iter()
+            .filter(|id| {
+                self.read(id)
+                    .is_none_or(|vm| !vm2_slot::kind::is_gemini_vm(&from_serde(&vm)))
+            })
+            .collect();
         match targets {
             Targets::All => all,
             Targets::Ids(ids) => all.into_iter().filter(|i| ids.contains(i)).collect(),

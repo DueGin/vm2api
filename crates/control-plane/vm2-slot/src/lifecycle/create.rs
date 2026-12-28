@@ -392,45 +392,39 @@ impl BodyFactory<'_> {
         let start_now = body.get("start") != Some(&JsValue::Bool(false))
             && body.get("auto_start") != Some(&JsValue::Bool(false))
             && body.get("status").and_then(JsValue::as_str) != Some("stopped");
-        let codex_create = normalize_vm_kind(&JsValue::Object(body.clone())) == VmKind::Codex;
+        let kind = normalize_vm_kind(&JsValue::Object(body.clone()));
+        let codex_create = kind == VmKind::Codex;
+        let gemini_create = kind == VmKind::Gemini;
+        let claude_create = kind == VmKind::Claude;
         let vm_cfg = normalize_vm_config(self.routing.get("vm"));
-        let default_runtime = self
-            .defaults
-            .runtime
-            .clone()
-            .unwrap_or_else(|| vm_cfg.default_runtime.clone());
+        let default_runtime = match kind {
+            VmKind::Codex => "host".to_string(),
+            VmKind::Gemini => "docker".to_string(),
+            VmKind::Claude => self
+                .defaults
+                .runtime
+                .clone()
+                .unwrap_or_else(|| vm_cfg.default_runtime.clone()),
+        };
         let runtime = match body.get("runtime_type") {
-            None | Some(JsValue::Null) => {
-                if codex_create {
-                    "host".to_string()
-                } else {
-                    default_runtime.clone()
-                }
-            }
-            Some(JsValue::String(s)) if s.is_empty() => {
-                if codex_create {
-                    "host".to_string()
-                } else {
-                    default_runtime.clone()
-                }
-            }
+            None | Some(JsValue::Null) => default_runtime,
+            Some(JsValue::String(s)) if s.is_empty() => default_runtime,
             Some(v) => {
                 let k = js_trim(&v.to_js_string()).to_lowercase();
-                let allowed = if codex_create {
-                    matches!(k.as_str(), "host" | "host-kernel" | "docker" | "kvm")
-                } else {
-                    matches!(k.as_str(), "docker" | "kvm")
+                let allowed = match kind {
+                    VmKind::Codex => {
+                        matches!(k.as_str(), "host" | "host-kernel" | "docker" | "kvm")
+                    }
+                    VmKind::Gemini => k == "docker",
+                    VmKind::Claude => matches!(k.as_str(), "docker" | "kvm"),
                 };
                 if !allowed {
-                    return Err(bad(
-                        400,
-                        "invalid_runtime_type",
-                        if codex_create {
-                            "runtime_type 必须是 host、docker 或 kvm"
-                        } else {
-                            "runtime_type 必须是 docker 或 kvm"
-                        },
-                    ));
+                    let message = match kind {
+                        VmKind::Codex => "runtime_type 必须是 host、docker 或 kvm",
+                        VmKind::Gemini => "Gemini 容器槽位目前仅支持 docker 运行时",
+                        VmKind::Claude => "runtime_type 必须是 docker 或 kvm",
+                    };
+                    return Err(bad(400, "invalid_runtime_type", message));
                 }
                 if k == "host-kernel" {
                     "host".to_string()
@@ -451,7 +445,7 @@ impl BodyFactory<'_> {
             None
         } else if !explicit_kernel.is_empty() {
             Some(explicit_kernel.clone())
-        } else if !codex_create {
+        } else if claude_create {
             if let Some(k) = self.defaults.kernel.clone().filter(|k| !k.is_empty()) {
                 Some(k)
             } else {
@@ -461,28 +455,37 @@ impl BodyFactory<'_> {
             Some(kernel_for_index(idx).to_string())
         };
         let crag_debian13 = want_kernel.as_deref().is_some_and(is_crag_debian13_kernel);
-        if codex_create && (crag_debian13 || is_crag_debian13_kernel(&explicit_kernel)) {
+        if !claude_create && (crag_debian13 || is_crag_debian13_kernel(&explicit_kernel)) {
             return Err(bad(
                 400,
                 "invalid_create_dataplane",
                 "crag-debian13 仅支持 Anthropic CRAG 槽位",
             ));
         }
-        if has(body, "dataplane")
-            && (codex_create
-                || !matches!(
-                    body.get("dataplane").and_then(JsValue::as_str),
-                    Some("wrap" | "crag")
-                ))
-        {
-            return Err(bad(
-                400,
-                "invalid_create_dataplane",
-                "仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核",
-            ));
+        if has(body, "dataplane") {
+            let dataplane = body.get("dataplane");
+            let message = match kind {
+                VmKind::Gemini
+                    if crate::engine::normalize_kernel_dataplane(dataplane, true) != "open_agy" =>
+                {
+                    Some("Gemini 容器槽位仅支持 Open AGY 推理内核")
+                }
+                VmKind::Codex => Some("仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核"),
+                VmKind::Claude
+                    if !matches!(dataplane.and_then(JsValue::as_str), Some("wrap" | "crag")) =>
+                {
+                    Some("仅 Anthropic 支持选择 cli-node 或 CRAG 推理内核")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                return Err(bad(400, "invalid_create_dataplane", message));
+            }
         }
         let dataplane: Option<String> = if codex_create {
             None
+        } else if gemini_create {
+            Some("open_agy".to_string())
         } else if crag_debian13 {
             Some("crag".to_string())
         } else {
@@ -497,10 +500,19 @@ impl BodyFactory<'_> {
         let machine = if host_codex_create {
             None
         } else {
-            Some(
+            let mut machine =
                 resolve_machine_spec(&vm_cfg, body.get("machine"), &runtime, self.env.random())
-                    .map_err(|e| bad(400, "invalid_machine", &e.0))?,
-            )
+                    .map_err(|e| bad(400, "invalid_machine", &e.0))?;
+            if gemini_create {
+                let memory = machine
+                    .get("memory")
+                    .and_then(JsValue::as_str)
+                    .unwrap_or_default();
+                if crate::capacity::memory_mib(memory) < 1024.0 {
+                    machine.set("memory", "1g");
+                }
+            }
+            Some(machine)
         };
         // `computer_os` (`macos` / `linux` / `windows` / `auto`): the system the slot's
         // computer is built as. Claude slots only; Codex slots keep the Linux computer.
@@ -519,11 +531,15 @@ impl BodyFactory<'_> {
         let custom = source_req.source != ComputerSource::Builtin;
         let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
         if custom {
-            if codex_create {
+            if !claude_create {
                 return Err(bad(
                     400,
                     "computer_source_unsupported",
-                    "GPT (Codex) 槽位只使用内置计算机，不支持自定义规格 / 共享真机数据库",
+                    if gemini_create {
+                        "Gemini 槽位只使用内置计算机，不支持自定义规格 / 共享真机数据库"
+                    } else {
+                        "GPT (Codex) 槽位只使用内置计算机，不支持自定义规格 / 共享真机数据库"
+                    },
                 ));
             }
             let store = self.env.computer_specs().ok_or_else(|| {
@@ -551,7 +567,7 @@ impl BodyFactory<'_> {
                 ));
             }
         }
-        let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
+        let computer_os: Option<(&'static str, &'static str)> = claude_create.then(|| {
             if let Some(os) = spec_os {
                 return (os, os);
             }
@@ -592,6 +608,13 @@ impl BodyFactory<'_> {
                     400,
                     "remote_unsupported",
                     "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
+                ));
+            }
+            if gemini_create {
+                return Err(bad(
+                    400,
+                    "remote_unsupported",
+                    "Gemini 容器槽位暂不支持放到集群节点，请在本机创建",
                 ));
             }
             if custom {
@@ -647,7 +670,7 @@ impl BodyFactory<'_> {
             want_kernel = Some("debian-12".into());
         }
         // Pre-dual-arch images may only have wrap. Keep those slots usable.
-        let preinstall_both = !codex_create && crag_supported && (!local_arm || crag_selected);
+        let preinstall_both = claude_create && crag_supported && (!local_arm || crag_selected);
         let mut picked = body
             .get("proxy_id")
             .and_then(JsValue::as_str)
@@ -784,7 +807,11 @@ impl BodyFactory<'_> {
         };
         // Every check that can refuse the create runs before anything is pinned or built
         // (Codex round 1 P1-4): a refusal leaves no spec copy and no computer behind.
-        let schedule_bad = if codex_create {
+        let schedule_bad = if gemini_create {
+            (has_conc && invalid(raw_conc, 1.0, 8.0))
+                || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
+                || (has_sess && invalid(raw_sess, 0.0, 256.0))
+        } else if codex_create {
             (has_conc && invalid(raw_conc, 1.0, 256.0))
                 || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
                 || (has_sess && invalid(raw_sess, 0.0, 256.0))
@@ -797,7 +824,9 @@ impl BodyFactory<'_> {
             return Err(bad(
                 400,
                 "invalid_create_schedule",
-                if codex_create {
+                if gemini_create {
+                    "Gemini scheduling values must be finite integers in range"
+                } else if codex_create {
                     "OpenAI scheduling values must be finite integers in range"
                 } else {
                     "Claude scheduling values are invalid or unsupported"
@@ -963,8 +992,8 @@ impl BodyFactory<'_> {
         policy.set("weight", weight);
         policy.set("inflight", 0.0);
         vm.set("policy", policy);
-        vm.set("claude", JsObject::new());
-        if !codex_create {
+        if claude_create {
+            vm.set("claude", JsObject::new());
             let explicit_3os = body
                 .get("machine_profile_mode")
                 .and_then(JsValue::as_str)
@@ -1000,7 +1029,7 @@ impl BodyFactory<'_> {
             "proxy_cli_enabled",
             body.get("proxy_cli_enabled") == Some(&JsValue::Bool(true)),
         );
-        if !codex_create
+        if claude_create
             && runtime != "kvm"
             && role == "admin"
             && body.get("desktop") == Some(&JsValue::Bool(true))
@@ -1076,6 +1105,9 @@ impl BodyFactory<'_> {
             vm.set("integration_token_id", t.as_str());
         }
         stamp_vm_kind(&mut vm, &JsValue::Object(body.clone()));
+        if gemini_create {
+            vm.set("installation_id", super::power::uuid_v4());
+        }
         if let Some(ref dp) = dataplane {
             vm.set("dataplane", dp.as_str());
         }
@@ -1084,8 +1116,12 @@ impl BodyFactory<'_> {
             // Do not publish a running record before the selected CRAG has passed licensing.
             vm.set("status", "stopped");
         }
-        if codex_create {
-            let (def_conc, def_rpm, def_sess) = openai_quota_defaults(&self.routing);
+        if !claude_create {
+            let (def_conc, def_rpm, def_sess) = if gemini_create {
+                (2.0, 0.0, 2.0)
+            } else {
+                openai_quota_defaults(&self.routing)
+            };
             let conc_override = has_conc && !matches!(raw_conc, Some(JsValue::Null));
             let rpm_override = has_rpm && !matches!(raw_rpm, Some(JsValue::Null));
             let sess_override = has_sess && !matches!(raw_sess, Some(JsValue::Null));
@@ -1154,7 +1190,11 @@ impl BodyFactory<'_> {
             }
         }
         let display = explicit_name.then(|| label.clone());
-        let create_provider = if codex_create { "openai" } else { "anthropic" };
+        let create_provider = if gemini_create {
+            "gemini"
+        } else {
+            kind.platform()
+        };
         if let Some((code, seq)) =
             self.env
                 .ensure_slot_for_provider(id, create_provider, display.as_deref(), &now_iso)
@@ -1930,6 +1970,9 @@ pub(crate) mod codex_lifecycle_tests {
             let mut list = self.providers.lock().unwrap();
             list.push(provider.to_string());
             let seq = list.iter().filter(|p| p.as_str() == provider).count() as f64;
+            if provider == "gemini" {
+                return crate::slot_code::format_slot_code(provider, seq).map(|code| (code, seq));
+            }
             let prefix = if provider == "openai" { "c" } else { "a" };
             Some((format!("vm-{prefix}-{:02}", seq as u64), seq))
         }
@@ -2404,6 +2447,72 @@ pub(crate) mod codex_lifecycle_tests {
         let err = lc.execute("vm-a-01", SlotCmd::Reload).await.unwrap_err();
         assert_eq!(err.code, "locked");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_creates_only_standard_docker_slots() {
+        let env = TestCreateEnv::new();
+        let base = JsObject::new().with("platform", "google");
+        for (key, value, code) in [
+            ("runtime_type", "kvm", "invalid_runtime_type"),
+            ("runtime_type", "host", "invalid_runtime_type"),
+            ("kernel", "crag-debian13", "invalid_create_dataplane"),
+            ("kernel", "debian-13", "invalid_create_dataplane"),
+            ("dataplane", "wrap", "invalid_create_dataplane"),
+            ("dataplane", "crag", "invalid_create_dataplane"),
+            ("node_id", "node-1", "remote_unsupported"),
+        ] {
+            let err = build_as(&env, "admin", None, base.clone().with(key, value))
+                .await
+                .unwrap_err();
+            assert_eq!((err.status, err.code.as_str()), (400, code));
+        }
+        let built = build_as(
+            &env,
+            "admin",
+            None,
+            base.with("dataplane", "open-agy")
+                .with("machine", JsObject::new().with("memory", "512m"))
+                .with("computer_os", "macos")
+                .with("desktop", true),
+        )
+        .await
+        .unwrap();
+        let vm = built.record;
+        assert_eq!(SlotLifecycle::provider_of(&vm), "gemini");
+        assert_eq!(vm.get("slot_code").and_then(JsValue::as_str), Some("g-01"));
+        assert_eq!(
+            vm.get("dataplane").and_then(JsValue::as_str),
+            Some("open_agy")
+        );
+        assert_eq!(
+            vm.get("runtime")
+                .and_then(|rt| rt.get("type"))
+                .and_then(JsValue::as_str),
+            Some("docker")
+        );
+        assert_eq!(
+            vm.get("machine")
+                .and_then(|m| m.get("memory"))
+                .and_then(JsValue::as_str),
+            Some("1g")
+        );
+        assert_eq!(
+            vm.get("policy")
+                .and_then(|p| p.get("maxConcurrency"))
+                .and_then(JsValue::as_f64),
+            Some(2.0)
+        );
+        assert_eq!(
+            vm.get("policy")
+                .and_then(|p| p.get("maxSessions"))
+                .and_then(JsValue::as_f64),
+            Some(2.0)
+        );
+        for key in ["claude", "desktop", "computer_os"] {
+            assert!(vm.get(key).is_none(), "{key}");
+        }
+        assert!(!built.preinstall_both);
     }
 
     #[tokio::test]

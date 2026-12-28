@@ -58,7 +58,10 @@ pub struct WorkerHealthCache {
 /// `directWorkerAnswered(value)`.
 fn direct_worker_answered(v: &Value) -> bool {
     v.get("ok") == Some(&Value::Bool(true))
-        || v.get("engine").and_then(Value::as_str) == Some("rust")
+        || matches!(
+            v.get("engine").and_then(Value::as_str),
+            Some("rust" | "open_agy")
+        )
         || v.get("worker_version")
             .is_some_and(|x| vm2_schedcfg::js::truthy(Some(x)))
 }
@@ -474,6 +477,11 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
             let kept = self
                 .cache
                 .record(&id, dp, value, started, now, timeout, ttl);
+            // The topology tick publishes a Gemini slot's node from this cache, next to the exit
+            // and sign-in state a health answer does not know.
+            if vm2_slot::kind::is_gemini_vm(&JsValue::Object(vm.clone())) {
+                return;
+            }
             let key = format!("claude_vm:{id}");
             let mut update = health_probe_update(&key, dp, &kept);
             if let Some(slots) = kernel_slots(&v, &(self.routing)(), &kept) {
@@ -655,7 +663,9 @@ impl LiveSources {
             let Some(id) = v.get("id").and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
-            if vm2_slot::kind::is_codex_vm(&JsValue::Object(rec.clone())) {
+            if vm2_slot::kind::normalize_vm_kind(&JsValue::Object(rec.clone()))
+                != vm2_slot::kind::VmKind::Claude
+            {
                 continue;
             }
             let (worker_proxy, egress_mode) =

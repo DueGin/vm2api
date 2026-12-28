@@ -14,7 +14,9 @@ import {
 } from '@/lib/gemini-account-status'
 import { summarizeGeminiQuotaFamilies } from '@/lib/gemini-quota-groups'
 import { healthBuckets, type HealthBucket } from '@/lib/vm-health'
+import { isDockerGeminiVm, isGeminiVm } from '@/lib/vm-kind'
 import {
+  credentialStatus,
   isRestrictedSchedule,
   poolStatus,
   restrictionBadgeText,
@@ -56,7 +58,7 @@ const SERVICE_FAULTS: ReadonlySet<string> = new Set([
  * Gemini 环境没有恢复服务，修复都在环境弹窗和重新授权里。
  */
 export function needsServiceFix(vm: Vm): boolean {
-  if (vm.gemini) return false
+  if (isGeminiVm(vm)) return false
   if (vm.schedule_state === 'unschedulable') {
     return !CREDENTIAL_DEATH.test(String(vm.unschedulable_reason || ''))
   }
@@ -102,6 +104,20 @@ export function quotaReading(w: WindowReadout): QuotaReading {
 }
 
 export function slotQuota(vm: Vm, now: number): SlotQuota {
+  if (isDockerGeminiVm(vm)) {
+    const info = vm.open_agy
+    const authorized = info?.auth_state === 'authorized'
+    return {
+      kind: 'text',
+      reason: authorized ? 'unknown' : vmCredDead(vm) ? 'dead' : 'vacant',
+      title: authorized
+        ? info.models_discovered
+          ? '已发现 ' + info.models.length + ' 个模型'
+          : '待拉取模型'
+        : credentialStatus(vm).text,
+      detail: info?.runtime_ready ? 'Open AGY 已就绪' : 'Open AGY 未就绪',
+    }
+  }
   const env = vm.gemini
   if (vm.siwc) {
     return {
@@ -330,6 +346,8 @@ function stateReason(vm: Vm, now: number): string {
       }
       return reason ?? status.authorization.text
     }
+    if (isDockerGeminiVm(vm) && vm.open_agy?.auth_state !== 'authorized')
+      return credentialStatus(vm).text
     if (vm.siwc) return poolStatus(vm).text
     if (!vm.has_token) return '无凭证，等待导入'
     if (vmManuallyOff(vm)) return '已手动暂停调度'
@@ -359,6 +377,9 @@ export type SlotAction =
 export function slotAction(vm: Vm): SlotAction {
   const state = vmListState(vm)
   if (state === 'normal') return { kind: 'switch' }
+  if (isDockerGeminiVm(vm) && vm.open_agy?.auth_state !== 'authorized') {
+    return { kind: 'reauth', label: vmCredDead(vm) ? '重新授权' : '去授权' }
+  }
   if (state === 'restricted') {
     if (isOccupied(vm)) return { kind: 'occupancy', label: '查看占位' }
     if (WAITING.has(poolStatus(vm).key) || !restrictionTitle(vm)) {
@@ -408,13 +429,15 @@ export function slotAction(vm: Vm): SlotAction {
  */
 export function allowedAction(
   vm: Vm,
-  perms: Pick<VmPerms, 'credential' | 'power'>,
+  perms: Pick<VmPerms, 'credential' | 'power'> &
+    Partial<Pick<VmPerms, 'geminiCredential'>>,
   readOnly = false
 ): SlotAction {
   if (readOnly) return { kind: 'switch' }
   const action = slotAction(vm)
   const denied =
-    (action.kind === 'reauth' && !perms.credential) ||
+    (action.kind === 'reauth' &&
+      !(isDockerGeminiVm(vm) ? perms.geminiCredential : perms.credential)) ||
     (action.kind === 'service' && !perms.power)
   return denied ? { kind: 'switch' } : action
 }

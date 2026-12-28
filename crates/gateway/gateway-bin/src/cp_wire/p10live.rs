@@ -352,7 +352,8 @@ impl vm2_panel::p10::AccountQuota for ProcessAccountQuota {
                         let id = to_js_string(v);
                         let claude = engine.node_inflight(&format!("claude_vm:{id}"));
                         let codex = engine.node_inflight(&format!("codex_vm:{id}"));
-                        f64::from(claude.saturating_add(codex))
+                        let gemini = engine.node_inflight(&format!("gemini_env:{id}"));
+                        f64::from(claude.saturating_add(codex).saturating_add(gemini))
                     })
                     .unwrap_or(0.0)
             },
@@ -1207,6 +1208,10 @@ pub fn build_daily_sessions_map(
         else {
             continue;
         };
+        // A Gemini node has no daily session window.
+        if vm2_schedcfg::gemini_docker::is_gemini_vm(vm) {
+            continue;
+        }
         let is_codex = vm2_schedcfg::codex::is_codex_vm(vm);
         let node_key = if is_codex {
             format!("codex_vm:{id}")
@@ -1282,7 +1287,10 @@ impl LiveListInputs {
                         continue;
                     };
                     let account = vm2_schedcfg::claude::resolve_account_session_key(vm);
-                    if known.contains(&account) || vm2_schedcfg::codex::is_codex_vm(vm) {
+                    if known.contains(&account)
+                        || vm2_schedcfg::codex::is_codex_vm(vm)
+                        || vm2_schedcfg::gemini_docker::is_gemini_vm(vm)
+                    {
                         continue;
                     }
                     let node = format!("claude_vm:{id}");

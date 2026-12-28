@@ -310,6 +310,9 @@ pub fn slot_container_image_mismatch(
 
 /// `workerPaths({ vm, homeDir, runRoot })` from go-worker-client.mjs.
 pub fn worker_run_dir(vm: &JsValue, home_dir: Option<&str>, run_root: &str) -> Option<String> {
+    if crate::kind::is_gemini_vm(vm) {
+        return home_dir.map(|h| jspath::join(&[&jspath::dirname(h), "run"]));
+    }
     let id = str_or_empty(vm.get("id"));
     if !run_root.is_empty() && !id.is_empty() {
         return Some(jspath::join(&[run_root, &id]));

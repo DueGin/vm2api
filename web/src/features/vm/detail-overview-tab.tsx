@@ -13,15 +13,21 @@ import type {
   WeeklySplitSummary,
 } from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm, slotRawEmail } from '@/lib/vm-kind'
+import { credentialStatus, proxyNamedLabel, vmRunning } from '@/lib/vm-status'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
+import { PlatformChip } from '@/components/platform-chip'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
-import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
+import {
+  Field,
+  VmLifetimeMetric,
+} from '@/features/vm/detail-section-primitives'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
+import { RuntimeChip } from './runtime-chip'
 
 type VmOverviewTabProps = {
   vm: Vm
@@ -116,6 +122,39 @@ function OpenaiWindowStats({
 
 export function VmOverviewTab(props: VmOverviewTabProps) {
   const { vm, lifecycle, kernel, costByModel, billing, ...board } = props
+  if (isDockerGeminiVm(vm)) {
+    const info = vm.open_agy
+    return (
+      <TabsContent value='overview' className='space-y-3 pt-3'>
+        <Card>
+          <CardHeader className='flex flex-row items-center gap-2'>
+            <PlatformChip kind='gemini' />
+            <RuntimeChip vm={vm} />
+            <CardTitle className='text-sm'>
+              {vmRunning(vm) ? '运行中' : '已停止'}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className='divide-y pt-0'>
+            <Field label='Open AGY 内核'>
+              {info?.runtime_ready ? '已就绪' : '未就绪'}
+            </Field>
+            <Field label='账号'>
+              {credentialStatus(vm).text} · {slotRawEmail(vm) || '未绑定邮箱'}
+            </Field>
+            <Field label='已发现模型'>
+              {info?.models_discovered ? info.models.length : '尚未拉取'}
+            </Field>
+            <Field label='出口代理'>
+              {board.proxy.host || board.proxy.id
+                ? proxyNamedLabel(board.proxy)
+                : vm.proxy_id || '未绑定'}
+            </Field>
+          </CardContent>
+        </Card>
+        <VmCostByModel rows={costByModel} />
+      </TabsContent>
+    )
+  }
   return (
     <TabsContent value='overview' className='space-y-3 pt-3'>
       <VmStatusBoard

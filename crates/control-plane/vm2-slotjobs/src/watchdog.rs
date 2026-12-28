@@ -36,7 +36,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::Value;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
-use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
+use vm2_slot::kind::{VmKind, is_kvm_runtime, normalize_vm_kind};
 use vm2_slot::schedule_state::{
     apply_clear_hold, apply_clear_unschedulable, migrate_schedule_record,
 };
@@ -172,7 +172,17 @@ pub fn is_target(vm: &JsObject, routing: &JsValue) -> bool {
     }
     // resolveInferenceEngine: every value maps to 'rust'; only Codex slots have no engine.
     let _ = routing;
-    !is_codex_vm(&JsValue::Object(vm.clone()))
+    match normalize_vm_kind(&JsValue::Object(vm.clone())) {
+        VmKind::Claude => true,
+        VmKind::Codex => false,
+        // The Open AGY kernel only runs once the slot has signed in.
+        VmKind::Gemini => {
+            vm.get("open_agy")
+                .and_then(|a| a.get("auth_state"))
+                .and_then(JsValue::as_str)
+                == Some("authorized")
+        }
+    }
 }
 
 #[derive(Default)]
@@ -916,6 +926,26 @@ mod tests {
     use crate::world::{BoxFut, Ensured, Inspected, Noop, PatchFn};
     use serde_json::json;
     use vm2_slot::lifecycle::StepError;
+
+    #[test]
+    fn a_gemini_slot_is_watched_once_it_has_signed_in() {
+        let target = |vm: Value| {
+            let JsValue::Object(vm) = vm2_slot::json_bridge::from_serde(&vm) else {
+                unreachable!()
+            };
+            is_target(&vm, &JsValue::Null)
+        };
+        let slot = |state: &str| {
+            json!({"id":"vm-7","platform":"google","status":"running","open_agy":{"auth_state":state}})
+        };
+        assert!(!target(slot("unverified")));
+        assert!(target(slot("authorized")));
+        assert!(target(json!({"id":"cc","status":"running"})));
+        assert!(!target(json!({"id":"gpt","platform":"openai","status":"running"})));
+        // The kernel's own health document is healthy to the watchdog.
+        let up = json!({"ok":true,"ready":true,"engine":"open_agy","credential_ready":true});
+        assert!(!health::needs_restart(Some(&up)));
+    }
 
     #[test]
     fn local_timeout_requires_three_consecutive_probes() {

@@ -61,9 +61,19 @@ pub struct EngineSchedulerHooks(pub Arc<SchedulerEngine>);
 /// `waitForSlotDrain` poll interval.
 pub const DRAIN_POLL_MS: u64 = 250;
 
+/// Requests running on a Claude or a Docker Gemini slot (an id is only ever one of them).
+fn slot_inflight(sched: &SchedulerEngine, vm_id: &str) -> u32 {
+    sched.node_inflight(&format!("claude_vm:{vm_id}"))
+        + sched.node_inflight(&format!("gemini_env:{vm_id}"))
+}
+
+fn is_gemini(vm: &Value) -> bool {
+    vm2_slot::kind::is_gemini_vm(&vm2_slot::json_bridge::from_serde(vm))
+}
+
 impl SchedulerHooks for EngineSchedulerHooks {
     fn inflight(&self, vm_id: &str) -> u32 {
-        self.0.node_inflight(&format!("claude_vm:{vm_id}"))
+        slot_inflight(&self.0, vm_id)
     }
 
     fn wait_drained<'a>(&'a self, vm_id: &'a str, timeout_ms: u64) -> BoxFut<'a, bool> {
@@ -199,6 +209,10 @@ impl UdsKernel {
     }
 
     fn slots(&self, vm: &Value, routing: &JsValue, health: &Value) -> Option<KernelSlots> {
+        // An Open AGY kernel.json has no `slots_per_worker` to size.
+        if is_gemini(vm) {
+            return None;
+        }
         let root = &self.plane.project_root;
         KernelSlots::of(root, &self.env, process_arch(), vm, routing, health)
     }
@@ -206,7 +220,18 @@ impl UdsKernel {
     /// `launchRustKernel`: the current slot count first, then the start.
     async fn relaunch(&self, vm: &Value, timeout_ms: u64) -> Value {
         let routing = vm2_slot::json_bridge::from_serde(&(self.host.routing)());
-        if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
+        if is_gemini(vm) {
+            if let Err(error) = vm2_slot::kernel_config::write_open_agy_kernel_config(
+                &self.plane.project_root.to_string_lossy(),
+                &vm2_slot::json_bridge::from_serde(vm),
+                None,
+                &self.env,
+            ) {
+                return serde_json::json!({
+                    "ok": false, "reason": "open_agy_config_failed", "error": error,
+                });
+            }
+        } else if let Some(slots) = self.slots(vm, &routing, &Value::Null) {
             slots.write();
         }
         self.host.supervisor.restart(vm, timeout_ms, false).await
@@ -297,8 +322,7 @@ impl KernelPort for UdsKernel {
     }
 
     fn hop_inflight(&self, vm_id: &str) -> u32 {
-        let sched = &self.plane.runtime.sched;
-        sched.node_inflight(&format!("claude_vm:{vm_id}"))
+        slot_inflight(&self.plane.runtime.sched, vm_id)
     }
 
     /// The supervisor's start control (`starts`): a create / credential import / install boot of

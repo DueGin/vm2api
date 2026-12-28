@@ -52,7 +52,10 @@
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use sha2::{Digest, Sha256};
 
 use crate::capacity::{kernel_slot_counts, resolve_native_multisession_capacity};
 use crate::engine::{
@@ -65,7 +68,7 @@ use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
 use crate::kind::{
     ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
-    is_custom_os_slot, runtime_kind, slot_claude_dir, slot_home,
+    is_custom_os_slot, is_gemini_vm, runtime_kind, slot_claude_dir, slot_home,
 };
 use crate::machine_profile::{
     build_telemetry_identity_from_profile, to_public_slot_machine_profile,
@@ -76,8 +79,9 @@ use crate::owner::FileOwner;
 use crate::runfiles::{
     CUSTOM_OS_BRIDGE_TMPFS_DIR, CUSTOM_OS_PROFILES_DIR, CragV2Block, KernelConfigInput, NodePaths,
     Privilege, RunFilesError, ShmBlock, TelemetryIdentity, WorkerEgress, build_kernel_config,
-    chown_slot_runtime_file, config_text, decide_worker_egress, normalize_auto_compact_window,
-    replace_slot_owned_file, session_policy_changed, write_config_if_changed,
+    chown_slot_runtime_file, config_text, decide_worker_egress, ensure_open_agy_dir,
+    normalize_auto_compact_window, read_open_agy_file, replace_slot_owned_file,
+    session_policy_changed, write_config_if_changed, write_open_agy_file,
 };
 use crate::util::{Clock, random_hex};
 
@@ -1895,6 +1899,294 @@ pub fn host_vhost_vsock_usable() -> bool {
         .is_ok()
 }
 
+#[derive(PartialEq, Eq)]
+struct AgyBinaryVersion {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+fn agy_binary_sha256(path: &Path) -> std::io::Result<Option<String>> {
+    type HashCache = std::collections::HashMap<PathBuf, (AgyBinaryVersion, String)>;
+    static CACHE: OnceLock<Mutex<HashCache>> = OnceLock::new();
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let version = |file: &fs::File| -> std::io::Result<AgyBinaryVersion> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "agy is not a regular file",
+            ));
+        }
+        Ok(AgyBinaryVersion {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            modified: meta.modified()?,
+        })
+    };
+    let before = version(&file)?;
+    let mut cache = CACHE
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| std::io::Error::other("agy checksum cache is unavailable"))?;
+    if let Some((cached, digest)) = cache.get(path) {
+        if *cached == before {
+            return Ok(Some(digest.clone()));
+        }
+    }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    if version(&file)? != before {
+        return Err(std::io::Error::other(
+            "agy changed while computing its checksum",
+        ));
+    }
+    let digest = hex::encode(digest.finalize());
+    cache.insert(path.to_path_buf(), (before, digest.clone()));
+    Ok(Some(digest))
+}
+
+fn open_agy_secret(
+    path: &Path,
+    ids: Option<(u32, u32)>,
+    mint: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    if let Some(existing) = read_open_agy_file(path, 0o600, ids)? {
+        return Ok(existing);
+    }
+    let body = mint()?;
+    match write_open_agy_file(path, &body, 0o600, ids, false) {
+        Ok(()) => Ok(body),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_open_agy_file(path, 0o600, ids)?.ok_or(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub fn open_agy_installation_id(vm: &JsValue) -> Option<&str> {
+    [
+        vm.get("installation_id"),
+        get(vm.get("fingerprint"), "installation_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(JsValue::as_str)
+    .map(str::trim)
+    .find(|id| crate::identity::computer::is_rfc4122_uuid(id))
+}
+
+/// Write the standalone Open AGY worker configuration for a Docker slot.
+pub fn write_open_agy_kernel_config(
+    project_root: &str,
+    vm: &JsValue,
+    _routing: Option<&JsValue>,
+    env: &SlotEnv,
+) -> Result<String, String> {
+    write_open_agy_files(project_root, vm, env, false)
+        .map(|(kernel, _)| kernel.config_path)
+        .map_err(|e| e.to_string())
+}
+
+fn write_open_agy_files(
+    project_root: &str,
+    vm: &JsValue,
+    env: &SlotEnv,
+    publish: bool,
+) -> std::io::Result<(KernelWritten, String)> {
+    use serde_json::{Value, json};
+
+    let id = vm.get("id").and_then(JsValue::as_str).unwrap_or_default();
+    if !crate::vm_file::is_valid_vm_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid Open AGY slot id",
+        ));
+    }
+    let paths = crate::naming::slot_paths(project_root, id, vm, env);
+    let run = Path::new(&paths.run_dir);
+    let home = Path::new(&paths.home_dir);
+    let root_owned = crate::util::running_as_root().then_some((0, 0));
+    let ids = if root_owned.is_some() {
+        Some(
+            crate::owner::slot_runtime_owner(vm, env)
+                .ids()
+                .ok_or_else(|| std::io::Error::other("invalid Open AGY runtime uid/gid"))?,
+        )
+    } else {
+        None
+    };
+    ensure_open_agy_dir(run, 0o750, ids)?;
+    let home = ensure_open_agy_dir(home, 0o700, ids)?;
+    let gemini = crate::runfiles::ensure_open_agy_child_dir(&home, c".gemini", ids)?;
+    crate::runfiles::ensure_open_agy_child_dir(&gemini, c"antigravity-cli", ids)?;
+    for dir in [c".open-agy-work", c".config", c".cache"] {
+        crate::runfiles::ensure_open_agy_child_dir(&home, dir, ids)?;
+    }
+    let token = open_agy_secret(Path::new(&paths.token), root_owned, || {
+        Ok(format!("{}\n", random_hex(32)?))
+    })?;
+    let token = token.trim().to_owned();
+    if token.len() < 16 || token.chars().any(char::is_whitespace) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid Open AGY internal token",
+        ));
+    }
+    let seeds = open_agy_secret(&run.join("open-agy-seed.json"), root_owned, || {
+        Ok(json!({"slot_seed": random_hex(32)?, "session_salt": random_hex(32)?}).to_string())
+    })?;
+    let seeds: Value = serde_json::from_str(&seeds)?;
+    let seed = |key| {
+        seeds
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|val| crate::identity::workstation::is_device_id(val))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid persisted Open AGY seed",
+                )
+            })
+    };
+    let slot_seed = seed("slot_seed")?;
+    let session_salt = seed("session_salt")?;
+    let digest = Sha256::digest(format!("open-agy-installation:{slot_seed}"));
+    let mut uuid: [u8; 16] = digest[..16].try_into().expect("16 bytes");
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let uuid = hex::encode(uuid);
+    let generated_installation = format!(
+        "{}-{}-{}-{}-{}",
+        &uuid[..8],
+        &uuid[8..12],
+        &uuid[12..16],
+        &uuid[16..20],
+        &uuid[20..]
+    );
+    let agy_path = PathBuf::from(crate::spec::open_agy_bin_dir(project_root, env)).join("agy");
+    let agy_sha256 = agy_binary_sha256(&agy_path)?;
+    let fp = vm.get("fingerprint");
+    let text = |key| {
+        vm.get(key)
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let fp_text = |key| {
+        get(fp, key)
+            .and_then(JsValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let machine_id = [
+        text("machine_id"),
+        fp_text("guest_machine_id"),
+        fp_text("machine_id"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| crate::identity::workstation::is_machine_id(s));
+    let generated_machine_id =
+        hex::encode(&Sha256::digest(format!("open-agy-machine:{slot_seed}"))[..16]);
+    let proxy_id = crate::exit::bound_proxy_id(vm)
+        .unwrap_or_else(|| text("proxy_id").unwrap_or_default().to_owned());
+    let proxy_url = crate::socks::bound_proxy_url(vm.get("proxy"), true).unwrap_or_default();
+    let proxy_sha256 = hex::encode(Sha256::digest(if proxy_url.is_empty() {
+        &proxy_id
+    } else {
+        &proxy_url
+    }));
+    let guest_home = slot_home(vm, &ModeOpts::default(), env);
+    let max_concurrency = get(vm.get("policy"), "maxConcurrency")
+        .and_then(JsValue::as_f64)
+        .filter(|n| n.is_finite())
+        .unwrap_or(2.0)
+        .clamp(1.0, 8.0) as u8;
+    let account = json!({
+        "account_id": id,
+        "env_id": id,
+        "agy_home": guest_home,
+        "gemini_dir": format!("{guest_home}/.gemini"),
+        "app_data_dir": "antigravity-cli",
+        "work_dir": format!("{guest_home}/.open-agy-work"),
+        "run_dir": "/run/kin",
+        "proxy_id": proxy_id,
+        "proxy_sha256": proxy_sha256,
+        "netns_transparent_egress": true,
+        "oauth_proxy_required": true,
+        "max_concurrency": max_concurrency,
+        "min_warm_slots": 0,
+        "session_idle_ttl_secs": 1800,
+        "expected_email": get(vm.get("open_agy"), "email").and_then(JsValue::as_str).filter(|s| !s.trim().is_empty()),
+        "slot_seed": slot_seed,
+        "session_salt": session_salt,
+        "installation_id": open_agy_installation_id(vm).unwrap_or(&generated_installation),
+        "machine_id": machine_id.unwrap_or(&generated_machine_id),
+        "hostname": fp_text("hostname").or_else(|| text("hostname")).unwrap_or(id),
+        "timezone": text("timezone").or_else(|| fp_text("timezone")).unwrap_or("UTC"),
+        "locale": text("locale").or_else(|| fp_text("locale")).unwrap_or("en_US.UTF-8"),
+        "enable_telemetry": false,
+        "enabled": true,
+    });
+    let config = json!({
+        "kernel_backend": "open_agy",
+        "run_dir": "/run/kin",
+        "socket_path": "/run/kin/kernel.sock",
+        "internal_token": token,
+        "session_id": id,
+        "vm_id": id,
+        "model": "",
+        "agy_bin": crate::spec::OPEN_AGY_GUEST_CLI,
+        "agy_sha256": agy_sha256,
+        "verify_agy_sha256": agy_sha256.is_some(),
+        "timeout_ms": 0,
+        "first_byte_timeout_ms": 180000,
+        "idle_timeout_ms": 180000,
+        "queue_timeout_ms": 10000,
+        "mcp_tool_timeout_ms": 1800000,
+        "max_queue": 32,
+        "sticky_enabled": true,
+        "sticky_ttl_secs": 1800,
+        "circuit_failure_threshold": 0,
+        "circuit_open_ms": 30000,
+        "accounts": [account],
+    });
+    let config_path = Path::new(&paths.kernel_config);
+    let owner = ids.map(|(_, gid)| (0, gid));
+    let mode = if owner.is_some() { 0o640 } else { 0o600 };
+    let body = format!("{}\n", serde_json::to_string_pretty(&config)?);
+    let changed = read_open_agy_file(config_path, mode, owner)
+        .ok()
+        .flatten()
+        .as_deref()
+        != Some(&body);
+    if changed {
+        write_open_agy_file(config_path, &body, mode, owner, true)?;
+    }
+    Ok((
+        KernelWritten {
+            run_dir: paths.run_dir,
+            config_path: paths.kernel_config,
+            changed,
+            session_policy_changed: false,
+            persona_preset: String::new(),
+            queue_sync: changed && publish,
+        },
+        token,
+    ))
+}
+
 /// `writeKernelConfig(projectRoot, vm, opts)` for a local slot.
 pub fn write_kernel_config(
     ctx: &KernelCtx<'_>,
@@ -1905,6 +2197,10 @@ pub fn write_kernel_config(
     clock: &dyn Clock,
 ) -> std::io::Result<KernelWritten> {
     let record = record_on_disk.unwrap_or(vm);
+    if is_gemini_vm(vm) || is_gemini_vm(record) {
+        return write_open_agy_files(ctx.project_root, vm, ctx.env, opts.publish)
+            .map(|(kernel, _)| kernel);
+    }
     let vm_id = str_nullish(vm.get("id"));
     let home_dir = jspath::join(&[ctx.project_root, "vms", &vm_id, "cli-home"]);
     let run_dir = worker_run_dir(
@@ -2023,6 +2319,20 @@ pub fn write_worker_files(
     if crate::socks::proxy_blocked_reason(vm.get("proxy"), opts.ipv6_enabled).is_some() {
         return Err(crate::socks::ProxyUrlError::Ipv6Disabled.into());
     }
+    if is_gemini_vm(vm) || is_gemini_vm(record_on_disk.unwrap_or(vm)) {
+        let (kernel, token) = write_open_agy_files(ctx.project_root, vm, env, true)?;
+        return Ok(WorkerWritten {
+            run_dir: kernel.run_dir.clone(),
+            token,
+            egress: WorkerEgress {
+                on_egress: true,
+                local: crate::naming::is_local_egress_proxy(vm.get("proxy")),
+                proxy_url: String::new(),
+            },
+            worker_changed: false,
+            kernel,
+        });
+    }
     prepare_run_dir(&run_dir, owner, ctx.privilege)?;
     let token_path = jspath::join(&[&run_dir, "internal.token"]);
     let worker_path = jspath::join(&[&run_dir, "worker.json"]);
@@ -2109,6 +2419,111 @@ pub fn kernel_json_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_agy_config_matches_worker_schema_and_keeps_slot_secrets_stable() {
+        use serde_json::{Value, json};
+        let root = std::env::temp_dir().join(format!("vm2-open-agy-{}", random_hex(8).unwrap()));
+        let root_str = root.to_str().unwrap();
+        let bins = root.join("test-bin");
+        let env = SlotEnv::empty().with("KIN_OPEN_AGY_BIN_DIR", bins.to_str().unwrap());
+        let vm = crate::json_bridge::from_serde(&json!({
+            "id": "vm-81", "platform": "google", "proxy_id": "proxy-3",
+            "policy": {"maxConcurrency": 100}, "open_agy": {"email": "user@example.org"},
+            "fingerprint": {"username": "alice", "hostname": "box-81", "guest_machine_id": "0123456789abcdef0123456789abcdef"},
+            "installation_id": "12345678-1234-4234-8234-123456789abc",
+            "timezone": "Asia/Singapore", "locale": "en_US.UTF-8"
+        }));
+        let path = write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
+        let run = root.join("vms/vm-81/run");
+        assert_eq!(Path::new(&path), run.join("kernel.json"));
+        let read = || serde_json::from_str::<Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+        let config = read();
+        assert_eq!(config["kernel_backend"], "open_agy");
+        assert_eq!(config["socket_path"], "/run/kin/kernel.sock");
+        assert_eq!(config["agy_bin"], "/opt/kin-open-agy/agy");
+        assert_eq!(config["agy_sha256"], Value::Null);
+        assert_eq!(config["verify_agy_sha256"], false);
+        assert_eq!(config["first_byte_timeout_ms"], 180000);
+        let token = fs::read_to_string(run.join("internal.token")).unwrap();
+        assert!(crate::identity::workstation::is_device_id(token.trim()));
+        assert_eq!(config["internal_token"], token.trim());
+        assert_eq!(config["accounts"].as_array().unwrap().len(), 1);
+        let account = &config["accounts"][0];
+        assert_eq!(account["account_id"], "vm-81");
+        assert_eq!(account["env_id"], "vm-81");
+        assert_eq!(account["agy_home"], "/home/alice");
+        assert_eq!(account["gemini_dir"], "/home/alice/.gemini");
+        assert_eq!(account["app_data_dir"], "antigravity-cli");
+        assert_eq!(account["work_dir"], "/home/alice/.open-agy-work");
+        assert_eq!(account["netns_transparent_egress"], true);
+        assert_eq!(account["oauth_proxy_required"], true);
+        assert_eq!(account["enable_telemetry"], false);
+        assert_eq!(account["max_concurrency"], 8);
+        assert_eq!(account["expected_email"], "user@example.org");
+        assert_eq!(account["proxy_id"], "proxy-3");
+        assert_eq!(
+            account["installation_id"],
+            "12345678-1234-4234-8234-123456789abc"
+        );
+        assert_eq!(account["machine_id"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(account["hostname"], "box-81");
+        assert_eq!(account["timezone"], "Asia/Singapore");
+        for key in ["slot_seed", "session_salt", "proxy_sha256"] {
+            assert!(crate::identity::workstation::is_device_id(
+                account[key].as_str().unwrap()
+            ));
+        }
+        let meta = fs::metadata(&path).unwrap();
+        let privileged = crate::util::running_as_root();
+        assert_eq!(meta.mode() & 0o777, if privileged { 0o640 } else { 0o600 });
+        if privileged {
+            assert_eq!((meta.uid(), meta.gid()), (0, 987));
+        }
+        assert_eq!(fs::metadata(&run).unwrap().mode() & 0o777, 0o750);
+        for name in ["internal.token", "open-agy-seed.json"] {
+            let meta = fs::metadata(run.join(name)).unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            if privileged {
+                assert_eq!((meta.uid(), meta.gid()), (0, 0));
+            }
+        }
+        for dir in [
+            ".gemini/antigravity-cli",
+            ".open-agy-work",
+            ".config",
+            ".cache",
+        ] {
+            assert_eq!(
+                fs::metadata(root.join("vms/vm-81/cli-home").join(dir))
+                    .unwrap()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        fs::create_dir(&bins).unwrap();
+        fs::write(bins.join("agy"), b"first").unwrap();
+        write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
+        let with_binary = read();
+        assert_eq!(with_binary["verify_agy_sha256"], true);
+        assert_eq!(
+            with_binary["agy_sha256"],
+            hex::encode(Sha256::digest(b"first"))
+        );
+        assert_eq!(with_binary["internal_token"], config["internal_token"]);
+        assert_eq!(with_binary["accounts"], config["accounts"]);
+        assert!(
+            !write_open_agy_files(root_str, &vm, &env, true)
+                .unwrap()
+                .0
+                .changed
+        );
+        fs::write(bins.join("agy"), b"second").unwrap();
+        write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
+        assert_eq!(read()["agy_sha256"], hex::encode(Sha256::digest(b"second")));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn docker_and_kvm_use_mounted_home_unless_host_supplies_bins() {

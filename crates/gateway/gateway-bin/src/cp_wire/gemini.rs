@@ -1915,6 +1915,8 @@ pub fn register_jobs(runner: &Arc<vm2_jobs::JobRunner>, plane: &GeminiPlane, crs
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The host inventory parser the `/list` tests exercise lives in `wiring`.
+    use crate::wiring::parse_gemini_host_list;
     use http_body_util::BodyExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use vm2_panel::auth::{AuthContext, AuthKind};

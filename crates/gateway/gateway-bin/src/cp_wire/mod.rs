@@ -60,6 +60,7 @@ pub mod console;
 pub mod diagnose;
 pub mod egress;
 pub mod gemini;
+pub mod gemini_docker;
 pub mod gemini_loopback;
 pub mod host;
 pub mod hot;

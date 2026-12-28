@@ -91,6 +91,9 @@ pub async fn generate_auth_url(
     let Some(existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&existing) {
+        return refused;
+    }
     let body = match read_json_body(body, 8 * 1024).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),
@@ -175,6 +178,9 @@ pub async fn exchange_code(
     let Some(mut existing) = read_existing(&cx, &id) else {
         return seed_vm_missing();
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&existing) {
+        return refused;
+    }
     let body = match read_json_body(body, 16 * 1024).await {
         Ok(b) => b,
         Err(e) => return e.into_response(),

@@ -155,7 +155,9 @@ impl QuotaFeedSource for RuntimeQuotaSource {
         let vm = self.rt.slots.vm_store.read(vm_id).ok().flatten().map(|o| {
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(o))
         })?;
-        if vm2_schedcfg::codex::is_codex_vm(&vm) {
+        if vm2_schedcfg::codex::is_codex_vm(&vm)
+            || vm2_schedcfg::gemini_docker::is_gemini_vm(&vm)
+        {
             return None;
         }
         if vm2_schedcfg::claude::resolve_account_session_key(&vm) != account_id {

@@ -5,6 +5,8 @@ import { subscriptionSortKey } from '@/lib/subscription-expiry'
 import {
   compareSlotOrder,
   isCodexVm,
+  isGeminiVm,
+  isDockerGeminiVm,
   platformLabel,
   slotCodeOf,
   slotDisplayTitle,
@@ -146,7 +148,7 @@ export type VmKindFilter = 'all' | VmPlatform
 
 export function matchesKind(vm: Vm, kind: VmKindFilter): boolean {
   if (kind === 'all') return true
-  if (vm.gemini) return kind === 'gemini'
+  if (isGeminiVm(vm)) return kind === 'gemini'
   return isCodexVm(vm) ? kind === 'gpt' : kind === 'claude'
 }
 
@@ -179,6 +181,7 @@ export function filterVms(
       vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
       vm.gemini ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
+      isDockerGeminiVm(vm) ? 'Google Docker Open AGY open_agy' : '',
       credTypeLabel(credTypeOf(vm)),
     ]
       .map((x) => String(x || '').toLowerCase())

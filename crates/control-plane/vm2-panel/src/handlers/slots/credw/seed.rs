@@ -251,6 +251,9 @@ pub async fn put_seed_settings(
     let Some(mut vm) = super::read_existing(&cx, &id) else {
         return msg(404, "vm not found");
     };
+    if let Some(refused) = super::gemini::refuse_gemini(&vm) {
+        return refused;
+    }
     let mut patch = body
         .get("seed_policy")
         .and_then(Value::as_object)

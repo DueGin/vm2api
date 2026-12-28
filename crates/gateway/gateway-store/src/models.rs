@@ -855,6 +855,10 @@ pub struct VmRuntimeRecord {
     /// Empty means "unknown" and is treated fail-safe (no `body.crag_*` rolling-compat fields).
     #[serde(default)]
     pub kernel_capabilities: Vec<CompactString>,
+    /// A `gemini_env` node whose Open AGY kernel runs in the slot's own container
+    /// (`vms/<id>/run/kernel.sock`). The Gemini host daemon neither runs nor admits its turns.
+    #[serde(default)]
+    pub is_docker_gemini_slot: bool,
 }
 
 /// CRAG V2 headless bridge capability (`isHeadlessBridgeCaps`).

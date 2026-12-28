@@ -728,7 +728,8 @@ impl PriceEngine for GatewayPriceEngine {
 // ------------------------------------------------------------------------------ scope slots
 
 fn is_gemini_slot(raw: &Value) -> bool {
-    raw.get("gemini").is_some()
+    vm2_schedcfg::gemini_docker::is_gemini_vm(raw)
+        || raw.get("gemini").is_some()
         || raw.get("node_type").and_then(Value::as_str) == Some("gemini_env")
         || ["platform", "family"].iter().any(|k| {
             raw.get(k)
@@ -747,6 +748,10 @@ pub fn scope_slot(raw: &Value, unified: Option<&Value>, now: f64) -> Value {
             m.insert("family".into(), "gemini".into());
             raw.pointer("/gemini/account_id")
                 .or_else(|| raw.pointer("/gemini/email"))
+                .or_else(|| {
+                    raw.pointer("/open_agy/email")
+                        .filter(|email| email.is_string())
+                })
         } else {
             raw.pointer("/codex/chatgpt_account_id")
                 .or_else(|| raw.pointer("/claude/account_uuid"))

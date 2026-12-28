@@ -296,7 +296,10 @@ fn settled_account(
     account_id: &str,
 ) -> Option<String> {
     let current = host.vm(id)?;
-    if host.is_codex_vm(&current) || !same_probe_record(&current, original, result) {
+    if host.is_codex_vm(&current)
+        || crate::monitor::is_gemini_vm(&current)
+        || !same_probe_record(&current, original, result)
+    {
         return None;
     }
     Some(s(js::get(current.get("claude"), "account_uuid")).unwrap_or_else(|| account_id.to_owned()))
@@ -606,6 +609,14 @@ pub async fn build_probe_one(
     };
     if host.is_codex_vm(&vm) {
         return build_codex_probe_one(host, id).await;
+    }
+    if crate::monitor::is_gemini_vm(&vm) {
+        return fail(
+            400,
+            "invalid_request_error",
+            "gemini_slot_unsupported",
+            "Gemini slots have no Anthropic usage to probe",
+        );
     }
     if !has_claude_credential(&vm) {
         return fail(
@@ -1218,6 +1229,9 @@ impl ActiveUsageQuery {
         };
         if host.is_codex_vm(vm) {
             return answer(400, "unsupported_platform", "请使用 GPT 额度查询");
+        }
+        if crate::monitor::is_gemini_vm(vm) {
+            return answer(400, "unsupported_platform", "Gemini 槽位没有 Claude 额度");
         }
         if !has_claude_credential(vm) {
             return answer(400, "no_oauth_token", "请先导入账号凭证");

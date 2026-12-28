@@ -1,7 +1,7 @@
 import type { RuntimeType, Vm } from '@/types/panel-vm'
 import { parseSlotCode, parseVmNum } from './vm-name'
 
-export type VmKind = 'claude' | 'codex'
+export type VmKind = 'claude' | 'codex' | 'gemini'
 
 function labelOf(vm: Vm | undefined, key: 'platform' | 'family' | 'kind') {
   return String(vm?.[key] || '')
@@ -14,6 +14,16 @@ export function vmKindOf(vm: Vm | undefined): VmKind {
   const platform = labelOf(vm, 'platform')
   const family = labelOf(vm, 'family')
   const kind = labelOf(vm, 'kind')
+  if (
+    platform === 'google' ||
+    platform === 'gemini' ||
+    family === 'gemini' ||
+    kind === 'gemini' ||
+    vm.dataplane === 'open_agy' ||
+    vm.open_agy ||
+    vm.gemini
+  )
+    return 'gemini'
   if (
     platform === 'openai' ||
     family === 'codex' ||
@@ -33,6 +43,19 @@ export function vmKindOf(vm: Vm | undefined): VmKind {
 
 export function isCodexVm(vm: Vm | undefined): boolean {
   return vmKindOf(vm) === 'codex'
+}
+
+/** 只有宿主守护进程合成的行可以调用 Gemini 环境接口。 */
+export function isHostGeminiVm(vm?: Vm | null): boolean {
+  return Boolean(vm?.gemini)
+}
+
+export function isGeminiVm(vm?: Vm | null): boolean {
+  return vmKindOf(vm ?? undefined) === 'gemini'
+}
+
+export function isDockerGeminiVm(vm?: Vm | null): boolean {
+  return !isHostGeminiVm(vm) && isGeminiVm(vm)
 }
 
 export function vmRuntimeTypeOf(
@@ -60,11 +83,12 @@ export function isLegacyContainerCodexVm(vm?: Vm | null): boolean {
   return Boolean(vm && isCodexVm(vm) && !isHostRuntimeVm(vm))
 }
 
-export function platformLabel(vm: Vm | undefined): 'Claude' | 'GPT' {
-  return isCodexVm(vm) ? 'GPT' : 'Claude'
+export function platformLabel(vm: Vm | undefined) {
+  return platformLabelOf(vmKindOf(vm))
 }
 
-export function platformLabelOf(kind: VmKind): 'Claude' | 'GPT' {
+export function platformLabelOf(kind: VmKind): 'Claude' | 'GPT' | 'Gemini' {
+  if (kind === 'gemini') return 'Gemini'
   return kind === 'codex' ? 'GPT' : 'Claude'
 }
 
@@ -91,6 +115,11 @@ export function kindFromModel(
   const proto = String(protocol || '')
     .trim()
     .toLowerCase()
+  if (
+    /^(?:gemini|google\b)/i.test(String(model ?? '').trim()) ||
+    /^(?:gemini|google\b)/.test(proto)
+  )
+    return 'gemini'
   if (
     proto === 'openai' ||
     proto === 'codex' ||
@@ -218,7 +247,7 @@ export function slotCodeOf(
         ? Math.trunc(vm.gemini.slot_seq)
         : null
   if (seq != null) {
-    const prefix = vm.gemini ? 'g' : isCodexVm(vm as Vm) ? 'vm-c' : 'vm-a'
+    const prefix = isGeminiVm(vm) ? 'g' : isCodexVm(vm) ? 'vm-c' : 'vm-a'
     return `${prefix}-${String(seq).padStart(2, '0')}`
   }
   const parsedId = parseSlotCode(vm.id)
@@ -230,7 +259,7 @@ export function slotCodeOf(
     return parsedName.code
   }
   if (parsedId) {
-    if (vm.gemini) return `g-${String(parsedId.seq).padStart(2, '0')}`
+    if (isGeminiVm(vm)) return `g-${String(parsedId.seq).padStart(2, '0')}`
     return String(vm.id || '').trim()
   }
   if (parsedName) return parsedName.code
@@ -264,7 +293,7 @@ export function slotSeqOf(
 /** 平台分组自然顺序：Claude (`vm-a`) → Codex (`vm-c`) → Gemini (`g`)。 */
 export function slotProviderOrder(vm?: Vm | null): number {
   if (!vm) return 99
-  if (vm.gemini) return 2
+  if (isGeminiVm(vm)) return 2
   return isCodexVm(vm) ? 1 : 0
 }
 
@@ -290,12 +319,18 @@ export function compareSlotOrder(a: Vm, b: Vm): number {
 export function slotRawEmail(
   vm?: Pick<
     Vm,
-    'email' | 'gemini' | 'computer_profile' | 'credential_lifecycle'
+    | 'email'
+    | 'gemini'
+    | 'open_agy'
+    | 'computer_profile'
+    | 'credential_lifecycle'
   > | null,
   fallbackEmail?: string | null
 ): string {
   return String(
     vm?.email ||
+      vm?.open_agy?.email ||
+      vm?.open_agy?.principal_email ||
       vm?.computer_profile?.account?.email ||
       vm?.computer_profile?.account?.principal_email ||
       vm?.gemini?.email ||

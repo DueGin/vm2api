@@ -5,7 +5,7 @@ import type { Vm } from '@/types/panel-vm'
 import { BarChart3 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
+import { isDockerGeminiVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import { poolStatus } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
@@ -216,10 +216,13 @@ export function VmActionsProvider({
         ? api<GeminiEnvironment>(`${geminiResource(vm.id)}/refresh`, {
             method: 'POST',
           })
-        : api(`/api/panel/vms/${encodeURIComponent(vm.id)}/oauth/refresh`, {
-            method: 'POST',
-            body: JSON.stringify({}),
-          }),
+        : api(
+            `/api/panel/vms/${encodeURIComponent(vm.id)}/${isDockerGeminiVm(vm) ? 'gemini' : 'oauth'}/refresh`,
+            {
+              method: 'POST',
+              body: JSON.stringify({}),
+            }
+          ),
     onSuccess: async (data, vm) => {
       if (vm.gemini) {
         if (data && typeof data === 'object' && 'id' in data) {
@@ -230,7 +233,9 @@ export function VmActionsProvider({
         toast.success(`已刷新 Gemini 数据 ${vm.name || vm.id}`)
         return
       }
-      toast.success(`已刷新令牌 ${vm.id}`)
+      toast.success(
+        isDockerGeminiVm(vm) ? '已刷新账号与模型' : `已刷新令牌 ${vm.id}`
+      )
       await invalidate(vm)
     },
     onError: onToastError,

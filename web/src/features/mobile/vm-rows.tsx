@@ -4,7 +4,10 @@ import { Check } from 'lucide-react'
 import { slotCodeOf, slotListName } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import { degradationReason } from '@/features/vm/openai-degradation-tooltip'
-import { PlatformMark } from '@/features/vm/vm-account-identity'
+import {
+  DockerGeminiChips,
+  PlatformMark,
+} from '@/features/vm/vm-account-identity'
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
   degradationOnly,
@@ -35,7 +38,13 @@ function rowReason(vm: Vm, now: number): string | null {
 
 function RowQuota({ vm, now }: { vm: Vm; now: number }) {
   const quota = slotQuota(vm, now)
-  if (quota.kind === 'text') return <span className='none'>{quota.title}</span>
+  if (quota.kind === 'text')
+    return (
+      <span className='none flex flex-wrap items-center gap-1.5'>
+        <DockerGeminiChips vm={vm} />
+        {quota.title}
+      </span>
+    )
   const items = quota.items.filter((item) => item.key !== 'fable').slice(0, 2)
   if (items.every((item) => item.left == null)) {
     return <span className='none'>额度{items[0]?.note ?? '未探测'}</span>

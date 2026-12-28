@@ -5,6 +5,7 @@ import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
 import {
+  isDockerGeminiVm,
   slotCodeOf,
   slotDisplayTitle,
   slotListName,
@@ -20,7 +21,7 @@ import { degradationReason } from './openai-degradation-tooltip'
 import { PoolMembershipSummary } from './pool-membership-summary'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { useTreeDrag } from './use-tree-drag'
-import { PlatformMark } from './vm-account-identity'
+import { DockerGeminiChips, PlatformMark } from './vm-account-identity'
 import { VmActionMenu } from './vm-action-menu'
 import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
@@ -286,8 +287,9 @@ const Tile = memo(function Tile({
           </span>
         ) : null}
       </div>
-      <div className='state'>
+      <div className='state flex-wrap'>
         <strong>{VM_STATES[state].label}</strong>
+        <DockerGeminiChips vm={vm} />
         <KernelTag vm={vm} />
         {detail && degraded ? <OpenAiDegradationBadge vm={vm} compact /> : null}
       </div>
@@ -371,13 +373,23 @@ function BranchHead({
         </span>
       </div>
       <dl>
-        <div>
-          <dt>7D 平均剩余</dt>
-          <dd>
-            {week == null ? '—' : `${Math.round(week)}%`}
-            <LeftTrack left={week} week />
-          </dd>
-        </div>
+        {vms.every(isDockerGeminiVm) ? (
+          <div>
+            <dt>Open AGY 就绪</dt>
+            <dd>
+              {vms.filter((vm) => vm.open_agy?.runtime_ready).length}/
+              {vms.length}
+            </dd>
+          </div>
+        ) : (
+          <div>
+            <dt>7D 平均剩余</dt>
+            <dd>
+              {week == null ? '—' : `${Math.round(week)}%`}
+              <LeftTrack left={week} week />
+            </dd>
+          </div>
+        )}
         <div>
           <dt>占位</dt>
           <dd>

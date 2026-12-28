@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use vm2_slot::engine::{resolve_crag_kernel_version, resolve_kernel_dataplane};
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
-use vm2_slot::kind::{is_codex_vm, is_kvm_runtime};
+use vm2_slot::kind::{VmKind, is_codex_vm, is_kvm_runtime, normalize_vm_kind};
 use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_cmd};
 
 use crate::common::{ActionLog, KernelFaults, hard_down, migrating, status_of, vm_id};
@@ -110,7 +110,9 @@ fn is_crag_v2_slot(vm: &JsObject, routing: &JsValue) -> bool {
 
 /// `isCliNodeGuardTarget(vm, routing)`.
 pub fn is_cli_node_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
-    if vm.get("id").is_none_or(|v| !v.truthy()) || is_codex_vm(&JsValue::Object(vm.clone())) {
+    if vm.get("id").is_none_or(|v| !v.truthy())
+        || normalize_vm_kind(&JsValue::Object(vm.clone())) != VmKind::Claude
+    {
         return false;
     }
     if is_crag_v2_slot(vm, routing) {

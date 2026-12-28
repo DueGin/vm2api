@@ -113,6 +113,11 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
     }
     let home = cx.home_dir(id);
     let codex = vm2_slot::kind::is_codex_vm(&from_serde(&vm));
+    let gemini = vm2_slot::kind::is_gemini_vm(&from_serde(&vm));
+    if gemini {
+        // The identity `agy` reports, next to the machine it runs on.
+        vm["installation_id"] = json!(vm2_slot::lifecycle::power::uuid_v4());
+    }
     let account = path(Some(&vm), &["claude", "account_uuid"])
         .filter(|v| truthy(Some(v)))
         .is_some()
@@ -183,7 +188,13 @@ async fn reset_locked(cx: &CommitCtx, id: &str) -> Response {
         vm = fresh;
     }
     rt.sync_identity_timezone(&vm, None).await;
-    if !codex && !rt.host_native(&vm) {
+    if gemini {
+        rt.write_kernel_config(&vm, true, None);
+        // A slot that has not signed in has no kernel to restart.
+        if path(Some(&vm), &["open_agy", "auth_state"]) == Some(&json!("authorized")) {
+            rt.restart_kernel(&vm).await;
+        }
+    } else if !codex && !rt.host_native(&vm) {
         let slot_dir = cx.slot_dir(id);
         if slot_dir.join("run").join("kernel.json").exists() {
             rt.write_kernel_config(&vm, true, None);

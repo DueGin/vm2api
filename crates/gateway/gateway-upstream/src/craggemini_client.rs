@@ -511,13 +511,7 @@ impl CragGeminiClient {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
             .and_then(|p| self.fleet_store.read_token_cached(p).ok())
-            .or_else(|| {
-                std::env::var("KIN_CRAGGEMINI_INTERNAL_TOKEN")
-                    .or_else(|_| std::env::var("KIN_INTERNAL_TOKEN"))
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| Arc::from(s.trim()))
-            });
+            .or_else(|| host_internal_token(vm));
 
         let http_env_url = std::env::var("KIN_CRAGGEMINI_URL")
             .ok()
@@ -931,13 +925,7 @@ impl CragGeminiClient {
         let internal_token = vm
             .and_then(|v| v.worker_token_file.as_deref())
             .and_then(|p| self.fleet_store.read_token_cached(p).ok())
-            .or_else(|| {
-                std::env::var("KIN_CRAGGEMINI_INTERNAL_TOKEN")
-                    .or_else(|_| std::env::var("KIN_INTERNAL_TOKEN"))
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| Arc::from(s.trim()))
-            });
+            .or_else(|| host_internal_token(vm));
 
         // 2. Check if `CRAGGemini` (or `cli-replay acp-mock`) is configured over HTTP URL.
         let http_env_url = std::env::var("KIN_CRAGGEMINI_URL")
@@ -1227,7 +1215,9 @@ impl CragGeminiClient {
                         return Err(blocked(GEMINI_ENV_COLD));
                     }
                     let is_connect_or_reset = matches!(&err, GatewayError::Upstream(_));
-                    let in_maint = saw_maintenance || self.in_observed_maintenance_window();
+                    // A host restart does not take a Docker slot's own kernel down.
+                    let in_maint = !is_docker_gemini_slot(vm)
+                        && (saw_maintenance || self.in_observed_maintenance_window());
                     if is_connect_or_reset && in_maint && !maintenance_window.is_zero() {
                         if let Some((submission, _)) = target {
                             submission.rejected();
@@ -1446,9 +1436,12 @@ impl CragGeminiClient {
         }
         // Discovery and cached sockets identify a worker, never an authorization. Check
         // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
-        if credential_generation.is_some()
-            || plan.from_host_daemon
-            || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:"))
+        // A Docker slot is not an environment of the Gemini host, which would refuse it.
+        let docker_gemini_slot = !plan.from_host_daemon && is_docker_gemini_slot(vm);
+        if !docker_gemini_slot
+            && (credential_generation.is_some()
+                || plan.from_host_daemon
+                || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:")))
         {
             let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
                 .or_else(|| plan.account_id.clone());
@@ -1552,8 +1545,10 @@ impl CragGeminiClient {
         // 1. Explicit local `vm.kernel_socket` if it actually exists on disk.
         //    Synthesized non-existent `vms/<id>/run/kernel.sock` paths from `runtime_view`
         //    are skipped so host-managed Gemini daemons still resolve cleanly.
+        //    A Docker Gemini slot has no other kernel: with its container down the dial must fail
+        //    here instead of reaching a host daemon that knows a different account.
         if let Some(sock) = vm.and_then(|v| v.kernel_socket.as_ref()) {
-            if is_existing_uds_socket(sock) {
+            if is_docker_gemini_slot(vm) || is_existing_uds_socket(sock) {
                 let sibling_token = read_sibling_kernel_json_token(sock);
                 return UdsDispatchPlan {
                     sock_path: sock.clone(),
@@ -2300,6 +2295,23 @@ async fn confirmed_cancel(status: StatusCode, mut body: CodexBodyStream) -> bool
         && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|value| {
             value.get("cancelled").and_then(serde_json::Value::as_bool) == Some(true)
         })
+}
+
+fn is_docker_gemini_slot(vm: Option<&VmRuntimeRecord>) -> bool {
+    vm.is_some_and(|v| v.is_docker_gemini_slot)
+}
+
+/// The shared host worker token. A Docker slot mints its own, which only its `kernel.json` can
+/// stand in for.
+fn host_internal_token(vm: Option<&VmRuntimeRecord>) -> Option<Arc<str>> {
+    if is_docker_gemini_slot(vm) {
+        return None;
+    }
+    std::env::var("KIN_CRAGGEMINI_INTERNAL_TOKEN")
+        .or_else(|_| std::env::var("KIN_INTERNAL_TOKEN"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| Arc::from(s.trim()))
 }
 
 fn v_is_http_dataplane(vm: Option<&VmRuntimeRecord>, url: &str) -> bool {
@@ -3971,6 +3983,194 @@ mod tests {
 
         host_srv.abort();
         worker_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn docker_gemini_slot_uses_its_own_kernel_without_host_admission() {
+        let tmp = TestTempDir::new("cg-docker");
+        let host_sock = tmp.path.join("control.sock");
+        // The Gemini host knows nothing about Docker slots and refuses everything.
+        let (host_calls, host_srv) = spawn_mock_craggemini_uds(
+            &host_sock,
+            StatusCode::NOT_FOUND,
+            br#"{"code":"gemini_environment_conflict"}"#,
+        )
+        .await;
+        let run = tmp.path.join("vms/vm-7/run");
+        let slot_sock = run.join("kernel.sock");
+        let (slot_calls, slot_srv) =
+            spawn_mock_craggemini_uds(&slot_sock, StatusCode::OK, b"data: {\"candidates\":[]}\n\n")
+                .await;
+        let mut client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+        client.connect_timeout = Duration::from_millis(500);
+        let slot = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-7"),
+            node_key: CompactString::const_new("gemini_env:vm-7"),
+            account_id: Some(CompactString::const_new("vm-7")),
+            kernel_socket: Some(slot_sock.clone()),
+            worker_token_file: Some(run.join("internal.token")),
+            is_docker_gemini_slot: true,
+            ..Default::default()
+        };
+        let binding = scheduler_proto::GeminiTurnBinding {
+            credential_generation: Some("3".into()),
+            ..Default::default()
+        };
+        let send = |vm: VmRuntimeRecord| {
+            let client = &client;
+            let binding = &binding;
+            async move {
+                let mut outbound = sample_gemini_outbound("/internal/v1/accounts/vm-7/messages");
+                client
+                    .dispatch_turn_with_maintenance(
+                        Some(&vm),
+                        &mut outbound,
+                        Duration::from_secs(2),
+                        Duration::from_secs(2),
+                        Some(binding),
+                        None,
+                        true,
+                    )
+                    .await
+                    .map(|resp| resp.status)
+            }
+        };
+
+        assert_eq!(send(slot.clone()).await.unwrap(), StatusCode::OK);
+        assert_eq!(host_calls.lock().len(), 0);
+        {
+            let calls = slot_calls.lock();
+            assert_eq!(calls[0].path, "/internal/v1/accounts/vm-7/messages");
+            assert_eq!(calls[0].token.as_deref(), Some("gemini-slot-tok"));
+        }
+
+        // Without `internal.token` the slot's own `kernel.json` supplies the token.
+        std::fs::write(
+            run.join("kernel.json"),
+            r#"{"internal_token":"slot-json-token"}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                run.join("kernel.json"),
+                std::fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        let no_token_file = VmRuntimeRecord {
+            worker_token_file: None,
+            ..slot.clone()
+        };
+        assert_eq!(send(no_token_file).await.unwrap(), StatusCode::OK);
+        // Dropping an unread body also cancels its turn, so look at the turns only.
+        let turns = || {
+            let calls = slot_calls.lock();
+            let turns = calls.iter().filter(|c| c.path.ends_with("/messages"));
+            turns.map(|c| c.token.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(turns().last().unwrap().as_deref(), Some("slot-json-token"));
+
+        // The same record without the Docker flag is a host environment: admission decides.
+        let host_env = VmRuntimeRecord {
+            is_docker_gemini_slot: false,
+            ..slot.clone()
+        };
+        let refused = send(host_env).await.unwrap_err();
+        assert!(
+            matches!(&refused, GatewayError::Blocked { code, .. } if code == "gemini_environment_conflict"),
+            "{refused:?}"
+        );
+        assert!(
+            host_calls
+                .lock()
+                .iter()
+                .any(|call| call.path == "/infer-admit")
+        );
+        assert_eq!(turns().len(), 2);
+
+        slot_srv.abort();
+        host_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stopped_docker_gemini_slot_never_falls_back_to_the_host_daemon() {
+        let tmp = TestTempDir::new("cg-docker-down");
+        let host_sock = tmp.path.join("control.sock");
+        let (host_calls, host_srv) =
+            spawn_mock_craggemini_uds(&host_sock, StatusCode::OK, br#"{"allowed":true}"#).await;
+        // Both host routes exist: a same-named daemon and the legacy shared socket.
+        let daemon_dir = tmp.path.join("d/vm-7");
+        let (daemon_calls, daemon_srv) =
+            spawn_mock_craggemini_uds(&daemon_dir.join("kernel.sock"), StatusCode::OK, b"{}").await;
+        std::fs::write(
+            daemon_dir.join("kernel.json"),
+            r#"{"internal_token":"host-token","accounts":[{"account_id":"vm-7"}]}"#,
+        )
+        .unwrap();
+        let legacy = tmp.path.join("data/run/craggemini.sock");
+        let (legacy_calls, legacy_srv) =
+            spawn_mock_craggemini_uds(&legacy, StatusCode::OK, b"{}").await;
+        let client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock);
+        // A host drain seen a moment ago is no reason to hold a Docker slot's turn.
+        client.note_maintenance_observed(Duration::from_secs(30));
+        let missing = tmp.path.join("vms/vm-7/run/kernel.sock");
+        let slot = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-7"),
+            node_key: CompactString::const_new("gemini_env:vm-7"),
+            account_id: Some(CompactString::const_new("vm-7")),
+            proxy_id: Some(CompactString::const_new("px-1")),
+            proxy_url: Some("socks5h://203.0.113.4:1080".into()),
+            kernel_socket: Some(missing.clone()),
+            is_docker_gemini_slot: true,
+            ..Default::default()
+        };
+        let path = "/internal/v1/accounts/vm-7/messages";
+        let plan = client
+            .resolve_uds_dispatch_plan(
+                Some(&slot),
+                path,
+                "gemini-2.5-pro",
+                &HeaderMap::new(),
+                false,
+                true,
+            )
+            .await;
+        assert_eq!(plan.sock_path, missing);
+        assert!(!plan.from_host_daemon && !plan.maintenance_draining);
+
+        let started = Instant::now();
+        let err = match client
+            .dispatch_gemini(
+                Some(&slot),
+                &sample_gemini_outbound(path),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+            )
+            .await
+        {
+            Ok(_) => panic!("a stopped container has no kernel to answer"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        for calls in [&host_calls, &daemon_calls, &legacy_calls] {
+            assert_eq!(calls.lock().len(), 0);
+        }
+        for srv in [host_srv, daemon_srv, legacy_srv] {
+            srv.abort();
+        }
     }
 
     #[tokio::test]

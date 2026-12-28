@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import type { Vm, VmKernelSnapshot, VmProxySnap } from '@/types/panel-vm'
 import {
   isCodexVm,
+  isDockerGeminiVm,
   isHostRuntimeVm,
   isLegacyContainerCodexVm,
   isRemoteVm,
@@ -137,6 +138,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
   } = props
 
   const gpt = isCodexVm(vm)
+  const dockerGemini = isDockerGeminiVm(vm)
   const hostRuntime = isHostRuntimeVm(vm)
   const legacyContainerCodex = isLegacyContainerCodexVm(vm)
   const remote = isRemoteVm(vm)
@@ -155,7 +157,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
-      {!gpt ? (
+      {!gpt && !dockerGemini ? (
         <Suspense fallback={<p role='status'>正在加载推理引擎设置…</p>}>
           <VmEngineEditor id={vm.id} vm={vm} kernel={props.kernel} />
         </Suspense>
@@ -247,14 +249,16 @@ export function VmOpsTab(props: VmOpsTabProps) {
           </CardContent>
         </Card>
       )}
-      <VmPhysicalFeaturesCard
-        vm={vm}
-        proxy={proxy}
-        collecting={busy('/collect-identity')}
-        resetting={busy('/fingerprint/reset')}
-        onCollect={() => onAction('/collect-identity')}
-        onResetFingerprint={() => onAction('/fingerprint/reset', {})}
-      />
+      {!dockerGemini ? (
+        <VmPhysicalFeaturesCard
+          vm={vm}
+          proxy={proxy}
+          collecting={busy('/collect-identity')}
+          resetting={busy('/fingerprint/reset')}
+          onCollect={() => onAction('/collect-identity')}
+          onResetFingerprint={() => onAction('/fingerprint/reset', {})}
+        />
+      ) : null}
       <VmEnvironmentCard
         vm={vm}
         proxy={proxy}
@@ -287,7 +291,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
         >
           {gpt ? '重载 Codex kernel' : '重载内核进程'}
         </Button>
-        {gpt ? null : (
+        {gpt || dockerGemini ? null : (
           <Button
             size='sm'
             variant='outline'
@@ -298,7 +302,7 @@ export function VmOpsTab(props: VmOpsTabProps) {
           </Button>
         )}
       </div>
-      {gpt ? null : (
+      {gpt || dockerGemini ? null : (
         <>
           <Separator />
           <div className='flex flex-wrap items-center gap-2'>
@@ -334,9 +338,11 @@ export function VmOpsTab(props: VmOpsTabProps) {
       {gpt ? null : <VmShellCard vm={vm} onChanged={onRefresh} />}
       <Separator />
       <div className='flex flex-wrap gap-2'>
-        <Button size='sm' variant='destructive-outline' onClick={onReset}>
-          重置槽位
-        </Button>
+        {!dockerGemini ? (
+          <Button size='sm' variant='destructive-outline' onClick={onReset}>
+            重置槽位
+          </Button>
+        ) : null}
         <Button size='sm' variant='destructive-outline' onClick={onDelete}>
           删除此实例
         </Button>

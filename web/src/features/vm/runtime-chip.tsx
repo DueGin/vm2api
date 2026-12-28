@@ -1,6 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { Box, Cpu, Server } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { runtimeTypeLabel, runtimeTypeOf } from '@/features/vm/machine-spec'
 
 /**
@@ -10,13 +11,14 @@ export function RuntimeChip({
   vm,
   className,
 }: {
-  vm: Pick<Vm, 'runtime_type' | 'runtime'>
+  vm: Vm | Pick<Vm, 'runtime_type' | 'runtime'>
   className?: string
 }) {
   const type = runtimeTypeOf(vm)
   const host = type === 'host'
   const kvm = type === 'kvm'
-  const label = runtimeTypeLabel(type)
+  const label =
+    'id' in vm && isDockerGeminiVm(vm) ? 'Docker' : runtimeTypeLabel(type)
   const Icon = host ? Server : kvm ? Cpu : Box
   return (
     <span

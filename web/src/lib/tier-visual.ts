@@ -1,6 +1,6 @@
 import type { Vm } from '@/types/panel-vm'
 import { slotGeminiPlanLabel } from '@/lib/gemini-plan'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm } from '@/lib/vm-kind'
 import { claudeTier, teamSeat } from '@/lib/vm-status'
 
 export type TierKey =
@@ -77,7 +77,7 @@ const TEAM_SEAT_ACCENT: Record<'standard' | 'premium', 'pro' | 'max'> = {
 }
 
 export function tierVisual(vm: Vm | undefined): TierVisual {
-  if (vm?.gemini) {
+  if (isGeminiVm(vm)) {
     return {
       ...SKIN.gemini,
       label: slotGeminiPlanLabel(vm) || SKIN.gemini.label,

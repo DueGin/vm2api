@@ -61,7 +61,10 @@ pub fn normalize_slot_provider(input: &JsValue) -> &'static str {
             if id.starts_with("gemini-") || id.starts_with("gemini:") {
                 return "gemini";
             }
-            normalize_vm_kind(input).platform()
+            match normalize_vm_kind(input) {
+                crate::kind::VmKind::Gemini => "gemini",
+                kind => kind.platform(),
+            }
         }
         JsValue::Array(_) => "",
         other => {

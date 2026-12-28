@@ -591,7 +591,11 @@ fn placement_failure(
     vm: &Value,
     kernel: &str,
 ) -> Option<(&'static str, &'static str)> {
-    if vm2_slot::kind::is_codex_vm(&js(vm)) {
+    let js = js(vm);
+    if vm2_slot::kind::is_gemini_vm(&js) {
+        return Some(("kernel_gemini_unsupported", "请选择 Claude 虚拟机"));
+    }
+    if vm2_slot::kind::is_codex_vm(&js) {
         return Some(("kernel_codex_unsupported", "请选择 Claude 虚拟机"));
     }
     if s(vm, "node_platform") == Some("darwin") {

@@ -1736,6 +1736,20 @@
   },
   {
    "method": "POST",
+   "path": "/api/panel/vms/:id/gemini/credential",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/vms/:id/gemini/refresh",
+   "aliases": [],
+   "group": "vm_cluster",
+   "status": "ported"
+  },
+  {
+   "method": "POST",
    "path": "/api/panel/vms/:id/openai-quota/refresh",
    "aliases": [],
    "group": "vm_cluster",

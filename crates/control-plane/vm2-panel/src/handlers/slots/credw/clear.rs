@@ -32,6 +32,7 @@ fn rel(project: &Path, file: &Path) -> String {
 /// The record transform of the clear (`patchVmRecord(project, id, record => ...)`).
 fn clear_record(record: &mut JsObject, now: i64) {
     let is_codex = vm2_slot::kind::is_codex_vm(&JsValue::Object(record.clone()));
+    let is_gemini = vm2_slot::kind::is_gemini_vm(&JsValue::Object(record.clone()));
     for k in ["email", "account_uuid", "org_uuid", "expires_at"] {
         record.set(k, JsValue::Null);
     }
@@ -63,6 +64,28 @@ fn clear_record(record: &mut JsObject, now: i64) {
         record.remove("machine_profile");
         record.remove("subscription_expires_at");
         record.remove("subscription_expires_account");
+    } else if is_gemini {
+        let mut agy = match record.get("open_agy") {
+            Some(JsValue::Object(agy)) => agy.clone(),
+            _ => JsObject::new(),
+        };
+        agy.set("auth_state", "unverified");
+        for key in ["runtime_ready", "billing_ready", "models_discovered"] {
+            agy.set(key, false);
+        }
+        agy.set("models", JsValue::Array(Vec::new()));
+        for key in [
+            "email",
+            "principal_email",
+            "project_id",
+            "plan",
+            "authorized_at",
+            "last_error",
+        ] {
+            agy.set(key, JsValue::Null);
+        }
+        record.set("open_agy", agy);
+        record.set("has_token", false);
     } else {
         let codex = match record
             .get("codex")
@@ -198,7 +221,11 @@ pub(super) async fn clear_locked(
     } else {
         None
     };
-    let provider = if is_codex { "openai" } else { "anthropic" };
+    let is_gemini = vm2_slot::kind::is_gemini_vm(&from_serde(&prev));
+    let provider = match vm2_slot::kind::normalize_vm_kind(&from_serde(&prev)) {
+        vm2_slot::kind::VmKind::Gemini => "gemini",
+        kind => kind.platform(),
+    };
     let prev_account = path(Some(&prev), &["claude", "account_uuid"])
         .filter(|v| truthy(Some(v)))
         .or_else(|| path(Some(&prev), &["codex", "chatgpt_account_id"]).filter(|v| truthy(Some(v))))
@@ -207,8 +234,15 @@ pub(super) async fn clear_locked(
         .map(|v| string_or_empty(Some(v)));
     let project = cx.project();
     let slot_dir = cx.slot_dir(id);
-    rt.host_wipe_credentials(&prev).await;
     let mut removed: Vec<Value> = Vec::new();
+    if is_gemini {
+        match rt.gemini_clear_credential(&prev).await {
+            Ok(files) => removed.extend(files.into_iter().map(Value::from)),
+            Err(e) => return err(e.status, &e.code, &e.message),
+        }
+    } else {
+        rt.host_wipe_credentials(&prev).await;
+    }
     for f in [
         slot_dir.join("codex-credentials.json"),
         slot_dir.join(vm2_slot::siwc::CREDENTIAL_FILE),
@@ -267,8 +301,12 @@ pub(super) async fn clear_locked(
     // The kernel still holds the old token in memory: stop it, then bring a credential-less kernel
     // back so the slot matches an empty slot. For Codex slots, `host_wipe_credentials` already
     // removed the account from the shared Codex kernel supervisor.
-    let mut kernel = json!({ "stopped": is_codex, "restarted": false, "error": null });
-    if !is_codex {
+    let mut kernel =
+        json!({ "stopped": is_codex || is_gemini, "restarted": false, "error": null });
+    if is_gemini {
+        // Without a credential the kernel stays down; the container is kept for the next sign-in.
+        rt.sync_config_now("gemini_credential_cleared").await;
+    } else if !is_codex {
         if !native {
             let current = cx.read(id).unwrap_or_else(|| vm.clone());
             rt.kernel_slot_reset(&current, None).await;
@@ -311,6 +349,9 @@ pub(super) async fn clear_locked(
                 path(Some(&prev), &["claude", "email"])
                     .filter(|v| truthy(Some(v)))
                     .or_else(|| path(Some(&prev), &["codex", "email"]).filter(|v| truthy(Some(v))))
+                    .or_else(|| {
+                        path(Some(&prev), &["open_agy", "email"]).filter(|v| truthy(Some(v)))
+                    })
                     .or(prev.get("email"))
                     .filter(|v| truthy(Some(v)))
                     .cloned()
@@ -332,7 +373,7 @@ pub(super) async fn clear_locked(
         }));
     }
     rt.lifecycle(TrackerCall::CredentialEnded(CredentialEnded {
-        slot_id: id.to_owned(),
+        slot_id: vm2_slot::slot_code::canonical_slot_id(id, provider),
         provider: provider.into(),
         status: "unloaded".into(),
         reason: "credential_cleared".into(),

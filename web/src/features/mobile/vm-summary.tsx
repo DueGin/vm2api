@@ -1,6 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import { Check, ChevronRight, X } from 'lucide-react'
 import { fmtUsd } from '@/lib/format'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import { useNow } from '@/hooks/use-now'
 import {
   average,
@@ -67,27 +68,29 @@ export function VmSummary({
           </span>
         )}
       </div>
-      <div className='avg'>
-        平均剩余
-        <div className='m-pair'>
-          {(['5h', '7d'] as const).map((key) => {
-            const left = average(vms.map((vm) => windowLeft(vm, key, now)))
-            return (
-              <span key={key} className='m-q'>
-                <span>{key.toUpperCase()}</span>
-                {left == null ? (
-                  <span>没有读数</span>
-                ) : (
-                  <>
-                    <LeftTrack left={left} />
-                    <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
-                  </>
-                )}
-              </span>
-            )
-          })}
+      {!vms.every(isDockerGeminiVm) ? (
+        <div className='avg'>
+          平均剩余
+          <div className='m-pair'>
+            {(['5h', '7d'] as const).map((key) => {
+              const left = average(vms.map((vm) => windowLeft(vm, key, now)))
+              return (
+                <span key={key} className='m-q'>
+                  <span>{key.toUpperCase()}</span>
+                  {left == null ? (
+                    <span>没有读数</span>
+                  ) : (
+                    <>
+                      <LeftTrack left={left} />
+                      <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
+                    </>
+                  )}
+                </span>
+              )
+            })}
+          </div>
         </div>
-      </div>
+      ) : null}
       {showLoad ? (
         <dl>
           {load.map(([label, value]) => (

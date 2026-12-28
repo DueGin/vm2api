@@ -542,12 +542,8 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         })),
         inflight_fn: Some(Arc::new(move |vm: &Value| {
             let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
-            let key = if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
-                format!("codex_vm:{id}")
-            } else {
-                format!("claude_vm:{id}")
-            };
-            f64::from(sched3.node_inflight(&key))
+            let kind = vm2_slot::kind::normalize_vm_kind(&from_serde(vm));
+            f64::from(sched3.node_inflight(&format!("{}:{id}", kind.node_type())))
         })),
         host_native: Some(Arc::new(move |vm: &Value| {
             vm2_hostports::host::node_id(vm).is_some_and(|nid| {

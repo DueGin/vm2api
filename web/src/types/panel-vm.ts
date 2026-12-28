@@ -737,6 +737,26 @@ export type CredentialLifecycleAggregate = {
   last_used_at?: string | null
 }
 
+/** Docker 槽的 Open AGY 摘要。宿主机环境单独使用 Vm.gemini。 */
+export type VmOpenAgyInfo = {
+  auth_state: 'unverified' | 'authorized' | 'reauth_required'
+  auth_method: 'oauth'
+  email: string | null
+  principal_email: string | null
+  project_id: string | null
+  plan: string | null
+  models: string[]
+  models_discovered: boolean
+  runtime_ready: boolean
+  billing_ready: boolean
+  kernel_backend: 'open_agy'
+  docker_slot: true
+  credential_generation: number
+  authorized_at: string | null
+  last_checked_at: string | null
+  last_error: string | null
+}
+
 export type Vm = {
   id: string
   /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
@@ -744,6 +764,7 @@ export type Vm = {
   slot_code?: string | null
   slot_seq?: number | null
   gemini?: GeminiEnvironment
+  open_agy?: VmOpenAgyInfo | null
   name?: string
   owner_user_id?: string | null
   supplier?: SupplierTag | null
@@ -918,9 +939,9 @@ export type Vm = {
     at?: string | null
     until?: string | null
   } | null
-  /** anthropic | openai。缺省按 Claude 槽展示。 */
+  /** anthropic | openai | google。缺省按 Claude 槽展示。 */
   platform?: string | null
-  /** claude | codex */
+  /** claude | codex | gemini */
   family?: string | null
   codex_kernel?: boolean
   inference_engine?: 'go' | 'rust' | null
@@ -928,8 +949,8 @@ export type Vm = {
   persona_preset?: string | null
   resolved_persona_preset?: string | null
   prompt_mask_override?: 'inherit' | 'on' | 'off' | string | null
-  dataplane?: 'wrap' | 'cc' | 'crag' | null
-  resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
+  dataplane?: 'wrap' | 'cc' | 'crag' | 'open_agy' | null
+  resolved_dataplane?: 'wrap' | 'cc' | 'crag' | 'open_agy' | null
   crag_kernel_version?: 'legacy' | 'v2' | null
   resolved_crag_kernel_version?: 'legacy' | 'v2' | null
   kernel?: string

@@ -11,7 +11,7 @@
 //! spec builder refuses such records.
 
 use crate::jscompat_local::json::{JsValue, js_trim};
-use crate::kind::is_codex_vm;
+use crate::kind::{is_codex_vm, is_gemini_vm};
 
 /// `KERNEL_NATIVE_SLOT_COUNT` / `SESSION_SLOT_MAX`.
 pub const KERNEL_NATIVE_SLOT_COUNT: f64 = 20.0;
@@ -48,6 +48,7 @@ pub fn normalize_kernel_dataplane(value: Option<&JsValue>, inherit: bool) -> &'s
     match raw.as_str() {
         "wrap" | "cli-node" | "native-messages" | "nativemessages" => "wrap",
         "cc" | "cc-node" => "cc",
+        "open-agy" | "agy" => "open_agy",
         "crag" | "official-cli" | "official-cc" | "claude-code" => "crag",
         _ => fallback,
     }
@@ -57,6 +58,9 @@ pub fn normalize_kernel_dataplane(value: Option<&JsValue>, inherit: bool) -> &'s
 pub fn resolve_kernel_dataplane(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
     if is_codex_vm(vm) {
         return None;
+    }
+    if is_gemini_vm(vm) {
+        return Some("open_agy");
     }
     let from_vm = normalize_kernel_dataplane(vm.get("dataplane"), true);
     if !from_vm.is_empty() {
@@ -88,7 +92,7 @@ pub fn normalize_crag_kernel_version(
 
 /// `resolveCragKernelVersion(vm, routing)`.
 pub fn resolve_crag_kernel_version(vm: &JsValue, routing: &JsValue) -> Option<&'static str> {
-    if is_codex_vm(vm) {
+    if is_codex_vm(vm) || is_gemini_vm(vm) {
         return None;
     }
     // `fromVm` / `fromRouting` are used only when truthy (an invalid value is `null`).

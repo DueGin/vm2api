@@ -17,6 +17,9 @@
 //! Codex slots delegate cleanly to PR #4294's `CodexKernelSupervisor` via
 //! [`InferenceHost::ensure_codex_kernel`] (falling back to `skipped: true, reason: "engine_not_rust"`
 //! when unattached or remote), keeping zero overlap or mutual exclusion with Claude's `KernelSupervisor`.
+//!
+//! Gemini slots take [`ensure_open_agy_kernel`]: the slot's Open AGY kernel is started from the
+//! read-only mounted binaries, without a CRAG license, a Claude CLI tree or a Claude credential.
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -95,8 +98,35 @@ fn sv(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
+/// `vms/<id>/cli-home/.gemini/antigravity-cli`: where `agy` keeps the slot's Google credential.
+pub fn open_agy_credential_dir(root: &Path, id: &str) -> PathBuf {
+    root.join("vms")
+        .join(id)
+        .join("cli-home/.gemini/antigravity-cli")
+}
+
+/// A Gemini slot has completed its Google sign-in (record) or holds a token file.
+fn gemini_slot_has_credential(root: &Path, vm: &Value) -> bool {
+    if vm.pointer("/open_agy/auth_state") == Some(&json!("authorized")) {
+        return true;
+    }
+    let id = sv(vm, "id");
+    if root.as_os_str().is_empty() || !vm2_slot::vm_file::is_valid_vm_id(&id) {
+        return false;
+    }
+    let dir = open_agy_credential_dir(root, &id);
+    ["antigravity-oauth-token", "antigravity-oauth-token-unified"]
+        .iter()
+        .any(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+        })
+}
+
 /// `slotHasCredential(vm, projectRoot)` (slot-runtime.mjs:233).
 pub fn slot_has_credential(root: &Path, vm: &Value) -> bool {
+    if vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
+        return gemini_slot_has_credential(root, vm);
+    }
     if truthy(vm.get("has_token")) || truthy(vm.pointer("/claude/has_access")) {
         return true;
     }
@@ -486,6 +516,62 @@ async fn ensure_rust_kernel(
     host.launch(vm, o, facts).await
 }
 
+/// Refresh a Gemini slot's kernel.json (exit, email, concurrency, token) and make sure its Open
+/// AGY kernel runs. A slot without a credential keeps its container up for the sign-in.
+pub async fn ensure_open_agy_kernel(
+    host: &dyn InferenceHost,
+    root: &Path,
+    env: &SlotEnv,
+    vm: &Value,
+    opts: &AttachOpts,
+    force_restart: bool,
+) -> Value {
+    // The record on disk can be newer than the caller's copy (a sign-in that just finished).
+    let current = kernel_vm(root, vm);
+    if let Err(error) = vm2_slot::kernel_config::write_open_agy_kernel_config(
+        &root.to_string_lossy(),
+        &from_serde(&current),
+        None,
+        env,
+    ) {
+        return json!({ "ok": false, "code": "open_agy_config_failed", "error": error,
+                       "engine": "open_agy" });
+    }
+    if !opts.allow_missing_credential && !slot_has_credential(root, &current) {
+        return json!({ "ok": true, "skipped": true, "reason": "no_credential",
+                       "engine": "open_agy" });
+    }
+    if !force_restart {
+        let health = host.health(vm, 800).await;
+        if runtime_ready(&health, opts.allow_missing_credential) {
+            return json!({ "ok": true, "engine": "open_agy", "action": "already-running" });
+        }
+    }
+    let launch = LaunchOpts {
+        timeout_ms: opts.timeout_ms.unwrap_or(30_000),
+        allow_missing_credential: opts.allow_missing_credential,
+        force: true,
+        ..LaunchOpts::default()
+    };
+    let kernel = host.launch(vm, launch, Value::Null).await;
+    if kernel.get("ok") == Some(&Value::Bool(true)) {
+        return json!({ "ok": true, "engine": "open_agy", "action": "started", "rust": kernel });
+    }
+    let reason = sv(&kernel, "reason");
+    let error = ["error", "reason"]
+        .iter()
+        .find_map(|k| kernel.get(k).filter(|v| truthy(Some(v))))
+        .cloned()
+        .unwrap_or_else(|| json!("Open AGY kernel failed to start"));
+    json!({
+        "ok": false,
+        "code": if reason == "health_timeout" { "kernel_health_timeout" } else { "kernel_start_failed" },
+        "error": error,
+        "engine": "open_agy",
+        "rust": kernel,
+    })
+}
+
 /// `ensureSlotInferenceRuntimeAdmitted(vm, projectRoot, opts)` — Claude slots run through
 /// `KernelSupervisor`, while Codex slots cleanly delegate to `CodexKernelSupervisor` via
 /// [`InferenceHost::ensure_codex_kernel`].
@@ -499,6 +585,9 @@ pub async fn ensure_slot_inference_runtime(
     prepare: bool,
 ) -> Value {
     let js = from_serde(vm);
+    if vm2_slot::kind::is_gemini_vm(&js) {
+        return ensure_open_agy_kernel(host, root, env, vm, opts, false).await;
+    }
     let rjs = from_serde(routing);
     let dataplane = vm2_slot::engine::resolve_kernel_dataplane(&js, &rjs);
     let licensed = host.check_license(vm, dataplane.unwrap_or(""));
@@ -622,10 +711,10 @@ pub async fn attach_inference_runtime(
         && vm2_slot::engine::resolve_kernel_dataplane(&js, &rjs) == Some("crag")
         && vm2_slot::engine::resolve_crag_kernel_version(&js, &rjs) == Some("v2");
     let rust = ensure_slot_inference_runtime(host, root, env, vm, routing, opts, prepare).await;
-    let engine = if vm2_slot::kind::is_codex_vm(&js) {
-        Value::Null
-    } else {
-        json!("rust")
+    let engine = match vm2_slot::kind::normalize_vm_kind(&js) {
+        vm2_slot::kind::VmKind::Codex => Value::Null,
+        vm2_slot::kind::VmKind::Gemini => json!("open_agy"),
+        vm2_slot::kind::VmKind::Claude => json!("rust"),
     };
     if let Some(rt) = vm.get_mut("runtime").filter(|r| r.is_object()) {
         rt["worker"] = engine;
