@@ -429,7 +429,12 @@ export type GeminiInventory = {
     | 'not_configured'
     | 'invalid'
     | 'unknown'
-  payload_mode?: 'legacy_release' | 'crag_subscription' | 'experimental_mock'
+  payload_mode?:
+    | 'legacy_release'
+    | 'crag_subscription'
+    | 'open_agy'
+    | 'experimental_mock'
+  kernel_backend?: 'craggemini' | 'open_agy' | string
   payload_issue?: keyof typeof PAYLOAD_ISSUES | null
   release_activated?: boolean | null
   oauth_runtime_issue?: keyof typeof OAUTH_ISSUES | null
@@ -494,6 +499,13 @@ export function GeminiStartupStatus({
       ) : null}
       {inventory.payload_state === 'install_on_create' ? (
         <p role='status'>首次创建时自动校验并安装 Gemini 内核和官方 CLI。</p>
+      ) : null}
+      {inventory.payload_mode === 'open_agy' &&
+      inventory.payload_state === 'installed' ? (
+        <p role='status'>
+          Open AGY 开源 Gemini 内核已就绪（kin-agy-kernel + 官方未修改
+          agy），无需商业 CRAG 订阅座次，可直接创建并授权 Google OAuth 环境。
+        </p>
       ) : null}
       {inventory.payload_mode === 'crag_subscription' ? (
         inventory.crag_subscription?.active ? (

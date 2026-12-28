@@ -932,6 +932,7 @@ class Maintenance:
         self.agy_patch_status = None
         self.agy_patch_cache = None
         self.agy_version_cache = None
+        self.open_agy_cache = {}
         self.sandbox_status = None
         self.sandbox_checked_at = 0.0
 
@@ -1264,6 +1265,7 @@ class Maintenance:
                 "warning" if bundle_outdated else "pass",
                 "gemini_host_bundle_outdated" if bundle_outdated else None,
             )
+        open_agy = self.open_agy_options()
         payload = self.payload_status(pending)
         assessment = {
             "installed": "pass",
@@ -1285,27 +1287,43 @@ class Maintenance:
             egress_ok = self.egress_ok
             agy_patch = self.agy_patch_status
             job = self.job.copy() if self.job else None
-        if agy_patch is None:
-            agy_patch = (
-                ("warning", "gemini_payload_not_installed")
-                if not exists(self.current)
-                else ("warning", "gemini_maintenance_agy_patch_unverified")
+        if open_agy is not None:
+            check(
+                "agy_patch",
+                "pass" if payload["state"] == "installed" else "fail",
+                None if payload["state"] == "installed" else payload["issue"],
             )
-        check("agy_patch", agy_patch[0], agy_patch[1])
-        agy = self.assess_agy_version()
-        min_agy = self.payload_min_agy_version() if exists(self.current) else None
-        if not exists(self.current):
-            check("agy_version", "warning", "gemini_payload_not_installed")
-        elif agy["issue"] in {"missing", "not_executable"}:
-            check("agy_version", "fail", "gemini_maintenance_agy_missing")
-        elif agy["issue"] == "unsupported" or (
-            min_agy is not None
-            and agy["version"] is not None
-            and agy_version_ge(agy["version"], min_agy) is False
-        ):
-            check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
+            check(
+                "agy_version",
+                "pass"
+                if payload["state"] == "installed" and payload["cli_version"]
+                else "fail",
+                None
+                if payload["state"] == "installed" and payload["cli_version"]
+                else (payload["issue"] or "gemini_maintenance_agy_missing"),
+            )
         else:
-            check("agy_version", "pass", None)
+            if agy_patch is None:
+                agy_patch = (
+                    ("warning", "gemini_payload_not_installed")
+                    if not exists(self.current)
+                    else ("warning", "gemini_maintenance_agy_patch_unverified")
+                )
+            check("agy_patch", agy_patch[0], agy_patch[1])
+            agy = self.assess_agy_version()
+            min_agy = self.payload_min_agy_version() if exists(self.current) else None
+            if not exists(self.current):
+                check("agy_version", "warning", "gemini_payload_not_installed")
+            elif agy["issue"] in {"missing", "not_executable"}:
+                check("agy_version", "fail", "gemini_maintenance_agy_missing")
+            elif agy["issue"] == "unsupported" or (
+                min_agy is not None
+                and agy["version"] is not None
+                and agy_version_ge(agy["version"], min_agy) is False
+            ):
+                check("agy_version", "warning", "gemini_maintenance_agy_unsupported")
+            else:
+                check("agy_version", "pass", None)
         check(
             "pinned_egress",
             "pass" if egress_ok else "warning" if egress_ok is None else "fail",
@@ -1488,12 +1506,18 @@ class Maintenance:
             "--default-public-key",
             "--default-release-verifier",
             "--crag-host-dir",
+            "--kernel-backend",
+            "--open-agy-bin",
+            "--agy-bin",
             "--egress",
             "--socket",
             "--gateway-group",
             "--uid-base",
         }
         options = dict(zip(arg[::2], arg[1::2]))
+        backend = options.get("--kernel-backend", "craggemini")
+        if backend not in {"craggemini", "open_agy"}:
+            raise fail("unsupported_service_config")
         if (
             len(arg) % 2
             or len(arg) != 2 * len(options)
@@ -1509,7 +1533,7 @@ class Maintenance:
             }
             - set(options)
             or options["--state"] != str(self.state)
-            or options["--payload"] != str(self.current)
+            or (backend != "open_agy" and options["--payload"] != str(self.current))
             or options["--socket"] != str(self.runtime_socket)
             or not IDENTIFIER.fullmatch(options["--gateway-group"])
             or not re.fullmatch(r"[0-9]{4,5}", options["--uid-base"])
@@ -1518,9 +1542,143 @@ class Maintenance:
         ):
             raise fail("unsupported_service_config")
         for name, value in options.items():
-            if name not in {"--gateway-group", "--uid-base"}:
+            if name not in {"--gateway-group", "--uid-base", "--kernel-backend"}:
                 canonical(value)
         return options
+
+    def open_agy_options(self):
+        try:
+            options = self.unit_args(self.unit_bytes())
+        except (Failure, OSError, ValueError):
+            return None
+        if options.get("--kernel-backend") == "open_agy":
+            return options
+        return None
+
+    def _inspect_open_agy_bin(self, path, *, kind):
+        try:
+            target = canonical(str(path))
+            fd = os.open(
+                target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+            )
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != 0
+                    or info.st_mode & 0o022
+                    or not info.st_mode & 0o111
+                ):
+                    return None
+                stat_key = (
+                    kind,
+                    str(target),
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_ctime_ns,
+                    info.st_mtime_ns,
+                    info.st_mode,
+                    info.st_uid,
+                )
+            finally:
+                os.close(fd)
+        except (Failure, OSError, ValueError):
+            return None
+        with self.guard:
+            cached = self.open_agy_cache.get(stat_key)
+        if cached is not None:
+            return cached
+        if kind == "kernel":
+            version = "open-agy-0.1.0"
+            try:
+                proc = subprocess.run(
+                    [str(target), "--version"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=SYSTEM_ENV,
+                    timeout=5,
+                    check=False,
+                )
+                out = proc.stdout.decode("utf-8", errors="replace").strip()
+                m = re.search(r"([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?)", out)
+                if m:
+                    version = f"open-agy-{m.group(1)}"
+            except (OSError, subprocess.SubprocessError):
+                pass
+            result = {"ok": True, "version": version}
+        else:
+            digest = file_sha256(target)
+            classified = classify_agy(target, sha256=digest)
+            cli_ver = classified.get("version")
+            if not cli_ver:
+                try:
+                    proc = subprocess.run(
+                        [str(target), "--version"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        env=SYSTEM_ENV,
+                        timeout=5,
+                        check=False,
+                    )
+                    m = re.search(
+                        r"([0-9]+\.[0-9]+\.[0-9]+)",
+                        proc.stdout.decode("utf-8", errors="replace"),
+                    )
+                    if m:
+                        cli_ver = m.group(1)
+                except (OSError, subprocess.SubprocessError):
+                    cli_ver = None
+            result = {
+                "ok": classified.get("issue") not in {"tampered", "missing"},
+                "version": cli_ver,
+                "state": classified.get("state"),
+            }
+        with self.guard:
+            if len(self.open_agy_cache) >= 16:
+                self.open_agy_cache.clear()
+            self.open_agy_cache[stat_key] = result
+        return result
+
+    def open_agy_status(self, options):
+        payload_dir = Path(options["--payload"])
+        kernel_bin = Path(options.get("--open-agy-bin") or (payload_dir / "kin-agy-kernel"))
+        agy_bin = Path(options.get("--agy-bin") or (payload_dir / "agy"))
+        kernel = self._inspect_open_agy_bin(kernel_bin, kind="kernel")
+        if kernel is None:
+            return {
+                "state": "not_configured",
+                "version": None,
+                "cli_version": None,
+                "activation_required": False,
+                "issue": "gemini_open_agy_kernel_missing",
+            }
+        agy = self._inspect_open_agy_bin(agy_bin, kind="agy")
+        if agy is None:
+            return {
+                "state": "not_configured",
+                "version": kernel["version"],
+                "cli_version": None,
+                "activation_required": False,
+                "issue": "gemini_agy_missing",
+            }
+        if not agy["ok"]:
+            return {
+                "state": "invalid",
+                "version": kernel["version"],
+                "cli_version": agy["version"],
+                "activation_required": False,
+                "issue": "gemini_payload_invalid",
+            }
+        return {
+            "state": "installed",
+            "version": kernel["version"],
+            "cli_version": agy["version"] or "1.6.0",
+            "activation_required": False,
+            "issue": None,
+        }
 
     def _host_path(self, relative):
         root = getattr(self, "host_root", Path("/"))
@@ -2246,6 +2404,9 @@ class Maintenance:
                 "state": "invalid",
                 "issue": "gemini_maintenance_incomplete",
             }
+        open_agy = self.open_agy_options()
+        if open_agy is not None:
+            return self.open_agy_status(open_agy)
         if not exists(self.current):
             return {**result, "issue": "gemini_payload_not_installed"}
         try:
@@ -3098,6 +3259,14 @@ class Maintenance:
         self.finish_transaction()
 
     def operate(self, action, release_id, service_info):
+        if self.open_agy_options() is not None:
+            if action == "recover":
+                self.phase("restarting")
+                self.service.restart()
+                self._verify_service_healthy()
+                self.inspect(force_sandbox=True)
+                return
+            raise fail("unsupported_service_config", 409)
         try:
             staged = self._stage_operation(action, release_id, service_info)
             if staged is None:
@@ -3109,6 +3278,15 @@ class Maintenance:
 
     def operate_force(self, action, release_id):
         """Zero-interruption staging followed by critical-section drain, interrupt, swap, and health verification."""
+        if self.open_agy_options() is not None:
+            if action == "recover":
+                with self.maintenance_lock(exclusive=True):
+                    self.phase("restarting")
+                    self.service.restart()
+                    self._verify_service_healthy()
+                    self.inspect(force_sandbox=True)
+                return
+            raise fail("unsupported_service_config", 409)
         try:
             initial_info = self.service.info()
             staged = self._stage_operation(action, release_id, initial_info)

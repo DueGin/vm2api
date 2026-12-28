@@ -243,7 +243,13 @@ function HostBundleDriftNotice({
   )
 }
 
-function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
+function HostStatus({
+  snapshot,
+  isOpenAgy = false,
+}: {
+  snapshot: MaintenanceSnapshot
+  isOpenAgy?: boolean
+}) {
   const { service, payload } = snapshot
   const bundleOutdated = isGeminiHostBundleOutdated(snapshot)
   const showBundleRow =
@@ -266,7 +272,9 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
           </dd>
         </div>
         <div>
-          <dt className='text-muted-foreground'>安装包</dt>
+          <dt className='text-muted-foreground'>
+            {isOpenAgy ? '开源内核状态（open_agy）' : '安装包'}
+          </dt>
           <dd className='mt-1 break-all'>
             {payloadLabels[payload.state] ?? payload.state}
             {payload.issue ? (
@@ -278,7 +286,9 @@ function HostStatus({ snapshot }: { snapshot: MaintenanceSnapshot }) {
           </dd>
         </div>
         <div>
-          <dt className='text-muted-foreground'>当前 CRAGGemini 版本</dt>
+          <dt className='text-muted-foreground'>
+            {isOpenAgy ? '当前 Open AGY 内核版本' : '当前 CRAGGemini 版本'}
+          </dt>
           <dd className='font-mono break-all'>{payload.version ?? '未报告'}</dd>
         </div>
         <div>
@@ -588,6 +598,7 @@ export function GeminiInstallPane() {
   const returnFocus = useRef<HTMLButtonElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const status = useQuery(maintenanceQueryOptions)
+  const inventory = useQuery(geminiInventoryOptions())
   const geminiBusy = useGeminiBusy()
   const access = useArtifactAccess()
   const downloadAllowed =
@@ -683,6 +694,11 @@ export function GeminiInstallPane() {
       confirm?.request.action === 'update_native') &&
       !hasInstalledPayload)
 
+  const isOpenAgy =
+    inventory.data?.available === true &&
+    (inventory.data.payload_mode === 'open_agy' ||
+      inventory.data.kernel_backend === 'open_agy')
+
   return (
     <section
       id={GEMINI_MAINTENANCE_SECTION_ID}
@@ -711,12 +727,14 @@ export function GeminiInstallPane() {
           <RefreshCw aria-hidden='true' /> 刷新状态
         </Button>
       </div>
-      <ArtifactDownload
-        product='craggemini'
-        variant='card'
-        showVersionPicker
-        tag={release?.id}
-      />
+      {!isOpenAgy ? (
+        <ArtifactDownload
+          product='craggemini'
+          variant='card'
+          showVersionPicker
+          tag={release?.id}
+        />
+      ) : null}
 
       {status.isPending ? (
         <div
@@ -788,7 +806,7 @@ export function GeminiInstallPane() {
             </CardTitle>
           </CardHeader>
           <CardContent className='min-w-0 space-y-4 px-4 sm:px-6'>
-            <HostStatus snapshot={snapshot} />
+            <HostStatus snapshot={snapshot} isOpenAgy={isOpenAgy} />
             <div className='flex flex-wrap gap-2'>
               <Button
                 type='button'
@@ -799,24 +817,28 @@ export function GeminiInstallPane() {
               >
                 {maintenanceActionLabels.diagnose}
               </Button>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={blocked || !downloadAllowed}
-                onClick={confirmAction({ action: 'install' })}
-              >
-                {maintenanceActionLabels.install}
-              </Button>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={blocked || !downloadAllowed}
-                onClick={confirmAction({ action: 'repair' })}
-              >
-                {maintenanceActionLabels.repair}
-              </Button>
+              {!isOpenAgy ? (
+                <>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={blocked || !downloadAllowed}
+                    onClick={confirmAction({ action: 'install' })}
+                  >
+                    {maintenanceActionLabels.install}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={blocked || !downloadAllowed}
+                    onClick={confirmAction({ action: 'repair' })}
+                  >
+                    {maintenanceActionLabels.repair}
+                  </Button>
+                </>
+              ) : null}
               <Button
                 type='button'
                 size='sm'

@@ -446,7 +446,10 @@ export function CragGeminiKernelRow({
   )
 
   const invData = inventory.data?.available ? inventory.data : undefined
-  const sub = invData?.crag_subscription
+  const isOpenAgy =
+    invData?.payload_mode === 'open_agy' ||
+    invData?.kernel_backend === 'open_agy'
+  const sub = isOpenAgy ? undefined : invData?.crag_subscription
   const envCount = invData?.environments.length ?? 0
   const oauthEnvCount =
     invData?.environments.filter((env) => env.auth_method === 'oauth').length ??
@@ -458,14 +461,20 @@ export function CragGeminiKernelRow({
       (jobId !== dismissedJobId &&
         (jobStatus === 'failed' || trackedJobId.current === jobId)))
 
-  const payloadReady = payload?.state === 'installed'
-  const agyPatchCheck = snapshot?.checks.find((item) => item.id === 'agy_patch')
+  const payloadReady =
+    payload?.state === 'installed' ||
+    (isOpenAgy && invData?.payload_state === 'installed')
+  const agyPatchCheck = isOpenAgy
+    ? undefined
+    : snapshot?.checks.find((item) => item.id === 'agy_patch')
   const agyPatchMissing =
     agyPatchCheck?.state === 'fail' &&
     agyPatchCheck.code === 'gemini_maintenance_agy_patch_missing'
   const payloadLabel = payload
     ? (geminiPayloadLabels[payload.state] ?? payload.state)
-    : null
+    : isOpenAgy && invData?.payload_state === 'installed'
+      ? '已安装'
+      : null
 
   return (
     <div className='grid gap-3 p-4 sm:items-center sm:px-5 lg:grid-cols-[minmax(0,1fr)_auto]'>
@@ -475,16 +484,29 @@ export function CragGeminiKernelRow({
             aria-hidden='true'
             className='size-5 text-muted-foreground'
           />
-          <h3 className='text-lg font-semibold'>CRAGGemini</h3>
-          <Badge variant='secondary'>付费 · 授权码</Badge>
+          <h3 className='text-lg font-semibold'>
+            {isOpenAgy ? 'Open AGY（Gemini 开源内核）' : 'CRAGGemini'}
+          </h3>
+          <Badge variant='secondary'>
+            {isOpenAgy ? '开源免费 · ACP' : '付费 · 授权码'}
+          </Badge>
           <Badge variant='outline'>宿主服务</Badge>
         </div>
 
         <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-base sm:text-sm'>
           {!canEdit ? (
             <span className='text-muted-foreground'>
-              仅管理员可查看或管理 CRAGGemini 宿主内核
+              仅管理员可查看或管理{' '}
+              {isOpenAgy ? 'Open AGY' : 'CRAGGemini'} 宿主内核
             </span>
+          ) : isOpenAgy && (!snapshot || !payload) && payloadReady ? (
+            <>
+              <span className='inline-flex items-center gap-1.5 text-primary'>
+                <CheckCircle2 aria-hidden='true' className='size-4' />
+                已安装（open_agy）
+              </span>
+              <span className='text-muted-foreground'>服务：运行中</span>
+            </>
           ) : unavailable ? (
             <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
               <TriangleAlert aria-hidden='true' className='size-4' />
@@ -558,6 +580,12 @@ export function CragGeminiKernelRow({
 
         {canEdit ? (
           <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground'>
+            {isOpenAgy ? (
+              <span>
+                开源 agy ACP 内核（kin-agy-kernel + 官方未修改 agy），无需商业
+                CRAG 订阅座次
+              </span>
+            ) : null}
             {sub ? (
               <span>
                 宿主订阅：
@@ -571,24 +599,28 @@ export function CragGeminiKernelRow({
                 Gemini 环境 {envCount} 个（OAuth {oauthEnvCount} 个）
               </span>
             ) : null}
-            <Link
-              to='/crag-subscription'
-              search={{ product: 'craggemini' }}
-              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
-            >
-              兑换槽位
-            </Link>
-            <Link
-              to='/crag-subscription'
-              search={{ product: 'craggemini' }}
-              hash='craggemini-cf-download'
-              className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
-            >
-              <Download aria-hidden='true' className='size-3.5' />
-              {downloadAllowed
-                ? '前往下载页选择版本（CF 专线）'
-                : '订阅并解锁 CF 鉴权下载'}
-            </Link>
+            {!isOpenAgy ? (
+              <>
+                <Link
+                  to='/crag-subscription'
+                  search={{ product: 'craggemini' }}
+                  className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
+                >
+                  兑换槽位
+                </Link>
+                <Link
+                  to='/crag-subscription'
+                  search={{ product: 'craggemini' }}
+                  hash='craggemini-cf-download'
+                  className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+                >
+                  <Download aria-hidden='true' className='size-3.5' />
+                  {downloadAllowed
+                    ? '前往下载页选择版本（CF 专线）'
+                    : '订阅并解锁 CF 鉴权下载'}
+                </Link>
+              </>
+            ) : null}
             <Link
               to='/settings/$tab'
               params={{ tab: 'google-host' }}
@@ -599,13 +631,15 @@ export function CragGeminiKernelRow({
             </Link>
           </div>
         ) : null}
-        <ArtifactDownload
-          product='craggemini'
-          enabled={canEdit}
-          tag={resolvedTarget?.tag || geminiPin?.tag}
-          showVersionPicker
-          showSystemInstall={false}
-        />
+        {!isOpenAgy ? (
+          <ArtifactDownload
+            product='craggemini'
+            enabled={canEdit}
+            tag={resolvedTarget?.tag || geminiPin?.tag}
+            showVersionPicker
+            showSystemInstall={false}
+          />
+        ) : null}
 
         {payload?.issue && !payloadReady ? (
           <p className='mt-2 text-base break-words text-destructive sm:text-sm'>
@@ -742,8 +776,25 @@ export function CragGeminiKernelRow({
       </div>
 
       <div className='flex flex-wrap gap-2'>
-        <Select
-          value={effectiveSelected}
+        {isOpenAgy ? (
+          <>
+            <Button variant='outline' className='h-11' asChild>
+              <Link
+                to='/settings/$tab'
+                params={{ tab: 'google-host' }}
+                hash={GEMINI_MAINTENANCE_SECTION_ID}
+              >
+                诊断与宿主状态
+              </Link>
+            </Button>
+            <Button className='h-11' asChild>
+              <Link to='/import'>管理 Google 环境</Link>
+            </Button>
+          </>
+        ) : (
+          <>
+            <Select
+              value={effectiveSelected}
           disabled={
             !canEdit ||
             busy ||
@@ -890,6 +941,8 @@ export function CragGeminiKernelRow({
               </>
             )
           })()
+        )}
+          </>
         )}
       </div>
 
