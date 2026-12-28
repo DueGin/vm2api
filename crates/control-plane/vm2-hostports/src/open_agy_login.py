@@ -30,8 +30,8 @@ ANSI_CONTROL = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x9c)|\x1b[@-Z\\-_]"
 )
 OAUTH_MENU_PATTERNS = (
-    re.compile(r">\s*1\.\s*Google\s+OAuth"),
-    re.compile(r"1\.\s*Google\s+OAuth"),
+    re.compile(r">\s*1\.\s*(?:Continue\s+with\s+Google|Google\s+OAuth)", re.I),
+    re.compile(r"1\.\s*(?:Continue\s+with\s+Google|Google\s+OAuth)", re.I),
 )
 
 
