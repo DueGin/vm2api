@@ -21,6 +21,7 @@
 - [INTEGRATION_API.md](INTEGRATION_API.md) — 通用外部集成 API（`/api/integration/v1`，独立令牌、细粒度权限与回环/SSH 安全接入）
 - [PROTOCOL.md](PROTOCOL.md) — 出站协议行为、CRAG 整流、thinking / max_tokens 与 Gemini 预准入边界
 - [INFERENCE.md](INFERENCE.md) — 推理数据面实现备查（Rust `cli-hop`、原生交接 v1、CRAG 托管策略）
+- [Claude 思考签名检测](thinking-signature-check.md) — 独立请求签名观察、同次请求上下游离线比对与“现签”结论边界
 - [OAUTH.md](OAUTH.md) — OAuth 凭证生命周期、Panel SSOT 单向投影与刷新规则
 - [TELEMETRY.md](TELEMETRY.md) — VM 原生遥测规范
 - [RISK.md](RISK.md) — 封控拦截（封禁 → 禁用工具 → 系统提示词改写 → 蒸馏 → 硬正则 → 拒答缓存 → JEV 决策模型 → 放行出站）
