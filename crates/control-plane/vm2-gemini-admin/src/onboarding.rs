@@ -314,6 +314,9 @@ impl GeminiPanel {
     /// already-valid license needs nothing; otherwise a seat is bound or `init` fails with
     /// `gemini_onboarding_seat_unavailable` (the credential stays).
     async fn init_seat(&self, id: &str, env: &Value) -> Option<Value> {
+        if env.get("payload_mode").and_then(Value::as_str) == Some("open_agy") {
+            return None;
+        }
         let crag = env.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription")
             || env.get("crag_license").and_then(|l| l.get("seat_required"))
                 == Some(&Value::Bool(true));

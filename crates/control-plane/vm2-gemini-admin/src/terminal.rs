@@ -226,6 +226,8 @@ pub fn proxy_sha256(url: &str) -> String {
 }
 
 const PAYLOAD_ISSUES: &[&str] = &[
+    "gemini_agy_missing",
+    "gemini_open_agy_kernel_missing",
     "gemini_public_key_missing",
     "gemini_payload_source_missing",
     "gemini_payload_incomplete",

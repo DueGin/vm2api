@@ -3121,6 +3121,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn open_agy_inventory_mode_does_not_mark_subscription_seat_required() {
+        let parsed = parse_gemini_host_list(
+            br#"{"payload_mode":"open_agy","environments":[{"id":"gemini-aaaaaaaaaaaaaaaaaaaaaaaa","inference_binding":{"mode":"open_agy"}}]}"#,
+        )
+        .expect("open_agy host inventory is valid");
+        assert!(!parsed.payload_mode_subscription);
+        assert_eq!(parsed.environments[0]["inference_binding"]["mode"], "open_agy");
+
+        let crag = parse_gemini_host_list(
+            br#"{"payload_mode":"crag_subscription","environments":[{"id":"gemini-aaaaaaaaaaaaaaaaaaaaaaaa","inference_binding":{"mode":"crag_subscription"}}]}"#,
+        )
+        .expect("commercial host inventory is valid");
+        assert!(crag.payload_mode_subscription);
+        assert_eq!(crag.environments[0]["inference_binding"]["mode"], "crag_subscription");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pg_sync_for_read_writes_nothing_when_slot_identities_already_match() {
         let Some(base_url) = gateway_store::test_pg_url() else {

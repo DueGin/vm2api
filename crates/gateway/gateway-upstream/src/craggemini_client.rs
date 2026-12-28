@@ -2394,10 +2394,34 @@ fn is_existing_uds_socket(path: &Path) -> bool {
 }
 
 fn read_kernel_json_meta(kernel_json: &Path) -> Option<KernelJsonMeta> {
-    let meta = std::fs::metadata(kernel_json).ok()?;
-    if !meta.is_file() || meta.len() > MAX_KERNEL_JSON_BYTES {
+    let sym = std::fs::symlink_metadata(kernel_json).ok()?;
+    if sym.file_type().is_symlink() || !sym.is_file() || sym.len() > MAX_KERNEL_JSON_BYTES {
         return None;
     }
+    #[cfg(unix)]
+    let raw = {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(kernel_json)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        // Reject non-regular files, oversized files, and group/world-writable configs (R1).
+        if !meta.is_file() || meta.len() > MAX_KERNEL_JSON_BYTES || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+        let mut buf = String::new();
+        file.take(MAX_KERNEL_JSON_BYTES + 1)
+            .read_to_string(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_KERNEL_JSON_BYTES {
+            return None;
+        }
+        buf
+    };
+    #[cfg(not(unix))]
     let raw = std::fs::read_to_string(kernel_json).ok()?;
     let parsed: KernelJsonFile = serde_json::from_str(&raw).ok()?;
     let internal_token = parsed
@@ -2767,7 +2791,7 @@ mod tests {
     impl TestTempDir {
         fn new(prefix: &str) -> Self {
             let short = &uuid::Uuid::new_v4().simple().to_string()[..10];
-            let path = std::env::temp_dir().join(format!("{prefix}-{short}"));
+            let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{short}"));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
         }

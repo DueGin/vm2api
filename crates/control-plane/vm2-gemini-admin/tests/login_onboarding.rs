@@ -1394,6 +1394,48 @@ async fn crag_seat_unavailable_fails_init_without_touching_credential() {
 }
 
 #[tokio::test]
+async fn open_agy_onboarding_completes_without_subscription_seat() {
+    struct RejectSeat;
+    #[async_trait]
+    impl vm2_gemini_admin::collab::GeminiSubscriptionApi for RejectSeat {
+        async fn ensure_environment_seat(&self, _env_id: &str, _env: &Value) -> bool {
+            panic!("open_agy onboarding must not request a commercial seat");
+        }
+        async fn release_environment(
+            &self,
+            _env_id: &str,
+            _ignore_missing: bool,
+            _defer_on_failure: bool,
+        ) -> Result<Value, PanelError> {
+            panic!("open_agy onboarding must not release a commercial seat");
+        }
+    }
+    let mut env = base_env("authorized");
+    env["payload_mode"] = json!("open_agy");
+    env["kernel_backend"] = json!("open_agy");
+    let host = FakeHost::new(env);
+    host.outcomes.lock().extend([
+        ("init".to_owned(), Ok(json!({"email":"open@example.test"}))),
+        ("probe_models".to_owned(), Ok(json!({"models_count":1,"models_sample":["gemini-3-flash"]}))),
+        ("smoke_chat".to_owned(), Ok(json!({"model":"gemini-3-flash","reply_preview":"OK","latency_ms":10}))),
+    ]);
+    let sched = Arc::new(Sched::default());
+    let mut deps = GeminiPanelDeps::new(host.clone(), Arc::new(NoMaint));
+    deps.loopback_post = Some(host.clone());
+    deps.loopback = Some(LoopbackTarget { base_url:"http://localhost".into(), api_key:"test".into() });
+    deps.test_chat_models = Some(Arc::new(Models));
+    deps.proxy_pool = Some(Arc::new(Pool));
+    deps.subscription = Some(Arc::new(RejectSeat));
+    deps.scheduler = sched.clone();
+    let p = Arc::new(GeminiPanel::new(deps));
+    login_completes(&p, &host).await;
+    wait_until(|| host.onboarding()["status"] == json!("completed")).await;
+    assert_eq!(host.ops().iter().filter(|op| op.as_str() == "onboarding-step").count(), 3);
+    assert!(host.payload_of("onboarding-step")[0]["seat"].is_null());
+    assert_eq!(sched.cleared.lock().as_slice(), [ENV.to_owned()]);
+}
+
+#[tokio::test]
 async fn legacy_authorized_environment_waits_for_model_test() {
     let mut env = base_env("authorized");
     env["models"] = json!(["gemini-3-flash"]);

@@ -44,6 +44,8 @@ const PAYLOAD_STATES: &[&str] = &[
     "invalid",
 ];
 const PAYLOAD_ISSUES: &[&str] = &[
+    "gemini_agy_missing",
+    "gemini_open_agy_kernel_missing",
     "gemini_public_key_missing",
     "gemini_payload_source_missing",
     "gemini_payload_incomplete",
@@ -733,8 +735,11 @@ impl GeminiPanel {
             "payload_state".into(),
             pick("payload_state", PAYLOAD_STATES).unwrap_or_else(|| Value::from("unknown")),
         );
-        if raw_view.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription") {
-            inv.insert("payload_mode".into(), Value::from("crag_subscription"));
+        if let Some(mode @ ("crag_subscription" | "open_agy")) = raw_view.get("payload_mode").and_then(Value::as_str) {
+            inv.insert("payload_mode".into(), Value::from(mode));
+            if mode == "open_agy" {
+                inv.insert("kernel_backend".into(), Value::from("open_agy"));
+            }
         }
         inv.insert(
             "payload_issue".into(),
@@ -1492,6 +1497,38 @@ mod tests {
             assert_eq!(row.get("proxy_id"), Some(&Value::Null));
             assert_eq!(row["proxy_ready"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn inventory_projects_open_agy_backend_without_subscription_projection() {
+        struct OpenHost;
+        #[async_trait]
+        impl crate::host_api::HostApi for OpenHost {
+            async fn call(&self, op: &str, _payload: Value) -> Result<Value, PanelError> {
+                assert_eq!(op, "list");
+                Ok(json!({
+                    "payload_mode": "open_agy",
+                    "kernel_backend": "open_agy",
+                    "payload_state": "installed",
+                    "release_activated": true,
+                    "environments": [{
+                        "id": env_id(1), "name": "open", "proxy_id": "px-1",
+                        "auth_state": "authorized", "auth_method": "oauth",
+                        "models_discovered": true,
+                        "account": { "email": "open@example.com" }
+                    }]
+                }))
+            }
+        }
+        let mut deps = GeminiPanelDeps::new(Arc::new(OpenHost), Arc::new(NoMaint));
+        deps.proxy_pool = Some(Arc::new(Pool::default()));
+        let panel = Arc::new(GeminiPanel::new(deps));
+        let answer = panel.inventory(&PanelRequest::new("GET", PANEL_PATH)).await.unwrap();
+        let data = &answer.body.unwrap()["data"];
+        assert_eq!(data["payload_mode"], "open_agy");
+        assert_eq!(data["kernel_backend"], "open_agy");
+        assert_eq!(data["payload_state"], "installed");
+        assert!(data.get("crag_subscription").is_none());
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ import sys
 import termios
 import threading
 import time
+import uuid
 import zlib
 from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
@@ -42,6 +44,7 @@ if (script_dir := str(Path(__file__).resolve().parent)) not in sys.path:
 
 from gemini_agy_patch import (
     AGY_DEFAULT_VERSION,
+    AGY_SUPPORTED,
     AGY_UNPATCHED_SHA256,
     classify_agy,
     file_sha256 as agy_file_sha256,
@@ -167,6 +170,20 @@ CLI_SETTINGS = {
     "toolPermission": "strict",
     "useG1Credits": False,
     "verbosity": "high",
+}
+# Mirrors STRICT_SETTINGS_JSON in crates/agy-kernel/src/acp.rs: built-in side-effect tools
+# are denied outright; client tools are approved per call by the kernel.
+OPEN_AGY_CLI_SETTINGS = {
+    **CLI_SETTINGS,
+    "permissions": {
+        "deny": [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            "read_url(*)",
+            "execute_url(*)",
+        ],
+    },
 }
 NATIVE_CLI_SETTINGS = {
     "allowNonWorkspaceAccess": True,
@@ -1293,6 +1310,65 @@ def env_installation_id(env):
     if not isinstance(dev, dict):
         return None
     return _valid_installation_id(dev.get("installation_id"))
+
+
+def derive_open_agy_fingerprint(seed, env_id):
+    if not isinstance(seed, bytes) or len(seed) != 32:
+        raise ValueError("invalid open_agy slot seed")
+    prefix = b"vm2api:open-agy:"
+    installation = bytearray(
+        hmac.new(
+            seed,
+            prefix + b"installation-id:v1:" + env_id.encode(),
+            hashlib.sha256,
+        ).digest()[:16]
+    )
+    installation[6] = (installation[6] & 0x0F) | 0x40
+    installation[8] = (installation[8] & 0x3F) | 0x80
+    raw = bytes(installation)
+    installation_id = str(uuid.UUID(bytes=raw))
+    machine_id = hmac.new(
+        seed, prefix + b"machine-id:v1:" + env_id.encode(), hashlib.sha256
+    ).hexdigest()[:32]
+    names = ("ws-cedar", "dev-river", "node-meadow", "ws-summit", "dev-harbor", "node-forest")
+    name_digest = hmac.new(
+        seed, prefix + b"hostname:v1:" + env_id.encode(), hashlib.sha256
+    ).digest()
+    name_base = names[int.from_bytes(name_digest[:4], "big") % len(names)]
+    hostname = f"{name_base}-{name_digest[4:7].hex()}"
+    session_salt = hmac.new(
+        seed, prefix + b"session-salt:v1:" + env_id.encode(), hashlib.sha256
+    ).hexdigest()
+    return {
+        "installation_id": installation_id,
+        "machine_id": machine_id,
+        "hostname": hostname,
+        "session_salt": session_salt,
+    }
+
+
+def _verified_open_agy_binary(path):
+    try:
+        target = Path(path)
+        if not target.is_absolute():
+            return None
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_mode & 0o022
+            or not info.st_mode & 0o111
+            or (os.geteuid() == 0 and info.st_uid != 0)
+        ):
+            os.close(fd)
+            return None
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def env_effective_hostname(env):
@@ -4245,7 +4321,12 @@ class Agy:
         system_dir = computer_dir / "system"
         has_computer_system = system_dir.is_dir() and not system_dir.is_symlink()
         hostname = env_effective_hostname(self.environment)
-        if has_computer_system:
+        if getattr(self.host, "kernel_backend", "craggemini") == "open_agy":
+            self.open_agy_identity = self.host.open_agy_fingerprint(
+                self.environment, home, self.uid
+            )
+            hostname = self.open_agy_identity["hostname"]
+        if has_computer_system and getattr(self.host, "kernel_backend", "craggemini") != "open_agy":
             hn_file = system_dir / "etc" / "hostname"
             try:
                 if hn_file.is_file() and not hn_file.is_symlink():
@@ -4254,10 +4335,17 @@ class Agy:
                         hostname = disk_hn
             except OSError:
                 pass
+        open_agy = getattr(self.host, "kernel_backend", "craggemini") == "open_agy"
+        # open_agy keeps passwd/group/USER/LOGNAME on one neutral name (M5), matching
+        # crates/agy-kernel/src/isolation.rs `build_child_env`.
+        account_name = "user" if open_agy else "agy"
+        account_gecos = "" if open_agy else "Antigravity"
         files = {
             "resolv.conf": "nameserver 1.1.1.1\noptions timeout:2 attempts:2\n",
-            "passwd": f"agy:x:{self.uid}:{self.uid}:Antigravity:/home/agy:/bin/sh\n",
-            "group": f"agy:x:{self.uid}:\n",
+            "passwd": (
+                f"{account_name}:x:{self.uid}:{self.uid}:{account_gecos}:/home/agy:/bin/sh\n"
+            ),
+            "group": f"{account_name}:x:{self.uid}:\n",
             "nsswitch.conf": "passwd: files\ngroup: files\nhosts: files dns\n",
             "hosts": f"127.0.0.1 localhost {hostname}\n::1 localhost\n",
             "hostname": f"{hostname}\n",
@@ -4275,7 +4363,16 @@ class Agy:
         # Also mount regular-file/directory anchors for /var/lib/dbus/machine-id,
         # /etc/timezone, /etc/localtime, /sys/class/dmi/id, /etc/kin-dmi, and
         # /etc/kin-hardware so inner craggemini bwrap identity mounts never skip.
-        machine_id = self.host.ensure_env_machine_id(self.environment)
+        if getattr(self.host, "kernel_backend", "craggemini") == "open_agy":
+            machine_id = self.directory / "open-agy-machine-id"
+            _atomic_write_bytes(
+                machine_id,
+                (self.open_agy_identity["machine_id"] + "\n").encode("ascii"),
+                mode=0o644,
+                anchor_dir=self.directory,
+            )
+        else:
+            machine_id = self.host.ensure_env_machine_id(self.environment)
         identity += [
             "--ro-bind",
             str(machine_id),
@@ -4584,7 +4681,11 @@ class Agy:
             *_sandbox_ca_cert_mounts(),
             *identity,
             "--ro-bind",
-            str(self.host.payload / "agy"),
+            str(
+                self.host.agy_bin
+                if getattr(self.host, "kernel_backend", "craggemini") == "open_agy"
+                else self.host.payload / "agy"
+            ),
             "/opt/agy",
             "--bind",
             str(home),
@@ -4604,10 +4705,10 @@ class Agy:
             "/home/agy",
             "--setenv",
             "USER",
-            "agy",
+            account_name,
             "--setenv",
             "LOGNAME",
-            "agy",
+            account_name,
             "--setenv",
             "SHELL",
             "/bin/sh",
@@ -4634,6 +4735,11 @@ class Agy:
             "AGY_CLI_DISABLE_AUTO_UPDATE",
             "true",
         ]
+        if getattr(self.host, "kernel_backend", "craggemini") == "open_agy":
+            sandbox.extend([
+                "--setenv", "SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22",
+                "--unsetenv", "DBUS_SESSION_BUS_ADDRESS",
+            ])
         try:
             self.launch_cli(self.launch_args(self.uid) + sandbox, size)
         except Failure as err:
@@ -4813,9 +4919,12 @@ class Agy:
                     "group",
                     "nsswitch.conf",
                     "hosts",
+                    "open-agy-machine-id",
                 ):
                     (self.directory / name).unlink(missing_ok=True)
                 shutil.rmtree(self.directory / "work")
+                # open_agy FIFO / launcher-exit spool; only NativeAgy.launch_cli creates it.
+                shutil.rmtree(self.directory / "rt", ignore_errors=True)
             else:
                 shutil.rmtree(self.directory)
             self.owns_directory = False
@@ -4912,6 +5021,7 @@ class Headless(Agy):
         self.token_bytes = None
 
     def launch_cli(self, argv, size):
+        self._sandbox_argv = list(argv)
         spawn = getattr(self.host, "spawn", lambda fn: fn())
         self.invocation = spawn(
             lambda: invocation_module().Invocation(
@@ -5038,6 +5148,70 @@ def _normalize_usage_quota_groups(parsed):
     return out
 
 
+def _parse_open_agy_usage_json(stdout_text, stderr_text):
+    try:
+        payload = json.loads(stdout_text)
+    except (TypeError, ValueError, RecursionError):
+        return invocation_module().parse_usage_json(stdout_text, stderr_text)
+    if not isinstance(payload, dict):
+        return invocation_module().parse_usage_json(stdout_text, stderr_text)
+    command = payload.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    if payload.get("status") != "SUCCESS" or not isinstance(data, dict):
+        return invocation_module().parse_usage_json(stdout_text, stderr_text)
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        return invocation_module().parse_usage_json(stdout_text, stderr_text)
+    normalized_groups = []
+    flat = []
+    for group in groups[:12]:
+        if not isinstance(group, dict):
+            continue
+        name = str(group.get("name") or "Gemini")[:128]
+        buckets = []
+        for bucket in group.get("buckets", [])[:8] if isinstance(group.get("buckets"), list) else []:
+            if not isinstance(bucket, dict):
+                continue
+            remaining = bucket.get("remaining_fraction")
+            if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not math.isfinite(float(remaining)):
+                continue
+            bucket_id = str(bucket.get("id") or "").strip()
+            raw_win = str(bucket.get("window") or bucket.get("period") or "").strip().lower()
+            if raw_win in ("5h", "hour", "hourly"):
+                norm_window = "5h"
+            elif raw_win in ("weekly", "week"):
+                norm_window = "weekly"
+            elif raw_win in ("daily", "day"):
+                norm_window = "daily"
+            elif bucket_id.endswith("-5h"):
+                norm_window = "5h"
+            elif bucket_id.endswith("-weekly"):
+                norm_window = "weekly"
+            else:
+                continue
+            entry = {
+                "id": bucket_id or bucket.get("id"),
+                "name": bucket.get("name"),
+                "group": name,
+                "window": norm_window,
+                "remaining_fraction": max(0.0, min(1.0, float(remaining))),
+                "reset_at": bucket.get("reset_time"),
+                "description": bucket.get("description"),
+            }
+            buckets.append(entry)
+            flat.append(entry)
+        normalized_groups.append({"name": name, "description": group.get("description"), "buckets": buckets})
+    if not flat:
+        return {
+            "ok": False,
+            "error": {
+                "code": "gemini_inference_invalid_output",
+                "message": "The Gemini usage JSON contained no quota buckets.",
+            },
+        }
+    return {"ok": True, "quota_groups": flat, "groups": normalized_groups}
+
+
 class UsageProbeHeadless(Headless):
     """Isolated bwrap + netns/kin-egress execution for `agy -p /usage --output-format json`.
 
@@ -5045,7 +5219,21 @@ class UsageProbeHeadless(Headless):
     """
 
     def __init__(self, host, environment, proxy_url, auth, args=None, *, egress_options=None):
-        usage_args = tuple(args) if args is not None else invocation_module().USAGE_ARGS
+        self._usage_json_command = False
+        if args is not None:
+            usage_args = tuple(args)
+        elif getattr(host, "kernel_backend", "craggemini") == "open_agy":
+            version = agy_build(getattr(host, "agy_bin", None))[0]
+            version_tuple = parse_semver_tuple(version)
+            usage_version = parse_semver_tuple("1.5.22")
+            if version_tuple is not None and usage_version is not None and version_tuple >= usage_version:
+                usage_args = ("usage", "--json")
+                self._usage_json_command = True
+            else:
+                usage_args = invocation_module().USAGE_ARGS
+        else:
+            usage_args = invocation_module().USAGE_ARGS
+        self._usage_fallback_used = False
         self._proc = None
         self._group_stopped = False
         self._stdout_buf = bytearray()
@@ -5063,6 +5251,7 @@ class UsageProbeHeadless(Headless):
         )
 
     def launch_cli(self, argv, size):
+        self._sandbox_argv = list(argv)
         spawn = getattr(self.host, "spawn", lambda fn: fn())
         try:
             proc = spawn(
@@ -5214,7 +5403,30 @@ class UsageProbeHeadless(Headless):
         if returncode is not None and stdout_done and stderr_done:
             stdout_text = bytes(self._stdout_buf).decode("utf-8", errors="replace")
             stderr_text = bytes(self._stderr_buf).decode("utf-8", errors="replace")
+            usage_json_command = getattr(self, "_usage_json_command", False)
+            unknown_usage_command = bool(
+                re.search(
+                    r"unknown (?:sub)?command|unrecognized command|unknown flag",
+                    stderr_text + "\n" + stdout_text,
+                    re.I,
+                )
+            )
+            if usage_json_command and not self._usage_fallback_used and unknown_usage_command:
+                self._usage_fallback_used = True
+                self._usage_json_command = False
+                self._kill_proc()
+                self._group_stopped = False
+                self.args = tuple(invocation_module().USAGE_ARGS)
+                self._stdout_buf.clear()
+                self._stderr_buf.clear()
+                self._stderr_line_buf.clear()
+                self._snapshot = None
+                self.launch_cli(list(self._sandbox_argv), (180, 40))
+                if self._proc is not None:
+                    return {"state": "running"}
             parsed = invocation_module().parse_usage_json(stdout_text, stderr_text)
+            if usage_json_command:
+                parsed = _parse_open_agy_usage_json(stdout_text, stderr_text)
             self._kill_proc()
             if parsed.get("ok") is True:
                 self._snapshot = {"state": "completed", "parsed": parsed}
@@ -5668,6 +5880,7 @@ class NativeAgy(Agy):
         # resident min_warm_slots + live /model switching.
         self.pool_mode = prompt is None
         self.native_dir = None
+        self.native_exit_dir = None
         self._owns_native_dir = False
         self.native_token = None
         self.native_tui = None
@@ -5687,7 +5900,13 @@ class NativeAgy(Agy):
             self.uid, self.directory / "native", short_name
         )
         self.native_token = secrets.token_hex(32)
-        license_dir = self.host.ensure_env_license_dir(self.environment)
+        open_agy = getattr(self.host, "kernel_backend", "craggemini") == "open_agy"
+        if open_agy and os.geteuid() == 0:
+            # The slot UID never needs this directory. Keep it root-only until
+            # Host._expose_direct_socket() publishes a ready kernel to the gateway group.
+            os.chown(self.native_dir, 0, 0)
+            os.chmod(self.native_dir, 0o700)
+        license_dir = None if open_agy else self.host.ensure_env_license_dir(self.environment)
         native_module_impl = native_module()
         agy_args = [
             "--dangerously-skip-permissions",
@@ -5733,7 +5952,87 @@ class NativeAgy(Agy):
             "license_dir": "/run/kin/crag-license",
             "host_license_dir": "/run/kin/crag-host",
         }
-        if self.pool_mode:
+        if open_agy:
+            kernel_cfg.pop("license_dir", None)
+            kernel_cfg.pop("host_license_dir", None)
+            fingerprint = getattr(self, "open_agy_identity", None) or self.host.open_agy_fingerprint(
+                self.environment,
+                (self.profile or self.directory) / "home",
+                self.uid,
+            )
+            account = self.environment.get("account") if isinstance(self.environment.get("account"), dict) else {}
+            computer_dir = self.host.directory / self.environment["id"] / "computer"
+            pol = normalize_runtime_policy(getattr(self.host, "runtime_policy", None))
+            # Never pass --dangerously-skip-permissions (or non-ACP flags like --settings/--model)
+            # in open_agy mode; enforce real `agy acp --sandbox` + strict settings.json deny rules.
+            open_agy_agy_args = ["--sandbox"]
+            open_agy_home = (self.profile or self.directory) / "home"
+            open_agy_settings_dir = open_agy_home / ".gemini" / "antigravity-cli"
+            if open_agy_settings_dir.is_dir() and not open_agy_settings_dir.is_symlink():
+                # The profile home is writable by the slot UID: never write or chown it by
+                # path as root, or a swapped symlink would redirect the chown.
+                try:
+                    _atomic_write_bytes(
+                        open_agy_settings_dir / "settings.json",
+                        json.dumps(OPEN_AGY_CLI_SETTINGS).encode("utf-8"),
+                        mode=0o600,
+                        uid=self.uid,
+                        anchor_dir=open_agy_home.parent,
+                        dir_mode=0o700,
+                    )
+                except OSError:
+                    raise Failure(503, "gemini_native_worker_unavailable") from None
+            session_salt = fingerprint.get("session_salt")
+            if not session_salt and fingerprint.get("slot_seed"):
+                session_salt = hmac.new(
+                    bytes.fromhex(fingerprint["slot_seed"]),
+                    b"vm2api:open-agy:session-salt:v1:" + self.environment["id"].encode(),
+                    hashlib.sha256,
+                ).hexdigest()
+            acc_cfg = {
+                "account_id": self.environment["id"],
+                "env_id": self.environment["id"],
+                "agy_home": "/home/agy",
+                "gemini_dir": "/home/agy/.gemini",
+                "app_data_dir": "antigravity-cli",
+                "work_dir": "/work",
+                "run_dir": "/tmp/rt/acc",
+                "proxy_id": self.environment["proxy_id"],
+                "proxy_sha256": hashlib.sha256(self.proxy_url.encode()).hexdigest(),
+                "netns_transparent_egress": True,
+                "oauth_proxy_required": True,
+                "max_concurrency": self.max_concurrency,
+                "min_warm_slots": min(self.max_concurrency, pol["min_warm_slots"]),
+                "session_idle_ttl_secs": pol["session_idle_ttl_secs"],
+                "model": self.model,
+                "expected_email": account.get("email") or account.get("principal_email"),
+                "session_salt": session_salt,
+                "installation_id": fingerprint["installation_id"],
+                "machine_id": fingerprint["machine_id"],
+                "hostname": fingerprint["hostname"],
+                "timezone": env_effective_timezone(self.environment) or "UTC",
+                "locale": env_effective_locale(self.environment) or "C.UTF-8",
+                "enable_telemetry": env_effective_telemetry(self.environment),
+                "include_default_customizations": False,
+                "agy_args": open_agy_agy_args,
+                "enabled": True,
+                **extract_account_rules_fields(self.environment, pol),
+                **extract_account_identity_env_fields(
+                    self.environment,
+                    computer_profile_path=("/etc/kin-computer/computer-profile.json" if (computer_dir / "computer-profile.json").is_file() else None),
+                    computer_system_dir=("/etc/kin-computer/system" if (computer_dir / "system").is_dir() else None),
+                ),
+            }
+            kernel_cfg.update({
+                "kernel_backend": "open_agy",
+                "run_dir": "/tmp/rt",
+                "socket_path": "/tmp/rt/kernel.sock",
+                "agy_bin": "/opt/agy",
+                "agy_sha256": self.host.open_agy_agy_sha256,
+                "verify_agy_sha256": True,
+                "accounts": [acc_cfg],
+            })
+        elif self.pool_mode:
             # Inside vm2agy<slot>, kin-egress enforces kernel-level fail-closed SOCKS5 routing
             # under a separate UID; pass only the proxy_sha256 digest (never raw credentials).
             computer_dir = self.host.directory / self.environment["id"] / "computer"
@@ -5782,18 +6081,51 @@ class NativeAgy(Agy):
                 }
             )
         config = self.native_dir / "kernel.json"
-        strip_unsupported_kernel_policy(
-            kernel_cfg,
-            getattr(self.host, "payload_version", None),
-            capabilities=caps,
-        )
+        if not open_agy:
+            strip_unsupported_kernel_policy(
+                kernel_cfg,
+                getattr(self.host, "payload_version", None),
+                capabilities=caps,
+            )
         private_json(config, kernel_cfg)
-        os.chown(config, self.uid, self.uid)
-        self.native_diagnostic = native_module_impl.EligibilityDiagnostic(
-            self.native_dir, self.uid
+        open_agy_listen_sock = None
+        rt_dir = None
+        if open_agy:
+            # R1 isolation: root pre-binds kernel.sock and keeps native_dir (kernel.json +
+            # kernel.sock) out of the bwrap mount namespace. The sandbox receives only the
+            # listening FD, a one-shot config pipe, and the scratch directory below.
+            # bwrap itself runs as self.uid, so the bind source must sit under
+            # self.directory (0711) rather than under the root-only native_dir.
+            rt_dir = self.directory / "rt"
+            acc_run = rt_dir / "acc"
+            rt_dir.mkdir(mode=0o700)
+            acc_run.mkdir(mode=0o700)
+            os.chown(acc_run, self.uid, self.uid)
+            os.chown(rt_dir, self.uid, self.uid)
+            self.native_exit_dir = rt_dir
+            host_sock_path = self.native_dir / "kernel.sock"
+            open_agy_listen_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                # Leave the FD non-inheritable here: Popen(pass_fds=...) enables it only in
+                # its own child, so a concurrent pty.fork() cannot leak it to another slot.
+                open_agy_listen_sock.bind(str(host_sock_path))
+                open_agy_listen_sock.listen(128)
+                if os.geteuid() == 0:
+                    gw_gid = getattr(self.host, "gateway_gid", None)
+                    os.chown(config, 0, 0 if gw_gid is None else gw_gid)
+                    os.chmod(config, 0o600 if gw_gid is None else 0o640)
+                    os.chown(host_sock_path, 0, 0 if gw_gid is None else gw_gid)
+                os.chmod(host_sock_path, 0o660)
+            except OSError:
+                open_agy_listen_sock.close()
+                raise Failure(503, "gemini_native_worker_unavailable") from None
+        else:
+            os.chown(config, self.uid, self.uid)
+        self.native_diagnostic = (
+            None if open_agy else native_module_impl.EligibilityDiagnostic(self.native_dir, self.uid)
         )
 
-        crag_mounts = [
+        crag_mounts = [] if open_agy else [
             "--dir",
             "/run",
             "--dir",
@@ -5804,7 +6136,7 @@ class NativeAgy(Agy):
             str(license_dir),
             "/run/kin/crag-license",
         ]
-        if self.host.crag_host_dir is not None and self.host.crag_host_dir.is_dir():
+        if not open_agy and self.host.crag_host_dir is not None and self.host.crag_host_dir.is_dir():
             crag_mounts.extend(
                 [
                     "--dir",
@@ -5828,23 +6160,39 @@ class NativeAgy(Agy):
                     "/opt/crag-license-public.pem",
                 ]
             )
-        self._pg_relay = _attach_pg_passthrough(
-            self.host,
-            self.uid,
-            self.native_dir,
-            crag_mounts,
+        self._pg_relay = None if open_agy else _attach_pg_passthrough(
+            self.host, self.uid, self.native_dir, crag_mounts,
             scope_id=f"env:{self.environment['id']}",
         )
 
-        argv.extend(
-            [
+        if open_agy:
+            listen_fd = open_agy_listen_sock.fileno()
+            argv.extend([
                 *crag_mounts,
-                "--ro-bind",
-                str(self.host.payload / "craggemini"),
-                "/opt/craggemini",
-                "--ro-bind",
-                str(self.host.payload / "libagy_bridge.so"),
-                "/opt/libagy_bridge.so",
+                "--ro-bind-try", "/usr/lib/os-release", "/etc/os-release",
+                "--ro-bind", str(self.host.open_agy_bin), "/opt/kin-agy-kernel",
+                # /opt/agy is already bound read-only by Agy.start().
+                # Mount ONLY the unprivileged FIFO/exit subdir; neither kernel.json nor
+                # kernel.sock is mounted inside bwrap at all (eliminating R1 socket/config access).
+                "--dir", "/tmp/rt",
+                "--bind", str(rt_dir), "/tmp/rt",
+                "--setenv", "SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22",
+                "--unsetenv", "DBUS_SESSION_BUS_ADDRESS",
+                "--ro-bind", str(NATIVE_MODULE), "/opt/gemini_host_native.py",
+                "--", "/usr/bin/python3", "-I", "/opt/gemini_host_native.py",
+                "--launch-native", "--backend", "open_agy", "--config-stdin",
+                "--directory", "/tmp/rt", "--listen-fd", str(listen_fd),
+            ])
+        else:
+            argv.extend(
+                [
+                    *crag_mounts,
+                    "--ro-bind",
+                    str(self.host.payload / "craggemini"),
+                    "/opt/craggemini",
+                    "--ro-bind",
+                    str(self.host.payload / "libagy_bridge.so"),
+                    "/opt/libagy_bridge.so",
                 "--dir",
                 "/tmp/craggemini",
                 "--bind",
@@ -5863,28 +6211,51 @@ class NativeAgy(Agy):
                 "--launch-native",
                 "/opt/agy",
                 *agy_args,
-            ]
-        )
+                ]
+            )
         self.native_exit_reader = native_module_impl.read_launcher_exit_detail
         spawn = getattr(self.host, "spawn", lambda fn: fn())
         try:
-            if self.pool_mode:
+            if self.pool_mode or open_agy:
                 # Multi-process CRAGGemini pool allocates per-slot PTYs and pidfd execution guards
-                # inside the sandbox, so no host Linux virtual console is needed.
+                # inside the sandbox, so no host Linux virtual console is needed. open_agy drives
+                # `agy acp` over stdio and is headless for one-shot prompts as well.
+                cfg_bytes = (
+                    json.dumps(kernel_cfg, separators=(",", ":")).encode("utf-8")
+                    if open_agy
+                    else None
+                )
+                popen_pass_fds = (
+                    (open_agy_listen_sock.fileno(),)
+                    if open_agy_listen_sock is not None
+                    else ()
+                )
                 try:
                     self.native_tui = spawn(
                         lambda: subprocess.Popen(
                             argv,
                             env=SYSTEM_ENV,
-                            stdin=subprocess.DEVNULL,
+                            stdin=subprocess.PIPE if open_agy else subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
+                            pass_fds=popen_pass_fds,
                             start_new_session=True,
                         )
                     )
+                    if open_agy and getattr(self.native_tui, "stdin", None) is not None:
+                        try:
+                            self.native_tui.stdin.write(cfg_bytes)
+                            self.native_tui.stdin.flush()
+                        finally:
+                            self.native_tui.stdin.close()
                 except OSError:
                     raise Failure(503, "gemini_native_worker_unavailable") from None
+                finally:
+                    if open_agy_listen_sock is not None:
+                        open_agy_listen_sock.close()
                 self.pid = self.native_tui.pid
+                if not self.pool_mode and self.prompt is not None:
+                    self._start_native_invocation(native_module_impl)
                 return
             try:
                 lock, vt = native_module_impl.query_free_vt(
@@ -5934,28 +6305,37 @@ class NativeAgy(Agy):
                 os.close(lock)
             self.pid = self.native_tui_pid
             if self.prompt is not None:
-                try:
-                    self.native_invocation = native_module_impl.NativeInvocation(
-                        {
-                            "socket": str(self.native_dir / "kernel.sock"),
-                            "token": self.native_token,
-                            "model": self.model,
-                            "request_id": self.attempt,
-                            "prompt": self.prompt,
-                            "startup_timeout": 45,
-                            "launcher_uid": self.uid,
-                        },
-                        secrets=self.credentials,
-                    )
-                except native_module_impl.NativeFailure as error:
-                    raise Failure(503, error.code) from None
-                self.prompt = None
-                self.credentials = ()
+                self._start_native_invocation(native_module_impl)
         except BaseException:
+            if open_agy_listen_sock is not None:
+                open_agy_listen_sock.close()
             if getattr(self, "_pg_relay", None) is not None:
                 self._pg_relay.close()
                 self._pg_relay = None
             raise
+
+    def _start_native_invocation(self, native_module_impl):
+        request = {
+            "socket": str(self.native_dir / "kernel.sock"),
+            "token": self.native_token,
+            "model": self.model,
+            "request_id": self.attempt,
+            "prompt": self.prompt,
+            "startup_timeout": 45,
+            "launcher_uid": self.uid,
+        }
+        exit_dir = getattr(self, "native_exit_dir", None)
+        if exit_dir is not None:
+            # open_agy records launcher-exit in the sandbox scratch dir, not beside the socket.
+            request["launcher_exit_dir"] = str(exit_dir)
+        try:
+            self.native_invocation = native_module_impl.NativeInvocation(
+                request, secrets=self.credentials
+            )
+        except native_module_impl.NativeFailure as error:
+            raise Failure(503, error.code) from None
+        self.prompt = None
+        self.credentials = ()
 
     def poll(self):
         if self.egress.poll() is not None:
@@ -6002,12 +6382,13 @@ class NativeAgy(Agy):
         return result
 
     def read_exit_detail(self):
-        if self.native_dir is None:
+        exit_dir = getattr(self, "native_exit_dir", None) or self.native_dir
+        if exit_dir is None:
             return None
         reader = getattr(self, "native_exit_reader", None)
         if reader is None:
             reader = native_module().read_launcher_exit_detail
-        outcome = reader(self.native_dir, self.uid)
+        outcome = reader(exit_dir, self.uid)
         if outcome is None:
             return None
         return (
@@ -6015,6 +6396,11 @@ class NativeAgy(Agy):
             if len(outcome) >= 3
             else (outcome[0], outcome[1], None)
         )
+
+    def _wrapper_kind(self):
+        if getattr(self.host, "kernel_backend", "craggemini") == "open_agy":
+            return "open_agy"
+        return "pool" if getattr(self, "pool_mode", False) else "openvt"
 
     def early_exit_code(self):
         outcome = self.read_exit_detail()
@@ -6058,17 +6444,13 @@ class NativeAgy(Agy):
                         )
                     elif wrapper_status is not None:
                         kind = "exit_code" if wrapper_status >= 0 else "signal"
-                        wrapper_kind = (
-                            "pool" if getattr(self, "pool_mode", False) else "openvt"
-                        )
+                        wrapper_kind = self._wrapper_kind()
                         print(
                             f"Gemini native wrapper={wrapper_kind} {kind}={abs(wrapper_status)} child_record=missing",
                             file=sys.stderr,
                         )
                     else:
-                        wrapper_kind = (
-                            "pool" if getattr(self, "pool_mode", False) else "openvt"
-                        )
+                        wrapper_kind = self._wrapper_kind()
                         print(
                             f"Gemini native wrapper={wrapper_kind} status=running_before_cleanup child_record=missing",
                             file=sys.stderr,
@@ -6088,9 +6470,11 @@ class NativeAgy(Agy):
                             self._pg_relay = None
                     finally:
                         try:
-                            if (
+                            # open_agy's kernel.json carries internal_token/session_salt: drop
+                            # it even when it sits in a preserved session directory.
+                            if self.native_dir is not None and (
                                 getattr(self, "_owns_native_dir", False)
-                                and self.native_dir is not None
+                                or getattr(self.host, "kernel_backend", "craggemini") == "open_agy"
                             ):
                                 shutil.rmtree(self.native_dir, ignore_errors=True)
                                 self._owns_native_dir = False
@@ -7683,6 +8067,8 @@ class Terminal(Agy):
 
 
 class Host:
+    kernel_backend = "craggemini"
+
     def __init__(self, args):
         self.directory = args.state
         self.payload = args.payload
@@ -7697,6 +8083,24 @@ class Host:
         self.payload_version = None
         self.payload_state = "not_configured"
         self.payload_mode = "legacy_release"
+        self.kernel_backend = getattr(args, "kernel_backend", os.environ.get("KIN_GEMINI_KERNEL_BACKEND", "craggemini"))
+        if self.kernel_backend not in ("craggemini", "open_agy"):
+            raise RuntimeError("invalid Gemini kernel backend")
+        requested_kernel = getattr(args, "open_agy_bin", None) or os.environ.get("KIN_OPEN_AGY_KERNEL_BIN")
+        if requested_kernel:
+            self.open_agy_bin = Path(requested_kernel)
+        elif (self.payload / "kin-agy-kernel").exists():
+            self.open_agy_bin = self.payload / "kin-agy-kernel"
+        else:
+            self.open_agy_bin = ROOT / "target/release/kin-agy-kernel"
+        self.agy_bin = Path(
+            getattr(args, "agy_bin", None)
+            or os.environ.get("KIN_AGY_BIN")
+            or self.payload / "agy"
+        )
+        self.open_agy_sha256 = None
+        self.open_agy_agy_sha256 = None
+        self._open_agy_fingerprints = {}
         self.payload_issue = None
         self.crag_host_dir = getattr(args, "crag_host_dir", None)
         self.socket_path = getattr(args, "socket", None)
@@ -7864,6 +8268,86 @@ class Host:
     def env_uid(self, env):
         return self.uid_base + (env["slot"] % MAX_NETNS_SLOTS)
 
+    def open_agy_fingerprint(self, env, home, uid):
+        env_id = env["id"]
+        seed_path = self.directory / env_id / "slot.seed"
+        env_dir = seed_path.parent
+        env_dir.mkdir(mode=0o711, exist_ok=True)
+        check_root_owned(env_dir)
+        if env_dir.is_symlink() or env_dir.stat().st_mode & 0o022:
+            raise Failure(503, "gemini_open_agy_kernel_missing")
+        env_dir.chmod(0o711)
+        seed_dir_fd = _open_dir_fd_nofollow(env_dir)
+        fd = None
+        try:
+            try:
+                fd = os.open(
+                    "slot.seed", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=seed_dir_fd
+                )
+            except FileNotFoundError:
+                seed_hex = secrets.token_hex(32)
+                staging = f".slot.seed.{secrets.token_hex(8)}"
+                staging_fd = os.open(
+                    staging,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=seed_dir_fd,
+                )
+                try:
+                    with os.fdopen(staging_fd, "wb") as stream:
+                        stream.write((seed_hex + "\n").encode("ascii"))
+                        stream.flush()
+                        _set_fd_owner_mode(stream.fileno(), mode=0o600, uid=0, gid=0)
+                        os.fsync(stream.fileno())
+                    try:
+                        os.link(
+                            staging,
+                            "slot.seed",
+                            src_dir_fd=seed_dir_fd,
+                            dst_dir_fd=seed_dir_fd,
+                            follow_symlinks=False,
+                        )
+                    except FileExistsError:
+                        pass
+                    os.fsync(seed_dir_fd)
+                finally:
+                    try:
+                        os.unlink(staging, dir_fd=seed_dir_fd)
+                    except FileNotFoundError:
+                        pass
+                fd = os.open(
+                    "slot.seed", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=seed_dir_fd
+                )
+            except OSError:
+                raise Failure(503, "gemini_open_agy_kernel_missing") from None
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink not in (1, 2)
+            ):
+                raise Failure(503, "gemini_open_agy_kernel_missing")
+            seed_bytes = os.read(fd, 128)
+            if os.read(fd, 1):
+                raise Failure(503, "gemini_open_agy_kernel_missing")
+            seed_hex = seed_bytes.decode("ascii").strip()
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(seed_dir_fd)
+        if not re.fullmatch(r"[0-9a-f]{64}", seed_hex):
+            raise Failure(503, "gemini_open_agy_kernel_missing")
+        identity = derive_open_agy_fingerprint(bytes.fromhex(seed_hex), env_id)
+        # Same writer as every other profile path, so installation_id and the
+        # jetski_state.pbtxt installation_uuid can never disagree.
+        _write_agy_installation_ids(
+            home, uid, identity["installation_id"], anchor_dir=Path(home).parent
+        )
+        result = {"slot_seed": seed_hex, **identity}
+        self._open_agy_fingerprints[env_id] = result
+        return result
+
     def _direct_runtime_root(self):
         sock = getattr(self, "socket_path", None)
         if isinstance(sock, Path):
@@ -7918,7 +8402,8 @@ class Host:
             return False
         gateway_gid = getattr(self, "gateway_gid", None)
         if os.geteuid() == 0:
-            expected_uid = getattr(worker, "uid", info.st_uid)
+            is_open_agy = getattr(self, "kernel_backend", "craggemini") == "open_agy"
+            expected_uid = 0 if is_open_agy else getattr(worker, "uid", info.st_uid)
             if info.st_uid != expected_uid:
                 return False
             if gateway_gid is not None:
@@ -7936,6 +8421,30 @@ class Host:
                         or parent_info.st_uid != expected_uid
                     ):
                         return False
+                    if is_open_agy:
+                        # Fix up the contents while the parent is still root-only, then open
+                        # the parent last so the gateway never sees a half-published slot.
+                        config_fd = os.open(
+                            parent / "kernel.json",
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        )
+                        try:
+                            config_info = os.fstat(config_fd)
+                            if (
+                                not stat.S_ISREG(config_info.st_mode)
+                                or config_info.st_uid != 0
+                                or config_info.st_nlink != 1
+                            ):
+                                return False
+                            os.fchown(config_fd, 0, gateway_gid)
+                            os.fchmod(config_fd, 0o640)
+                        finally:
+                            os.close(config_fd)
+                        os.chown(sock, 0, gateway_gid)
+                        os.chmod(sock, 0o660)
+                        os.chown(parent, 0, gateway_gid)
+                        os.chmod(parent, 0o750)
+                        return True
                     os.chown(parent, expected_uid, gateway_gid)
                     os.chmod(parent, 0o710)
                     os.chown(sock, info.st_uid, gateway_gid)
@@ -8111,7 +8620,7 @@ class Host:
         # bound into its device.json and registration.code, while CragDaemonShard runs
         # inside a single shared bwrap rootfs without per-account /etc/machine-id
         # isolation. Always use per-account NativeSession pools under crag_subscription.
-        if getattr(self, "payload_mode", None) == "crag_subscription":
+        if getattr(self, "payload_mode", None) in ("crag_subscription", "open_agy"):
             return False
         # The shard path is new in #1704 and has no pre-0.4.5 shape: its kernel config
         # carries the keys KERNEL_POLICY_FIELDS gates, and stripping them would hand an
@@ -8637,6 +9146,38 @@ class Host:
             raise Failure(503, "gemini_release_invalid") from None
 
     def payload_config(self):
+        if self.kernel_backend == "open_agy":
+            kernel_digest = _verified_open_agy_binary(self.open_agy_bin)
+            agy_digest = _verified_open_agy_binary(self.agy_bin)
+            self.payload_mode = "open_agy"
+            self._payload_mode = "open_agy"
+            if kernel_digest is None:
+                self.payload_state = "not_configured"
+                self.payload_issue = "gemini_open_agy_kernel_missing"
+                raise Failure(503, self.payload_issue)
+            if agy_digest is None:
+                self.payload_state = "not_configured"
+                self.payload_issue = "gemini_agy_missing"
+                raise Failure(503, self.payload_issue)
+            version, _ = agy_build(self.agy_bin)
+            pinned = AGY_SUPPORTED.get(version or "")
+            expected_stock_sha = (
+                pinned.get("unpatched_sha256") or pinned.get("sha256")
+                if pinned is not None
+                else None
+            )
+            if expected_stock_sha and expected_stock_sha != agy_digest:
+                self.payload_state = "invalid"
+                self.payload_issue = "gemini_payload_invalid"
+                raise Failure(503, self.payload_issue)
+            if pinned is None:
+                print(f"WARNING: open_agy uses unpinned official agy version {version or 'unknown'}", file=sys.stderr)
+            self.open_agy_sha256 = kernel_digest
+            self.open_agy_agy_sha256 = agy_digest
+            self.payload_state = "installed"
+            self.payload_issue = None
+            self.set_payload_version(version or "open_agy")
+            return None
         installed = self.payload.exists() or self.payload.is_symlink()
         source = self.payload if installed else self.payload_source
         if source is None or not source.is_dir():
@@ -8714,6 +9255,8 @@ class Host:
         return (source, public_key, digest, identities)
 
     def release_activated(self, verifier):
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            return getattr(self, "payload_state", None) == "installed"
         try:
             return read_release_verifier(self.activation) == verifier
         except (OSError, RuntimeError, ValueError, RecursionError):
@@ -8767,12 +9310,16 @@ class Host:
         return digest, patch_info
 
     def installed_agy_sha256(self):
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            return getattr(self, "open_agy_agy_sha256", None)
         digest, _ = self._inspect_installed_agy()
         if isinstance(digest, str) and len(digest) == 64:
             return digest
         return AGY_SHA256
 
     def installed_agy_version(self):
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            return agy_build(self.agy_bin)[0]
         payload = getattr(self, "payload", None)
         if payload is None:
             return None
@@ -8825,6 +9372,9 @@ class Host:
     def load_payload(
         self, *, materialize=False, verify_again=False, legacy_install=False
     ):
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            self.payload_config()
+            return None
         try:
             self._payload_mode = "legacy_release"
             source, installed, public_key, verifier, digest = self.payload_config()
@@ -8896,6 +9446,7 @@ class Host:
             in (
                 "gemini_payload_source_missing",
                 "gemini_agy_missing",
+                "gemini_open_agy_kernel_missing",
                 "gemini_payload_incomplete",
                 "gemini_public_key_missing",
                 "gemini_payload_not_installed",
@@ -9013,9 +9564,12 @@ class Host:
             return issue
 
     def oauth_runtime_issue(self):
+        required_tools = ("ip", "nft", "setpriv", "curl")
+        if getattr(self, "kernel_backend", "craggemini") != "open_agy":
+            required_tools = (*required_tools, "openvt")
         if any(
             not shutil.which(tool, path=SYSTEM_ENV["PATH"])
-            for tool in ("ip", "nft", "setpriv", "curl", "openvt")
+            for tool in required_tools
         ) or not _bwrap_tool_available():
             return "gemini_oauth_tools_missing"
         try:
@@ -10533,12 +11087,17 @@ class Host:
     }
 
     def _start_usage_probe_run(self, env, proxy_url, auth, *, egress_options=None):
+        args = (
+            None
+            if getattr(self, "kernel_backend", "craggemini") == "open_agy"
+            else invocation_module().USAGE_ARGS
+        )
         return UsageProbeHeadless(
             self,
             env,
             proxy_url,
             auth,
-            invocation_module().USAGE_ARGS,
+            args,
             egress_options=egress_options,
         )
 
@@ -12615,6 +13174,14 @@ class Host:
             return "missing"
 
     def license_status(self, env, *, use_cache=True, allow_swr=False):
+        if getattr(self, "payload_mode", None) == "open_agy":
+            return {
+                "product": "open_agy",
+                "status": "not_required",
+                "valid": True,
+                "seat_required": False,
+                "vm_id": env["id"],
+            }
         if env.get("auth_method", "oauth") == "api_key":
             return {
                 "product": "craggemini",
@@ -12716,6 +13283,8 @@ class Host:
                 wait_event.set()
 
     def license_release_candidate(self, env):
+        if getattr(self, "payload_mode", None) == "open_agy":
+            return {"permit_sha256": None, "seat_required": False}
         if env.get("auth_method", "oauth") != "oauth":
             return {"permit_sha256": None, "seat_required": False}
         reg_file = self.directory / env["id"] / "crag-license" / "registration.code"
@@ -12801,6 +13370,11 @@ class Host:
             "max_sessions_override": env.get("max_sessions_override", env.get("max_sessions") is not None),
             "active_slots": len(self.active_infers.get(env["id"], {})),
             "capabilities": list(FULL_CAPABILITIES if method == "api_key" else NATIVE_CAPABILITIES),
+            **(
+                {"kernel_backend": "open_agy", "payload_mode": "open_agy"}
+                if getattr(self, "payload_mode", None) == "open_agy"
+                else {}
+            ),
             "kernel_version": self.payload_version,
             "models": list(call_models) if has_call_models else [],
             "models_discovered": has_call_models,
@@ -12834,6 +13408,7 @@ class Host:
             "env": dict(env),
             "method": method,
             "payload_mode": self.payload_mode,
+            "kernel_backend": self.kernel_backend,
             "base": base,
         }
 
@@ -12851,6 +13426,9 @@ class Host:
             else None
         )
         out = dict(snap["base"])
+        if snap.get("kernel_backend") == "open_agy":
+            out["kernel_backend"] = "open_agy"
+            out["payload_mode"] = "open_agy"
         if credential_state is not None:
             out["credential_state"] = credential_state
         if crag_license is not None:
@@ -12876,6 +13454,8 @@ class Host:
         )
 
     def _agy_path(self):
+        if getattr(self, "kernel_backend", "craggemini") == "open_agy":
+            return getattr(self, "agy_bin", None)
         return (self.payload / "agy") if getattr(self, "payload", None) is not None else None
 
     def _heal_env_dir_perms(self, env):
@@ -13448,6 +14028,11 @@ class Host:
         return {
             "direct": True,
             "kind": "shard" if is_shard else "session",
+            **(
+                {"kernel_backend": "open_agy", "payload_mode": "open_agy"}
+                if self.kernel_backend == "open_agy"
+                else {}
+            ),
             "socket_path": worker.socket_path,
             "token": worker.native_token,
             "message_path": (
@@ -14135,6 +14720,7 @@ class Host:
             return {
                 "payload_state": payload_state,
                 "payload_mode": payload_mode,
+                **({"kernel_backend": "open_agy"} if payload_mode == "open_agy" else {}),
                 "payload_issue": payload_issue,
                 "release_activated": payload_state == "installed",
                 "oauth_runtime_issue": oauth_runtime_issue,
@@ -14782,6 +15368,8 @@ class Host:
                 "payload_state": self.payload_state,
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,
+                "release_activated": self.payload_state == "installed",
+                **({"kernel_backend": "open_agy"} if self.payload_mode == "open_agy" else {}),
             }
         if operation == "license-machine-code":
             return self.run_craggemini_license_cli(env, ["--license-machine-code"])
@@ -16198,9 +16786,18 @@ def main():
     parser.add_argument("--default-release-verifier", type=Path)
     parser.add_argument("--release-verifier", type=Path)
     parser.add_argument("--crag-host-dir", type=Path)
+    parser.add_argument("--kernel-backend", choices=("craggemini", "open_agy"), default=os.environ.get("KIN_GEMINI_KERNEL_BACKEND", "craggemini"))
+    parser.add_argument("--open-agy-bin", type=Path, default=Path(os.environ["KIN_OPEN_AGY_KERNEL_BIN"]) if os.environ.get("KIN_OPEN_AGY_KERNEL_BIN") else None)
+    parser.add_argument("--agy-bin", type=Path, default=Path(os.environ["KIN_AGY_BIN"]) if os.environ.get("KIN_AGY_BIN") else None)
     parser.add_argument("--gateway-group", required=True)
     parser.add_argument("--uid-base", type=int, required=True)
     args = parser.parse_args()
+    if args.kernel_backend == "open_agy":
+        if args.open_agy_bin is None:
+            candidate = args.payload / "kin-agy-kernel"
+            args.open_agy_bin = candidate if candidate.exists() else ROOT / "target/release/kin-agy-kernel"
+        if args.agy_bin is None:
+            args.agy_bin = args.payload / "agy"
     if (args.default_public_key is None) != (args.default_release_verifier is None):
         parser.error(
             "--default-public-key and --default-release-verifier must be used together"
@@ -16247,6 +16844,8 @@ def main():
         args.default_release_verifier,
         args.release_verifier,
         args.crag_host_dir,
+        args.open_agy_bin,
+        args.agy_bin,
     ):
         if entry is not None and not entry.is_absolute():
             raise SystemExit("Gemini host paths must be absolute")

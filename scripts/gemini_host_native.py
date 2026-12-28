@@ -95,7 +95,7 @@ LAUNCHER_EXIT_REASONS = frozenset(
     }
 )
 LAUNCHER_EXIT = re.compile(
-    rb"(craggemini|agy) (-?[0-9]{1,3})(?: ([a-z][a-z0-9_]{0,31}))?\n"
+    rb"(craggemini|agy|kin-agy-kernel) (-?[0-9]{1,3})(?: ([a-z][a-z0-9_]{0,31}))?\n"
 )
 ELIGIBILITY_LOG_FILE = "cli-diagnostic"
 ADVISORY_DIAGNOSTIC_CODES = frozenset({"gemini_client_unsupported"})
@@ -977,6 +977,7 @@ _WORKER_BUSY_503_CODES = frozenset(
         "queue_full",
         "input_busy",
         "ring_full",
+        "kernel_busy",  # kin-agy-kernel (open_agy)
     }
 )
 
@@ -984,6 +985,7 @@ _WORKER_UNAVAILABLE_503_CODES = frozenset(
     {
         "acp_worker_draining",
         "native_unavailable",
+        "gemini_native_worker_unavailable",  # kin-agy-kernel (open_agy)
         "kernel_stopping",
         "worker_channel_closed",
         "account_circuit_open",
@@ -2039,11 +2041,13 @@ def run_request(request):
     launcher_uid = request.get("launcher_uid")
     if launcher_uid is not None and (type(launcher_uid) is not int or launcher_uid < 0):
         launcher_uid = None
-    socket_dir = Path(socket_path).parent
+    exit_dir = request.get("launcher_exit_dir")
+    if not isinstance(exit_dir, str) or not os.path.isabs(exit_dir):
+        exit_dir = Path(socket_path).parent
     start_deadline = time.monotonic() + startup_timeout
     while time.monotonic() < start_deadline:
         if launcher_uid is not None:
-            outcome = read_launcher_exit_detail(socket_dir, launcher_uid)
+            outcome = read_launcher_exit_detail(exit_dir, launcher_uid)
             if outcome is not None:
                 raise launcher_exit_failure(outcome)
         status = worker_status(socket_path, token, timeout=0.25)
@@ -2236,6 +2240,15 @@ def _classify_worker_stderr(raw):
     text = raw[:MAX_WORKER_STDERR].decode("utf-8", errors="ignore").lower()
     if (
         "invalid configuration" in text
+        or "invalid kernel config" in text
+        or "cannot read kernel config" in text
+        or "cannot read config from stdin" in text
+        or "agy executable sha-256 mismatch" in text
+        or "unsafe permissions or ownership" in text
+        or "internal_token must contain" in text
+        or "is outside supported bounds" in text
+        or "must be an absolute path" in text
+        or "invalid iana timezone" in text
         or "unknown field" in text
         or (
             "config" in text
@@ -2251,8 +2264,11 @@ def _classify_worker_stderr(raw):
         token in text for token in ("invalid", "expired", "missing", "required", "mismatch")
     ):
         return "license_error"
-    if "address already in use" in text or (
-        "failed to bind" in text and "socket" in text
+    if (
+        "address already in use" in text
+        or "cannot bind kernel socket" in text
+        or "refusing to replace an existing kernel socket" in text
+        or ("failed to bind" in text and "socket" in text)
     ):
         return "bind_failed"
     return None
@@ -2577,10 +2593,119 @@ def consume_pg_worker_env(directory, base_env=None):
     return worker_env, tui_env
 
 
-def _launch_native(argv, *, worker_bin="/opt/craggemini", directory="/tmp/craggemini", startup_timeout=5):
+def _launch_native(argv, *, worker_bin="/opt/craggemini", directory="/tmp/craggemini", startup_timeout=5, backend="craggemini", config_stdin=False, config_bytes=None, listen_fd=None):
     # Both children must use the same PID namespace and procfs: the worker
     # compares SO_PEERCRED with the PID reported by the in-process adapter.
     config_path = directory + "/kernel.json"
+    if backend == "open_agy":
+        worker_env = {
+            key: value for key, value in os.environ.items()
+            if key not in {"DBUS_SESSION_BUS_ADDRESS", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_LLM_GATEWAY_URL", "AGY_ADC_AUTH", "GOOGLE_GENAI_USE_VERTEXAI", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+            and not key.startswith(("ANTHROPIC_", "OPENAI_", "CLAUDE_"))
+        }
+        worker_env["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 22"
+        worker_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+        # Hand our own stdin to the kernel instead of reading it: this wrapper shares the
+        # sandbox UID with `agy` and stays dumpable, so it must never hold internal_token
+        # or session_salt in its memory (R1).
+        inherit_config = config_stdin and config_bytes is None
+        worker_argv = (
+            [worker_bin, "--gateway-worker", "--config-stdin"]
+            if config_stdin
+            else [worker_bin, "--gateway-worker", "--config", config_path]
+        )
+        popen_pass_fds = ()
+        if listen_fd is not None:
+            worker_argv.extend(["--listen-fd", str(listen_fd)])
+            popen_pass_fds = (int(listen_fd),)
+        worker = subprocess.Popen(
+            worker_argv,
+            env=worker_env,
+            stdin=(
+                None
+                if inherit_config
+                else subprocess.PIPE if config_stdin else subprocess.DEVNULL
+            ),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            pass_fds=popen_pass_fds,
+            start_new_session=True,
+        )
+        if listen_fd is not None:
+            try:
+                os.close(int(listen_fd))
+            except OSError:
+                pass
+        if config_stdin and getattr(worker, "stdin", None) is not None:
+            try:
+                if config_bytes:
+                    worker.stdin.write(config_bytes)
+                    worker.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    worker.stdin.close()
+                except OSError:
+                    pass
+        stderr_buf = bytearray()
+        stderr_drain = threading.Thread(
+            target=_drain_stderr,
+            args=(worker.stderr, stderr_buf),
+            name="open-agy-kernel-stderr",
+            daemon=True,
+        )
+        stderr_drain.start()
+        prev_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            def _forward_sigterm(_signum, _frame):
+                try:
+                    worker.terminate()
+                except OSError:
+                    pass
+            prev_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
+        deadline = time.monotonic() + startup_timeout
+        sock_path = f"{directory}/kernel.sock"
+        try:
+            if listen_fd is not None:
+                # Host already pre-bound kernel.sock outside bwrap; wait for worker exit directly.
+                code = worker.wait()
+                stderr_drain.join(timeout=0.5)
+                reason = _classify_worker_stderr(bytes(stderr_buf))
+                _record_launcher_exit(directory, "kin-agy-kernel", code, reason=reason)
+                return code if code >= 0 else 128 - code
+            while worker.poll() is None and time.monotonic() < deadline:
+                try:
+                    socket_ready = stat.S_ISSOCK(os.lstat(sock_path).st_mode)
+                except OSError:
+                    socket_ready = False
+                if socket_ready:
+                    code = worker.wait()
+                    stderr_drain.join(timeout=0.5)
+                    reason = _classify_worker_stderr(bytes(stderr_buf))
+                    _record_launcher_exit(directory, "kin-agy-kernel", code, reason=reason)
+                    return code if code >= 0 else 128 - code
+                time.sleep(0.025)
+            if worker.poll() is not None:
+                stderr_drain.join(timeout=0.5)
+                reason = _classify_worker_stderr(bytes(stderr_buf))
+                _record_launcher_exit(
+                    directory, "kin-agy-kernel", worker.returncode, reason=reason
+                )
+                return worker.returncode if worker.returncode >= 0 else 128 - worker.returncode
+            worker.terminate()
+            try:
+                worker.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                worker.kill()
+                worker.wait()
+            reason = _classify_worker_stderr(bytes(stderr_buf))
+            _record_launcher_exit(directory, "kin-agy-kernel", 1, reason=reason)
+            return 1
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            stderr_drain.join(timeout=0.5)
     pool_mode = _is_pool_mode_config(config_path)
     worker_env, tui_base_env = consume_pg_worker_env(directory, os.environ)
     worker = subprocess.Popen(
@@ -2685,4 +2810,33 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--request-worker"]:
         raise SystemExit(_worker_main())
     if sys.argv[1:2] == ["--launch-native"] and len(sys.argv) > 2:
-        raise SystemExit(_launch_native(sys.argv[2:]))
+        launch_args = sys.argv[2:]
+        backend = "craggemini"
+        config_stdin = False
+        directory = "/tmp/craggemini"
+        listen_fd = None
+        while launch_args:
+            if launch_args[:2] == ["--backend", "open_agy"]:
+                backend = "open_agy"
+                launch_args = launch_args[2:]
+            elif launch_args[:1] == ["--config-stdin"]:
+                config_stdin = True
+                launch_args = launch_args[1:]
+            elif len(launch_args) >= 2 and launch_args[0] == "--directory":
+                directory = launch_args[1]
+                launch_args = launch_args[2:]
+            elif len(launch_args) >= 2 and launch_args[0] == "--listen-fd":
+                listen_fd = int(launch_args[1])
+                launch_args = launch_args[2:]
+            else:
+                break
+        raise SystemExit(
+            _launch_native(
+                launch_args,
+                backend=backend,
+                directory=directory,
+                worker_bin="/opt/kin-agy-kernel" if backend == "open_agy" else "/opt/craggemini",
+                config_stdin=config_stdin,
+                listen_fd=listen_fd,
+            )
+        )

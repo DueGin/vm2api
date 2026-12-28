@@ -1326,6 +1326,10 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     if oauth_imported {
         put(&mut m, "oauth_imported", true);
     }
+    if value.get("kernel_backend").and_then(Value::as_str) == Some("open_agy") {
+        put(&mut m, "kernel_backend", "open_agy");
+        put(&mut m, "payload_mode", "open_agy");
+    }
     m.insert(
         "kernel_version".into(),
         crate::view::text_v(value.get("kernel_version"), 128),

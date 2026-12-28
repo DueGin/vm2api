@@ -319,6 +319,7 @@ def _write_token(profile, token_doc, *, name=None, expected=None):
                 token_name = expected.name
             staging = f".{token_name}.{secrets.token_hex(8)}"
             fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+            staging_replaced = False
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
                     json.dump(token_doc, stream)
@@ -337,10 +338,40 @@ def _write_token(profile, token_doc, *, name=None, expected=None):
                     new_expiry = _token_expiry_ms(token_doc)
                     if disk_expiry is not None and (new_expiry is None or disk_expiry >= new_expiry):
                         raise _RefreshConflict
+                backup = None
+                try:
+                    backup = _private_file(parent, token_name, os.getuid(), 16384)
+                except FileNotFoundError:
+                    pass
                 os.replace(staging, token_name, src_dir_fd=parent, dst_dir_fd=parent)
+                staging_replaced = True
+                try:
+                    persisted = _private_file(parent, token_name, os.getuid(), 16384)
+                    decoded = _nested_token_doc(json.loads(persisted))
+                    if not isinstance(decoded, dict) or _token_access_value(decoded) != _token_access_value(token_doc):
+                        raise ValueError("OAuth token readback mismatch")
+                    if token_doc.get("email") is not None and not isinstance(token_doc.get("email"), str):
+                        raise ValueError("OAuth email is invalid")
+                    expected_email = token_doc.get("email")
+                    if expected_email is not None and decoded.get("email") != expected_email:
+                        raise ValueError("OAuth email readback mismatch")
+                except (OSError, ValueError, RecursionError):
+                    if backup is not None:
+                        rollback = f".{token_name}.{secrets.token_hex(8)}.rollback"
+                        rollback_fd = os.open(rollback, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+                        with os.fdopen(rollback_fd, "wb") as stream:
+                            stream.write(backup)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                        os.replace(rollback, token_name, src_dir_fd=parent, dst_dir_fd=parent)
+                    return False
                 return True
             except BaseException:
-                os.unlink(staging, dir_fd=parent)
+                if not staging_replaced:
+                    try:
+                        os.unlink(staging, dir_fd=parent)
+                    except FileNotFoundError:
+                        pass
                 raise
     except (OSError, ValueError):
         return False

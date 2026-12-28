@@ -757,6 +757,12 @@ impl GeminiCragSubscription {
 
     /// `needsAutoSeatBind(env, { payloadMode })`.
     pub fn needs_auto_seat_bind(env: &Value, payload_mode: Option<&str>) -> bool {
+        if payload_mode == Some("open_agy")
+            || (payload_mode.is_none()
+                && env.get("payload_mode").and_then(Value::as_str) == Some("open_agy"))
+        {
+            return false;
+        }
         if env
             .get("id")
             .and_then(Value::as_str)
@@ -2436,6 +2442,15 @@ impl GeminiCragSubscription {
                 ("seat_required", Value::Bool(false)),
             ]);
         }
+        if payload_mode == Some("open_agy")
+            || (payload_mode.is_none()
+                && environment.get("payload_mode").and_then(Value::as_str) == Some("open_agy"))
+        {
+            return crate::answer::obj([
+                ("ok", Value::Bool(true)),
+                ("seat_required", Value::Bool(false)),
+            ]);
+        }
         let lic = environment.get("crag_license").filter(|l| truthy(l));
         if payload_mode != Some("crag_subscription") && lic.is_none() {
             return crate::answer::obj([
@@ -2490,6 +2505,48 @@ impl GeminiCragSubscription {
             code,
             crate::gemini_host::license_messages::license_message(code).unwrap_or(""),
         )
+    }
+}
+
+#[cfg(test)]
+mod open_agy_tests {
+    use super::GeminiCragSubscription;
+    use serde_json::Value;
+
+    #[test]
+    fn open_agy_does_not_require_a_commercial_seat() {
+        let env = serde_json::json!({
+            "id": "gemini-000000000000000000000001",
+            "auth_method": "oauth",
+            "auth_state": "authorized",
+            "payload_mode": "open_agy",
+        });
+        assert!(!GeminiCragSubscription::needs_auto_seat_bind(&env, Some("open_agy")));
+        let admission = GeminiCragSubscription::check_admission(&env, Some("open_agy"));
+        assert_eq!(admission["ok"], Value::Bool(true));
+        assert_eq!(admission["seat_required"], Value::Bool(false));
+        let inventory_mode = GeminiCragSubscription::check_admission(&env, None);
+        assert_eq!(inventory_mode["ok"], Value::Bool(true));
+        assert_eq!(inventory_mode["seat_required"], Value::Bool(false));
+        let commercial = GeminiCragSubscription::check_admission(
+            &serde_json::json!({"auth_method":"oauth"}),
+            Some("crag_subscription"),
+        );
+        assert_eq!(commercial["ok"], Value::Bool(false));
+        assert_eq!(commercial["status"], Value::from(403));
+        assert_eq!(commercial["code"], Value::from("license_required"));
+        // A forged environment payload_mode="open_agy" must NEVER bypass a commercial host!
+        let spoofed_on_commercial = GeminiCragSubscription::check_admission(
+            &env,
+            Some("crag_subscription"),
+        );
+        assert_eq!(spoofed_on_commercial["ok"], Value::Bool(false));
+        assert_eq!(spoofed_on_commercial["status"], Value::from(403));
+        assert_eq!(spoofed_on_commercial["code"], Value::from("license_required"));
+        assert!(GeminiCragSubscription::needs_auto_seat_bind(
+            &env,
+            Some("crag_subscription"),
+        ));
     }
 }
 

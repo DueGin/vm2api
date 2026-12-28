@@ -263,6 +263,16 @@ pub const HOST_ERRORS: &[(&str, u16, &str)] = &[
         "Gemini 宿主服务响应格式不兼容，请对齐控制面和宿主服务版本",
     ),
     (
+        "gemini_agy_missing",
+        503,
+        "找不到可执行的官方 agy CLI，请检查 open_agy 宿主配置",
+    ),
+    (
+        "gemini_open_agy_kernel_missing",
+        503,
+        "找不到可执行的 kin-agy-kernel，请检查 open_agy 宿主配置",
+    ),
+    (
         "gemini_payload_not_configured",
         503,
         "未找到 Gemini 签名载荷或发行公钥，请先配置宿主安装源",

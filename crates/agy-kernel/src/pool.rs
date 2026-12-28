@@ -1,0 +1,919 @@
+use crate::{
+    acp::{AcpCancelHandle, AcpEvent, AcpProcess},
+    config::AccountConfig,
+    error::KernelError,
+    fifo_diag::FifoDiagnostics,
+    isolation::TurnSandboxDir,
+    mcp_bridge::{FunctionCall, McpBridge},
+};
+use dashmap::DashMap;
+use http::StatusCode;
+use parking_lot::{Mutex as SyncMutex, RwLock};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+pub struct WarmSession {
+    pub process: AcpProcess,
+    pub acp_session_id: String,
+    pub model: String,
+    pub session_identity: [u8; 32],
+    /// [`AccountPool::generation`] at spawn time; stale sessions are never reused.
+    pub generation: u64,
+    pub bridge: Option<McpBridge>,
+    pub sandbox: TurnSandboxDir,
+    pub fifo: FifoDiagnostics,
+    pub last_used: Instant,
+}
+
+impl WarmSession {
+    pub async fn shutdown(mut self) {
+        if let Some(bridge) = self.bridge.take() {
+            bridge.abort();
+        }
+        self.process.shutdown().await;
+        drop(self.fifo);
+        drop(self.sandbox);
+    }
+}
+
+pub struct ParkedContinuationParts {
+    pub account_id: String,
+    pub scoped_conversation_id: String,
+    pub acp_session_id: String,
+    pub model: String,
+    pub session_identity: [u8; 32],
+    pub generation: u64,
+    pub bridge: McpBridge,
+    pub allowed_mcp_tools: Arc<RwLock<Vec<String>>>,
+    pub cancel_handle: AcpCancelHandle,
+    pub event_rx: Option<mpsc::Receiver<AcpEvent>>,
+    pub call_rx: mpsc::UnboundedReceiver<FunctionCall>,
+    pub done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
+    pub sandbox: TurnSandboxDir,
+    pub fifo: FifoDiagnostics,
+}
+
+pub struct ParkedContinuation {
+    pub account_id: String,
+    pub scoped_conversation_id: String,
+    pub model: String,
+    pub expires_at: Instant,
+    parts: Option<ParkedContinuationParts>,
+}
+
+impl ParkedContinuation {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        account_id: String,
+        scoped_conversation_id: String,
+        acp_session_id: String,
+        model: String,
+        session_identity: [u8; 32],
+        generation: u64,
+        bridge: McpBridge,
+        allowed_mcp_tools: Arc<RwLock<Vec<String>>>,
+        cancel_handle: AcpCancelHandle,
+        event_rx: Option<mpsc::Receiver<AcpEvent>>,
+        call_rx: mpsc::UnboundedReceiver<FunctionCall>,
+        done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
+        sandbox: TurnSandboxDir,
+        fifo: FifoDiagnostics,
+        expires_at: Instant,
+    ) -> Self {
+        Self {
+            account_id: account_id.clone(),
+            scoped_conversation_id: scoped_conversation_id.clone(),
+            model: model.clone(),
+            expires_at,
+            parts: Some(ParkedContinuationParts {
+                account_id,
+                scoped_conversation_id,
+                acp_session_id,
+                model,
+                session_identity,
+                generation,
+                bridge,
+                allowed_mcp_tools,
+                cancel_handle,
+                event_rx,
+                call_rx,
+                done_rx,
+                sandbox,
+                fifo,
+            }),
+        }
+    }
+
+    pub fn bridge(&self) -> Option<&McpBridge> {
+        self.parts.as_ref().map(|p| &p.bridge)
+    }
+
+    pub fn update_allowed_mcp_tools(&self, bridged_names: Vec<String>) {
+        if let Some(parts) = self.parts.as_ref() {
+            *parts.allowed_mcp_tools.write() = bridged_names;
+        }
+    }
+
+    pub fn into_parts(mut self) -> Option<ParkedContinuationParts> {
+        self.parts.take()
+    }
+
+    pub async fn abort(mut self) {
+        if let Some(parts) = self.parts.take() {
+            parts.bridge.abort();
+            parts
+                .cancel_handle
+                .cancel_and_kill(Duration::from_millis(150))
+                .await;
+        }
+    }
+}
+
+impl Drop for ParkedContinuation {
+    fn drop(&mut self) {
+        if let Some(parts) = self.parts.take() {
+            parts.bridge.abort();
+            parts.cancel_handle.kill_sync();
+        }
+    }
+}
+
+/// Bound on remembered ACP sessions; clients that send no conversation id mint a new one per
+/// request, so this map would otherwise grow for the lifetime of the kernel.
+const MAX_KNOWN_ACP_SESSIONS: usize = 4096;
+
+struct KnownSession {
+    acp_session_id: String,
+    session_identity: [u8; 32],
+    last_used: Instant,
+}
+
+/// `session_idle_ttl_secs == 0` means "never expire" (same as the panel and gemini-host.py).
+fn idle_expired(last_used: Instant, ttl_secs: u64) -> bool {
+    ttl_secs != 0 && last_used.elapsed() >= Duration::from_secs(ttl_secs)
+}
+
+#[derive(Clone)]
+struct CircuitState {
+    opened_until: Instant,
+    error: KernelError,
+}
+
+enum QueueWakeup {
+    /// A concurrency slot was transferred directly to this waiter (`active_slots` already covers it).
+    Granted,
+    /// Account paused, removed, or tripped its anti-ban/quota circuit — abort wait immediately.
+    Rejected(KernelError),
+}
+
+pub struct AccountPool {
+    config: RwLock<AccountConfig>,
+    generation: AtomicU64,
+    paused: AtomicBool,
+    max_concurrency: AtomicUsize,
+    active_slots: AtomicUsize,
+    consecutive_failures: AtomicUsize,
+    circuit: RwLock<Option<CircuitState>>,
+    queue: SyncMutex<VecDeque<oneshot::Sender<QueueWakeup>>>,
+    conversations: Arc<DashMap<String, ()>>,
+    reset_epochs: DashMap<String, u64>,
+    known_acp_sessions: DashMap<String, KnownSession>,
+    consumed_call_ids: DashMap<String, Instant>,
+    warm_sessions: Mutex<HashMap<String, WarmSession>>,
+    parked: Mutex<HashMap<String, ParkedContinuation>>,
+}
+
+impl AccountPool {
+    pub fn new(config: AccountConfig) -> Self {
+        let size = config.max_concurrency.clamp(1, 64);
+        Self {
+            config: RwLock::new(config),
+            generation: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+            max_concurrency: AtomicUsize::new(size),
+            active_slots: AtomicUsize::new(0),
+            consecutive_failures: AtomicUsize::new(0),
+            circuit: RwLock::new(None),
+            queue: SyncMutex::new(VecDeque::new()),
+            conversations: Arc::new(DashMap::new()),
+            reset_epochs: DashMap::new(),
+            known_acp_sessions: DashMap::new(),
+            consumed_call_ids: DashMap::new(),
+            warm_sessions: Mutex::new(HashMap::new()),
+            parked: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn config_snapshot(&self) -> AccountConfig {
+        let mut cfg = self.config.read().clone();
+        cfg.max_concurrency = self.max_concurrency.load(Ordering::Acquire);
+        cfg
+    }
+
+    pub fn account_id(&self) -> String {
+        self.config.read().account_id.clone()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.config.read().enabled
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if paused {
+            self.reject_queued(&KernelError::busy("account is paused"));
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency.load(Ordering::Acquire)
+    }
+
+    pub fn active(&self) -> usize {
+        self.active_slots.load(Ordering::Acquire)
+    }
+
+    pub fn queued_count(&self) -> usize {
+        let mut queue = self.queue.lock();
+        queue.retain(|tx| !tx.is_closed());
+        queue.len()
+    }
+
+    pub fn circuit_code(&self) -> Option<&'static str> {
+        let now = Instant::now();
+        let guard = self.circuit.read();
+        guard
+            .as_ref()
+            .filter(|state| now < state.opened_until)
+            .map(|state| state.error.code)
+    }
+
+    /// Bumped whenever existing processes must not be reused (proxy change, recycle, removal).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn set_idle_ttl(&self, ttl_secs: u64) {
+        self.config.write().session_idle_ttl_secs = ttl_secs;
+    }
+
+    pub fn scale(&self, new_max: usize) -> usize {
+        let clamped = new_max.clamp(1, 64);
+        self.max_concurrency.store(clamped, Ordering::Release);
+        self.config.write().max_concurrency = clamped;
+        // Wake waiting requests immediately when capacity grows.
+        let mut queue = self.queue.lock();
+        while self.check_admissible().is_ok() {
+            let current = self.active_slots.load(Ordering::Acquire);
+            if current >= clamped {
+                break;
+            }
+            let Some(tx) = queue.pop_front() else {
+                break;
+            };
+            if tx.is_closed() {
+                continue;
+            }
+            if self
+                .active_slots
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                queue.push_front(tx);
+                continue;
+            }
+            if tx.send(QueueWakeup::Granted).is_err() {
+                self.active_slots.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        clamped
+    }
+
+    pub async fn update_proxy(
+        &self,
+        proxy_id: Option<String>,
+        proxy_url: Option<String>,
+        proxy_sha256: Option<String>,
+    ) {
+        {
+            let mut cfg = self.config.write();
+            if let Some(id) = proxy_id {
+                cfg.proxy_id = id;
+            }
+            if let Some(url) = proxy_url {
+                cfg.proxy_url = if url.is_empty() { None } else { Some(url) };
+            }
+            if let Some(sha) = proxy_sha256 {
+                cfg.proxy_sha256 = sha;
+            }
+        }
+        self.recycle_idle().await;
+    }
+
+    pub fn is_account_lock_error(error: &KernelError) -> bool {
+        matches!(
+            error.code,
+            "gemini_quota_exhausted"
+                | "gemini_account_verification_required"
+                | "gemini_location_unsupported"
+                | "gemini_account_ineligible"
+        )
+    }
+
+    pub fn is_upstream_circuit_failure(error: &KernelError) -> bool {
+        Self::is_account_lock_error(error)
+            || matches!(
+                error.code,
+                "gemini_upstream_unavailable"
+                    | "gemini_native_worker_unavailable"
+                    | "first_byte_timeout"
+                    | "empty_upstream_stream"
+                    | "partial_output_nonretryable"
+                    | "gemini_inference_invalid_output"
+            )
+    }
+
+    pub fn reset_circuit(&self) {
+        self.consecutive_failures.store(0, Ordering::Release);
+        *self.circuit.write() = None;
+    }
+
+    pub fn reject_queued(&self, error: &KernelError) {
+        let mut queue = self.queue.lock();
+        while let Some(tx) = queue.pop_front() {
+            let _ = tx.send(QueueWakeup::Rejected(error.clone()));
+        }
+    }
+
+    pub fn record_failure(&self) -> usize {
+        self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Anti-ban & cascade protection:
+    /// - Account-wide quota/eligibility rejections (`429` / `403 verification/location/ineligible`)
+    ///   ALWAYS drain currently queued waiters immediately so queued requests do not stampede
+    ///   Google with retries; when `failure_threshold > 0 && open_ms > 0`, they also open the
+    ///   account circuit for `open_ms` preserving the exact upstream error (including
+    ///   `validation_url`).
+    /// - Repeated upstream/worker failures open the circuit once `consecutive_failures >=
+    ///   failure_threshold` (when both knobs are non-zero). Client 400/404/409 errors never
+    ///   penalize the account.
+    pub fn record_turn_failure(
+        &self,
+        error: &KernelError,
+        failure_threshold: usize,
+        open_ms: u64,
+    ) {
+        if Self::is_account_lock_error(error) {
+            self.record_failure();
+            if failure_threshold > 0 && open_ms > 0 {
+                *self.circuit.write() = Some(CircuitState {
+                    opened_until: Instant::now() + Duration::from_millis(open_ms),
+                    error: error.clone(),
+                });
+            }
+            self.reject_queued(error);
+            return;
+        }
+        if !Self::is_upstream_circuit_failure(error) {
+            return;
+        }
+        let failures = self.record_failure();
+        if failure_threshold > 0 && open_ms > 0 && failures >= failure_threshold {
+            let mut breaker_err = KernelError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gemini_upstream_unavailable",
+                "account circuit breaker open after repeated upstream failures",
+            );
+            breaker_err.retryable = true;
+            *self.circuit.write() = Some(CircuitState {
+                opened_until: Instant::now() + Duration::from_millis(open_ms),
+                error: breaker_err.clone(),
+            });
+            self.consecutive_failures.store(0, Ordering::Release);
+            self.reject_queued(&breaker_err);
+        }
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Release);
+    }
+
+    pub fn current_reset_epoch(&self, raw_conversation_id: &str) -> u64 {
+        self.reset_epochs
+            .get(raw_conversation_id)
+            .map(|v| *v.value())
+            .unwrap_or(0)
+    }
+
+    pub fn bump_reset_epoch(&self, raw_conversation_id: &str) -> u64 {
+        let mut entry = self
+            .reset_epochs
+            .entry(raw_conversation_id.to_owned())
+            .or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn known_acp_session(&self, scoped_conversation_id: &str) -> Option<(String, [u8; 32])> {
+        self.known_acp_sessions
+            .get(scoped_conversation_id)
+            .map(|v| (v.acp_session_id.clone(), v.session_identity))
+    }
+
+    /// Records a session whose last turn completed cleanly, making it eligible for
+    /// `session/resume` once the live process is gone.
+    pub fn remember_acp_session(
+        &self,
+        scoped_conversation_id: &str,
+        acp_session_id: String,
+        session_identity: [u8; 32],
+    ) {
+        if self.known_acp_sessions.len() >= MAX_KNOWN_ACP_SESSIONS {
+            let mut ages: Vec<Instant> =
+                self.known_acp_sessions.iter().map(|v| v.last_used).collect();
+            ages.sort_unstable();
+            let cutoff = ages[ages.len() / 4];
+            self.known_acp_sessions.retain(|_, v| v.last_used > cutoff);
+        }
+        self.known_acp_sessions.insert(
+            scoped_conversation_id.to_owned(),
+            KnownSession {
+                acp_session_id,
+                session_identity,
+                last_used: Instant::now(),
+            },
+        );
+    }
+
+    pub fn forget_acp_session(&self, scoped_conversation_id: &str) {
+        self.known_acp_sessions.remove(scoped_conversation_id);
+    }
+
+    pub fn is_call_consumed(&self, call_id: &str) -> bool {
+        self.consumed_call_ids.contains_key(call_id)
+    }
+
+    pub fn mark_call_consumed(&self, call_id: String) {
+        self.consumed_call_ids.insert(call_id, Instant::now());
+        if self.consumed_call_ids.len() > 4096 {
+            let cutoff = Instant::now() - Duration::from_secs(3600);
+            self.consumed_call_ids.retain(|_, ts| *ts >= cutoff);
+        }
+    }
+
+    fn check_admissible(&self) -> Result<(), KernelError> {
+        if !self.is_enabled() {
+            return Err(KernelError::busy("account is disabled"));
+        }
+        if self.is_paused() {
+            return Err(KernelError::busy("account is paused"));
+        }
+        let now = Instant::now();
+        if let Some(state) = self.circuit.read().as_ref() {
+            if now < state.opened_until {
+                return Err(state.error.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn try_claim_slot(&self) -> bool {
+        loop {
+            let current = self.active_slots.load(Ordering::Acquire);
+            let limit = self.max_concurrency.load(Ordering::Acquire);
+            if current >= limit {
+                return false;
+            }
+            if self
+                .active_slots
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    fn release_slot(&self) {
+        let mut queue = self.queue.lock();
+        if let Err(err) = self.check_admissible() {
+            self.active_slots.fetch_sub(1, Ordering::AcqRel);
+            while let Some(tx) = queue.pop_front() {
+                let _ = tx.send(QueueWakeup::Rejected(err.clone()));
+            }
+            return;
+        }
+        while self.active_slots.load(Ordering::Acquire) <= self.max_concurrency.load(Ordering::Acquire)
+        {
+            let Some(tx) = queue.pop_front() else {
+                break;
+            };
+            if tx.send(QueueWakeup::Granted).is_ok() {
+                // Direct FIFO slot handoff: `active_slots` stays owned by the awakened waiter.
+                return;
+            }
+        }
+        self.active_slots.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub fn acquire(self: &Arc<Self>, conversation_key: &str) -> Result<TurnPermit, KernelError> {
+        self.check_admissible()?;
+        if self
+            .conversations
+            .insert(conversation_key.to_owned(), ())
+            .is_some()
+        {
+            return Err(KernelError::conflict(
+                "conversation already has an active request",
+            ));
+        }
+        if self.try_claim_slot() {
+            Ok(TurnPermit {
+                pool: Arc::clone(self),
+                conversation_key: conversation_key.to_owned(),
+            })
+        } else {
+            self.conversations.remove(conversation_key);
+            Err(KernelError::busy("account concurrency limit is full"))
+        }
+    }
+
+    /// Acquires a concurrency slot with bounded FIFO waiting (`max_queue`, `queue_timeout`).
+    ///
+    /// - Zero idle memory overhead: no standby processes or background tasks; the queue stays
+    ///   empty until `active_slots >= max_concurrency`.
+    /// - Same-conversation duplicate turns still fail immediately with `409 Conflict`.
+    /// - Client disconnects, timeouts, pauses, and anti-ban circuit trips release queue/slot
+    ///   ownership cleanly without leaking permits or triggering retry stampedes.
+    pub async fn acquire_queued(
+        self: &Arc<Self>,
+        conversation_key: &str,
+        max_queue: usize,
+        queue_timeout: Duration,
+    ) -> Result<TurnPermit, KernelError> {
+        self.check_admissible()?;
+        if self
+            .conversations
+            .insert(conversation_key.to_owned(), ())
+            .is_some()
+        {
+            return Err(KernelError::conflict(
+                "conversation already has an active request",
+            ));
+        }
+        let mut conv_guard = ConversationGuard {
+            pool: Arc::clone(self),
+            conversation_key: conversation_key.to_owned(),
+            armed: true,
+        };
+        if self.try_claim_slot() {
+            conv_guard.armed = false;
+            return Ok(TurnPermit {
+                pool: Arc::clone(self),
+                conversation_key: conversation_key.to_owned(),
+            });
+        }
+        if max_queue == 0 || queue_timeout.is_zero() {
+            return Err(KernelError::busy("account concurrency limit is full"));
+        }
+
+        let rx = {
+            let mut queue = self.queue.lock();
+            self.check_admissible()?;
+            if self.try_claim_slot() {
+                conv_guard.armed = false;
+                return Ok(TurnPermit {
+                    pool: Arc::clone(self),
+                    conversation_key: conversation_key.to_owned(),
+                });
+            }
+            queue.retain(|tx| !tx.is_closed());
+            if queue.len() >= max_queue {
+                return Err(KernelError::busy("account queue is full"));
+            }
+            let (tx, rx) = oneshot::channel();
+            queue.push_back(tx);
+            rx
+        };
+
+        let mut waiter_guard = WaiterDropGuard {
+            pool: Arc::clone(self),
+            rx: Some(rx),
+        };
+        let rx_ref = waiter_guard.rx.as_mut().expect("rx present");
+        match tokio::time::timeout(queue_timeout, rx_ref).await {
+            Ok(Ok(QueueWakeup::Granted)) => {
+                waiter_guard.rx = None;
+                if let Err(err) = self.check_admissible() {
+                    self.release_slot();
+                    return Err(err);
+                }
+                conv_guard.armed = false;
+                Ok(TurnPermit {
+                    pool: Arc::clone(self),
+                    conversation_key: conversation_key.to_owned(),
+                })
+            }
+            Ok(Ok(QueueWakeup::Rejected(err))) => {
+                waiter_guard.rx = None;
+                Err(err)
+            }
+            Ok(Err(_closed)) => {
+                waiter_guard.rx = None;
+                Err(self
+                    .check_admissible()
+                    .err()
+                    .unwrap_or_else(|| KernelError::busy("account queue wait cancelled")))
+            }
+            Err(_elapsed) => {
+                // Dropping `waiter_guard` closes `rx` and returns any racing `Granted` slot.
+                Err(KernelError::busy("account queue wait timed out"))
+            }
+        }
+    }
+
+    pub async fn take_warm_session(&self, scoped_conversation_id: &str) -> Option<WarmSession> {
+        // Release the map before a possible multi-second shutdown of an expired session.
+        let mut session = self
+            .warm_sessions
+            .lock()
+            .await
+            .remove(scoped_conversation_id)?;
+        let ttl_secs = self.config.read().session_idle_ttl_secs;
+        if session.generation != self.generation()
+            || idle_expired(session.last_used, ttl_secs)
+            || !session.process.is_alive().await
+        {
+            session.shutdown().await;
+            return None;
+        }
+        Some(session)
+    }
+
+    pub async fn put_warm_session(
+        &self,
+        scoped_conversation_id: String,
+        mut session: WarmSession,
+        max_live: usize,
+    ) {
+        if max_live == 0
+            || session.generation != self.generation()
+            || !session.process.is_alive().await
+        {
+            session.shutdown().await;
+            return;
+        }
+        session.last_used = Instant::now();
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.warm_sessions.lock().await;
+            if let Some(old) = map.remove(&scoped_conversation_id) {
+                evicted.push(old);
+            }
+            while map.len() >= max_live {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    if let Some(old) = map.remove(&key) {
+                        evicted.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
+            map.insert(scoped_conversation_id, session);
+        }
+        for old in evicted {
+            old.shutdown().await;
+        }
+    }
+
+    pub async fn drop_conversation_state(&self, scoped_conversation_id: &str) {
+        self.known_acp_sessions.remove(scoped_conversation_id);
+        let warm = self.warm_sessions.lock().await.remove(scoped_conversation_id);
+        if let Some(session) = warm {
+            session.shutdown().await;
+        }
+        let parked = self.parked.lock().await.remove(scoped_conversation_id);
+        if let Some(cont) = parked {
+            cont.abort().await;
+        }
+    }
+
+    pub async fn park_continuation(&self, cont: ParkedContinuation) {
+        let max_parked = (self.max_concurrency() * 2).clamp(2, 32);
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.parked.lock().await;
+            if let Some(prev) = map.remove(&cont.scoped_conversation_id) {
+                evicted.push(prev);
+            }
+            while map.len() >= max_parked {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, p)| p.expires_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    if let Some(old) = map.remove(&key) {
+                        evicted.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
+            map.insert(cont.scoped_conversation_id.clone(), cont);
+        }
+        for old in evicted {
+            old.abort().await;
+        }
+    }
+
+    pub async fn take_parked_continuation(
+        &self,
+        scoped_conversation_id: &str,
+    ) -> Option<ParkedContinuation> {
+        let cont = self.parked.lock().await.remove(scoped_conversation_id)?;
+        if Instant::now() >= cont.expires_at {
+            cont.abort().await;
+            return None;
+        }
+        Some(cont)
+    }
+
+    pub async fn recycle_idle(&self) {
+        // Turns in flight right now finish on their old process, which is then discarded.
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let sessions: Vec<WarmSession> = {
+            let mut map = self.warm_sessions.lock().await;
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for session in sessions {
+            session.shutdown().await;
+        }
+        let parked: Vec<ParkedContinuation> = {
+            let mut map = self.parked.lock().await;
+            map.drain().map(|(_, p)| p).collect()
+        };
+        for cont in parked {
+            cont.abort().await;
+        }
+        self.known_acp_sessions.clear();
+    }
+
+    pub async fn reap_expired(&self) {
+        let ttl_secs = self.config.read().session_idle_ttl_secs;
+        let generation = self.generation();
+        let expired_warm: Vec<WarmSession> = {
+            let mut map = self.warm_sessions.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| {
+                    s.generation != generation || idle_expired(s.last_used, ttl_secs)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for s in expired_warm {
+            s.shutdown().await;
+        }
+        let now = Instant::now();
+        let expired_parked: Vec<ParkedContinuation> = {
+            let mut map = self.parked.lock().await;
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, p)| now >= p.expires_at)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for p in expired_parked {
+            p.abort().await;
+        }
+    }
+
+    pub async fn idle_session_count(&self) -> usize {
+        self.warm_sessions.lock().await.len()
+    }
+
+    pub async fn parked_count(&self) -> usize {
+        self.parked.lock().await.len()
+    }
+}
+
+struct ConversationGuard {
+    pool: Arc<AccountPool>,
+    conversation_key: String,
+    armed: bool,
+}
+
+impl Drop for ConversationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool.conversations.remove(&self.conversation_key);
+        }
+    }
+}
+
+struct WaiterDropGuard {
+    pool: Arc<AccountPool>,
+    rx: Option<oneshot::Receiver<QueueWakeup>>,
+}
+
+impl Drop for WaiterDropGuard {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if matches!(rx.try_recv(), Ok(QueueWakeup::Granted)) {
+                self.pool.release_slot();
+            }
+        }
+    }
+}
+
+pub struct TurnPermit {
+    pool: Arc<AccountPool>,
+    conversation_key: String,
+}
+
+impl Drop for TurnPermit {
+    fn drop(&mut self) {
+        self.pool.conversations.remove(&self.conversation_key);
+        self.pool.release_slot();
+    }
+}
+
+pub struct AccountRegistry {
+    accounts: DashMap<String, Arc<AccountPool>>,
+}
+
+impl AccountRegistry {
+    pub fn new(accounts: Vec<AccountConfig>) -> Self {
+        let registry = Self {
+            accounts: DashMap::new(),
+        };
+        for config in accounts {
+            registry.accounts.insert(
+                config.account_id.clone(),
+                Arc::new(AccountPool::new(config)),
+            );
+        }
+        registry
+    }
+
+    pub fn get(&self, account_id: &str) -> Option<Arc<AccountPool>> {
+        self.accounts
+            .get(account_id)
+            .map(|entry| Arc::clone(entry.value()))
+    }
+
+    pub fn all(&self) -> Vec<Arc<AccountPool>> {
+        self.accounts
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect()
+    }
+
+    pub async fn register(&self, config: AccountConfig) {
+        let old = self.accounts.insert(
+            config.account_id.clone(),
+            Arc::new(AccountPool::new(config)),
+        );
+        if let Some(prev) = old {
+            prev.recycle_idle().await;
+        }
+    }
+
+    pub async fn remove(&self, account_id: &str) -> bool {
+        if let Some((_, pool)) = self.accounts.remove(account_id) {
+            pool.reject_queued(&KernelError::busy("account removed"));
+            pool.recycle_idle().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn reap_all(&self) {
+        for pool in self.all() {
+            pool.reap_expired().await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        for pool in self.all() {
+            pool.recycle_idle().await;
+        }
+    }
+}
