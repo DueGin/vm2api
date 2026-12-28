@@ -764,6 +764,55 @@ pub(crate) fn read_open_agy_file(
     Ok(Some(body))
 }
 
+/// Write a private file inside an already-opened directory fd, immune to guest symlink swaps.
+pub(crate) fn write_open_agy_child_file(
+    dir: &fs::File,
+    name: &std::ffi::CStr,
+    body: &str,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let dir_fd = dir.as_raw_fd();
+    let tmp_name = CString::new(format!(".open-agy-{}.tmp", random_hex(16)?))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: dir_fd stays open for this call, tmp_name is NUL terminated, and O_EXCL prevents
+    // following any existing entry or symlink.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            tmp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let result = (|| {
+        file.write_all(body.as_bytes())?;
+        if let Some((uid, gid)) = ids {
+            std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        // SAFETY: dir_fd stays open and both names are NUL terminated.
+        if unsafe { libc::renameat(dir_fd, tmp_name.as_ptr(), dir_fd, name.as_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // SAFETY: best-effort cleanup of our freshly created temp file inside dir_fd.
+        unsafe {
+            libc::unlinkat(dir_fd, tmp_name.as_ptr(), 0);
+        }
+    }
+    result
+}
+
 /// Write with the final owner and mode before publishing. For new secrets, a concurrent
 /// writer must keep the same value, so publish with a link that cannot replace the winner.
 pub(crate) fn write_open_agy_file(

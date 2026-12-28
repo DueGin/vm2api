@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
@@ -243,7 +243,7 @@ pub fn ensure_installation_id(
                 KernelError::bad_request(format!("cannot inspect installation_id: {e}"))
             })?;
             if !metadata.is_file()
-                || metadata.mode() & 0o077 != 0
+                || metadata.mode() & 0o022 != 0
                 || metadata.len() > 128
                 || (metadata.uid() != euid && metadata.uid() != 0)
             {
@@ -258,6 +258,12 @@ pub fn ensure_installation_id(
                 return Err(KernelError::bad_request("installation_id file is invalid"));
             }
             if existing == desired {
+                if metadata.mode() & 0o077 != 0 && metadata.uid() == euid {
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| {
+                            KernelError::bad_request(format!("cannot tighten installation_id: {e}"))
+                        })?;
+                }
                 return Ok(existing.to_owned());
             }
             if configured.is_none() {
@@ -370,5 +376,39 @@ mod tests {
             "dd24257de021cce55e67703ae2d40377"
         );
         assert_eq!(derive_hostname(&seed, env_id), "node-meadow-cbb924");
+    }
+
+    #[test]
+    fn accepts_and_tightens_0644_installation_id_created_by_agy() {
+        let dir = std::env::temp_dir().join(format!(
+            "agy-fp-install-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let desired = "12345678-1234-4234-8234-123456789abc";
+        let path = dir.join("installation_id");
+        fs::write(&path, format!("{desired}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let out = ensure_installation_id(&dir, Some(desired), desired).unwrap();
+        assert_eq!(out, desired);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        // Mismatched 0644 UUID created by `agy` before first turn is atomically replaced at 0600.
+        let other = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        fs::write(&path, other).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let out = ensure_installation_id(&dir, Some(desired), desired).unwrap();
+        assert_eq!(out, desired);
+        assert_eq!(fs::read_to_string(&path).unwrap(), desired);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+
+        // Group-writable 0664 file is still rejected as unsafe.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        let err = ensure_installation_id(&dir, Some(desired), desired).unwrap_err();
+        assert!(err.message.contains("installation_id file is unsafe"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

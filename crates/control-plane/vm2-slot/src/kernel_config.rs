@@ -2029,7 +2029,7 @@ fn write_open_agy_files(
     ensure_open_agy_dir(run, 0o750, ids)?;
     let home = ensure_open_agy_dir(home, 0o700, ids)?;
     let gemini = crate::runfiles::ensure_open_agy_child_dir(&home, c".gemini", ids)?;
-    crate::runfiles::ensure_open_agy_child_dir(&gemini, c"antigravity-cli", ids)?;
+    let app_dir = crate::runfiles::ensure_open_agy_child_dir(&gemini, c"antigravity-cli", ids)?;
     for dir in [c".open-agy-work", c".config", c".cache"] {
         crate::runfiles::ensure_open_agy_child_dir(&home, dir, ids)?;
     }
@@ -2113,6 +2113,16 @@ fn write_open_agy_files(
         .filter(|n| n.is_finite())
         .unwrap_or(2.0)
         .clamp(1.0, 8.0) as u8;
+    let installation_id = open_agy_installation_id(vm).unwrap_or(&generated_installation);
+    // Pre-seed installation_id at 0600 (slot-owned) before `agy models` or any first turn runs,
+    // so login, model discovery, and inference all share the exact same device installation_id.
+    crate::runfiles::write_open_agy_child_file(
+        &app_dir,
+        c"installation_id",
+        installation_id,
+        0o600,
+        ids,
+    )?;
     let account = json!({
         "account_id": id,
         "env_id": id,
@@ -2131,7 +2141,7 @@ fn write_open_agy_files(
         "expected_email": get(vm.get("open_agy"), "email").and_then(JsValue::as_str).filter(|s| !s.trim().is_empty()),
         "slot_seed": slot_seed,
         "session_salt": session_salt,
-        "installation_id": open_agy_installation_id(vm).unwrap_or(&generated_installation),
+        "installation_id": installation_id,
         "machine_id": machine_id.unwrap_or(&generated_machine_id),
         "hostname": fp_text("hostname").or_else(|| text("hostname")).unwrap_or(id),
         "timezone": text("timezone").or_else(|| fp_text("timezone")).unwrap_or("UTC"),
@@ -2502,6 +2512,12 @@ mod tests {
                 0o700
             );
         }
+        let seeded_install = root.join("vms/vm-81/cli-home/.gemini/antigravity-cli/installation_id");
+        assert_eq!(
+            fs::read_to_string(&seeded_install).unwrap(),
+            "12345678-1234-4234-8234-123456789abc"
+        );
+        assert_eq!(fs::metadata(&seeded_install).unwrap().mode() & 0o777, 0o600);
         fs::create_dir(&bins).unwrap();
         fs::write(bins.join("agy"), b"first").unwrap();
         write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
