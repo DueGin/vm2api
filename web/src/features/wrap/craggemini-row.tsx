@@ -169,7 +169,11 @@ export function CragGeminiKernelRow({
     () => snapshot?.releases ?? [],
     [snapshot?.releases]
   )
-  const payload = snapshot?.payload
+  const invData = inventory.data?.available ? inventory.data : undefined
+  const isOpenAgy =
+    invData?.payload_mode === 'open_agy' ||
+    invData?.kernel_backend === 'open_agy'
+  const payload = isOpenAgy ? undefined : snapshot?.payload
   const hasInstalledPayload = Boolean(
     payload?.version &&
     ['installed', 'awaiting_redemption'].includes(payload.state)
@@ -445,25 +449,20 @@ export function CragGeminiKernelRow({
     </Button>
   )
 
-  const invData = inventory.data?.available ? inventory.data : undefined
-  const isOpenAgy =
-    invData?.payload_mode === 'open_agy' ||
-    invData?.kernel_backend === 'open_agy'
-  const sub = isOpenAgy ? undefined : invData?.crag_subscription
+  const sub = invData?.crag_subscription
   const envCount = invData?.environments.length ?? 0
   const oauthEnvCount =
     invData?.environments.filter((env) => env.auth_method === 'oauth').length ??
     0
 
   const showJobBanner =
+    !isOpenAgy &&
     Boolean(job) &&
     (running ||
       (jobId !== dismissedJobId &&
         (jobStatus === 'failed' || trackedJobId.current === jobId)))
 
-  const payloadReady =
-    payload?.state === 'installed' ||
-    (isOpenAgy && invData?.payload_state === 'installed')
+  const payloadReady = !isOpenAgy && payload?.state === 'installed'
   const agyPatchCheck = isOpenAgy
     ? undefined
     : snapshot?.checks.find((item) => item.id === 'agy_patch')
@@ -472,9 +471,7 @@ export function CragGeminiKernelRow({
     agyPatchCheck.code === 'gemini_maintenance_agy_patch_missing'
   const payloadLabel = payload
     ? (geminiPayloadLabels[payload.state] ?? payload.state)
-    : isOpenAgy && invData?.payload_state === 'installed'
-      ? '已安装'
-      : null
+    : null
 
   return (
     <div className='grid gap-3 p-4 sm:items-center sm:px-5 lg:grid-cols-[minmax(0,1fr)_auto]'>
@@ -484,28 +481,29 @@ export function CragGeminiKernelRow({
             aria-hidden='true'
             className='size-5 text-muted-foreground'
           />
-          <h3 className='text-lg font-semibold'>
-            {isOpenAgy ? 'Open AGY（Gemini 开源内核）' : 'CRAGGemini'}
-          </h3>
-          <Badge variant='secondary'>
-            {isOpenAgy ? '开源免费 · ACP' : '付费 · 授权码'}
-          </Badge>
+          <h3 className='text-lg font-semibold'>CRAGGemini</h3>
+          <Badge variant='secondary'>付费 · 授权码</Badge>
           <Badge variant='outline'>宿主服务</Badge>
+          {canEdit && !isOpenAgy && payloadReady ? (
+            <Badge variant='default'>当前激活</Badge>
+          ) : null}
         </div>
 
         <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-base sm:text-sm'>
           {!canEdit ? (
             <span className='text-muted-foreground'>
-              仅管理员可查看或管理{' '}
-              {isOpenAgy ? 'Open AGY' : 'CRAGGemini'} 宿主内核
+              仅管理员可查看或管理 CRAGGemini 宿主内核
             </span>
-          ) : isOpenAgy && (!snapshot || !payload) && payloadReady ? (
+          ) : isOpenAgy ? (
             <>
-              <span className='inline-flex items-center gap-1.5 text-primary'>
-                <CheckCircle2 aria-hidden='true' className='size-4' />
-                已安装（open_agy）
+              <span className='text-muted-foreground'>
+                未激活（当前宿主机正运行 Open AGY 开源内核）
               </span>
-              <span className='text-muted-foreground'>服务：运行中</span>
+              {pinVersion ? (
+                <span className='min-w-0 wrap-anywhere text-muted-foreground'>
+                  锁定版本：{pinVersion}
+                </span>
+              ) : null}
             </>
           ) : unavailable ? (
             <span className='inline-flex items-center gap-1.5 text-muted-foreground'>
@@ -580,12 +578,6 @@ export function CragGeminiKernelRow({
 
         {canEdit ? (
           <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground'>
-            {isOpenAgy ? (
-              <span>
-                开源 agy ACP 内核（kin-agy-kernel + 官方未修改 agy），无需商业
-                CRAG 订阅座次
-              </span>
-            ) : null}
             {sub ? (
               <span>
                 宿主订阅：
@@ -594,33 +586,29 @@ export function CragGeminiKernelRow({
                   : '未激活'}
               </span>
             ) : null}
-            {envCount > 0 ? (
+            {!isOpenAgy && envCount > 0 ? (
               <span>
                 Gemini 环境 {envCount} 个（OAuth {oauthEnvCount} 个）
               </span>
             ) : null}
-            {!isOpenAgy ? (
-              <>
-                <Link
-                  to='/crag-subscription'
-                  search={{ product: 'craggemini' }}
-                  className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
-                >
-                  兑换槽位
-                </Link>
-                <Link
-                  to='/crag-subscription'
-                  search={{ product: 'craggemini' }}
-                  hash='craggemini-cf-download'
-                  className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
-                >
-                  <Download aria-hidden='true' className='size-3.5' />
-                  {downloadAllowed
-                    ? '前往下载页选择版本（CF 专线）'
-                    : '订阅并解锁 CF 鉴权下载'}
-                </Link>
-              </>
-            ) : null}
+            <Link
+              to='/crag-subscription'
+              search={{ product: 'craggemini' }}
+              className='m-tap inline-flex text-sm text-primary underline underline-offset-4'
+            >
+              兑换槽位
+            </Link>
+            <Link
+              to='/crag-subscription'
+              search={{ product: 'craggemini' }}
+              hash='craggemini-cf-download'
+              className='m-tap inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+            >
+              <Download aria-hidden='true' className='size-3.5' />
+              {downloadAllowed
+                ? '前往下载页选择版本（CF 专线）'
+                : '订阅并解锁 CF 鉴权下载'}
+            </Link>
             <Link
               to='/settings/$tab'
               params={{ tab: 'google-host' }}
@@ -631,15 +619,13 @@ export function CragGeminiKernelRow({
             </Link>
           </div>
         ) : null}
-        {!isOpenAgy ? (
-          <ArtifactDownload
-            product='craggemini'
-            enabled={canEdit}
-            tag={resolvedTarget?.tag || geminiPin?.tag}
-            showVersionPicker
-            showSystemInstall={false}
-          />
-        ) : null}
+        <ArtifactDownload
+          product='craggemini'
+          enabled={canEdit}
+          tag={resolvedTarget?.tag || geminiPin?.tag}
+          showVersionPicker
+          showSystemInstall={false}
+        />
 
         {payload?.issue && !payloadReady ? (
           <p className='mt-2 text-base break-words text-destructive sm:text-sm'>
@@ -776,27 +762,8 @@ export function CragGeminiKernelRow({
       </div>
 
       <div className='flex flex-wrap gap-2'>
-        {isOpenAgy ? (
-          <>
-            <Button variant='outline' className='h-11' asChild>
-              <Link
-                to='/settings/$tab'
-                params={{ tab: 'google-host' }}
-                hash={GEMINI_MAINTENANCE_SECTION_ID}
-              >
-                诊断与宿主状态
-              </Link>
-            </Button>
-            <Button className='h-11' asChild>
-              <Link to='/import' search={{ tab: 'gemini' }}>
-                管理 Google 环境
-              </Link>
-            </Button>
-          </>
-        ) : (
-          <>
-            <Select
-              value={effectiveSelected}
+        <Select
+          value={effectiveSelected}
           disabled={
             !canEdit ||
             busy ||
@@ -837,7 +804,9 @@ export function CragGeminiKernelRow({
           <Button
             className='h-11'
             aria-label='安装 CRAGGemini 内核'
-            disabled={!canEdit || busy || !snapshot || !downloadAllowed}
+            disabled={
+              !canEdit || busy || isOpenAgy || !snapshot || !downloadAllowed
+            }
             loading={
               (submit.isPending || running) &&
               (submit.variables?.action === 'install' ||
@@ -861,7 +830,8 @@ export function CragGeminiKernelRow({
             const hasPin = Boolean(pinOption)
             const hasRb = Boolean(snapshot?.rollback.available)
             const overflow = hasSel && hasPin && hasRb
-            const updDis = !canEdit || busy || !snapshot || !downloadAllowed
+            const updDis =
+              !canEdit || busy || isOpenAgy || !snapshot || !downloadAllowed
             const updLoading = actRunning('update_native')
             const pinItem = {
               key: 'pin',
@@ -874,7 +844,7 @@ export function CragGeminiKernelRow({
               key: 'rollback',
               label: `回滚${snapshot?.rollback.version ? ` ${snapshot.rollback.version}` : '上一版'}`,
               icon: <RotateCcw aria-hidden='true' />,
-              disabled: !canEdit || busy,
+              disabled: !canEdit || busy || isOpenAgy,
               danger: true,
               onSelect: requestRollback,
             }
@@ -922,7 +892,7 @@ export function CragGeminiKernelRow({
                     variant='destructive-outline'
                     className='h-11'
                     aria-label={`回滚 CRAGGemini 到上一版${snapshot?.rollback.version ? ` ${snapshot.rollback.version}` : ''}`}
-                    disabled={!canEdit || busy}
+                    disabled={!canEdit || busy || isOpenAgy}
                     loading={actRunning('rollback')}
                     onClick={requestRollback}
                   >
@@ -936,15 +906,13 @@ export function CragGeminiKernelRow({
                     className='size-11'
                     ariaLabel='更多 CRAGGemini 操作'
                     tip='更多操作'
-                    disabled={!canEdit || busy}
+                    disabled={!canEdit || busy || isOpenAgy}
                     items={[pinItem, rbItem]}
                   />
                 ) : null}
               </>
             )
           })()
-        )}
-          </>
         )}
       </div>
 

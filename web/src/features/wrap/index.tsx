@@ -53,6 +53,7 @@ import {
 import { ArtifactDownload } from './artifact-download'
 import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
+import { OpenAgyKernelRow } from './open-agy-row'
 import { createInstallBatch } from './install-batch'
 import {
   installKernelTargets,
@@ -637,6 +638,7 @@ export function WrapSamplePage() {
               })) ?? []),
               ...(canEdit ? [{ id: 'jump-kernel-codex', label: 'Codex' }] : []),
               { id: 'jump-kernel-gemini', label: 'CRAGGemini' },
+              { id: 'jump-kernel-open-agy', label: 'Open AGY' },
               { id: 'jump-kernel-vms', label: 'VM 安装' },
             ]}
           />
@@ -902,6 +904,9 @@ export function WrapSamplePage() {
                   setVersionMenuOpened(true)
                 }}
               />
+            </div>
+            <div id='jump-kernel-open-agy'>
+              <OpenAgyKernelRow canEdit={canEdit} />
             </div>
           </section>
 

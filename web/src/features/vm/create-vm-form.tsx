@@ -921,6 +921,20 @@ export function CreateVmForm({
             },
           ]}
         />
+        {d.isAdmin ? (
+          <div className='flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs text-muted-foreground'>
+            <span>
+              Gemini（Open AGY / CRAGGemini）使用宿主机多账号隔离环境，不创建容器或虚拟机。
+            </span>
+            <Link
+              to='/import'
+              search={{ tab: 'gemini' }}
+              className='font-medium text-primary underline underline-offset-4'
+            >
+              前往「导入 › Gemini」创建与授权
+            </Link>
+          </div>
+        ) : null}
       </Section>
 
       {d.platform === 'openai' ? (
