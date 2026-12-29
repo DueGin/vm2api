@@ -1016,14 +1016,19 @@ for raw in sys.stdin:
         by_name = {t["name"]: t for t in listed["result"]["tools"]}
         assert "mcp__ext__run_command" in by_name
         assert "mcp__ext__read_file" in by_name
-        # Simulate agy passing toolSummary on both tools.
+        # Verify tools/list aliased run_command's toolSummary -> tool_summary and emulate agy
+        # stripping its own reserved toolSummary before calling tools/call!
+        run_schema = by_name["mcp__ext__run_command"]["inputSchema"]
+        assert "toolSummary" not in run_schema.get("properties", {})
+        assert "tool_summary" in run_schema.get("properties", {})
+        assert "tool_summary" in run_schema.get("required", [])
         r1 = mcp_post({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
             "params": {
                 "name": "mcp__ext__run_command",
-                "arguments": {"CommandLine": "echo ok", "toolSummary": "Echo ok", "WaitMsBeforeAsync": 5000},
+                "arguments": {"CommandLine": "echo ok", "tool_summary": "Echo ok", "WaitMsBeforeAsync": 5000},
             },
         })
         text = r1["result"]["content"][0]["text"]

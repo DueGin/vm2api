@@ -67,14 +67,88 @@ struct ParkedCall {
 #[derive(Debug, Clone)]
 struct BridgedToolMeta {
     original_name: String,
-    strip_injected_tool_summary: bool,
+    tool_summary_alias: Option<String>,
 }
 
-fn schema_declares_tool_summary(schema: &Value) -> bool {
-    schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_some_and(|props| props.contains_key("toolSummary"))
+fn schema_requires_tool_summary(schema: &Value) -> bool {
+    let has_in_req = |v: &Value| {
+        v.get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some("toolSummary")))
+    };
+    if has_in_req(schema) {
+        return true;
+    }
+    if let Some(items) = schema.get("allOf").and_then(Value::as_array) {
+        if items.iter().any(has_in_req) {
+            return true;
+        }
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(items) = schema.get(key).and_then(Value::as_array) {
+            let obj_items: Vec<&Value> = items
+                .iter()
+                .filter(|item| {
+                    item.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.eq_ignore_ascii_case("object"))
+                        || item.get("properties").and_then(Value::as_object).is_some()
+                })
+                .collect();
+            if !obj_items.is_empty() && obj_items.iter().all(|item| has_in_req(item)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Prepares a client tool's JSON Schema for `agy`'s MCP toolbox.
+///
+/// `agy` reserves the top-level parameter `"toolSummary"` on every MCP tool: it appends
+/// `"toolSummary"` to `required` (failing Draft 2020-12 if already present) and strips
+/// `"toolSummary"` from `tools/call` arguments before forwarding to our MCP server.
+/// When a caller's tool explicitly declares `"toolSummary"` (such as Orca's `run_command`),
+/// we alias it to a non-colliding property name in `tools/list` and restore it back to
+/// `"toolSummary"` in `tools/call` so the caller never loses a required parameter.
+fn prepare_mcp_tool_schema(raw_schema: &Value) -> (Value, Option<String>) {
+    let required_tool_summary = schema_requires_tool_summary(raw_schema);
+    let mut folded = fold_object_root_schema(raw_schema);
+    let Some(root) = folded.as_object_mut() else {
+        return (folded, None);
+    };
+    let Some(props) = root.get_mut("properties").and_then(Value::as_object_mut) else {
+        return (folded, None);
+    };
+    let Some(ts_prop) = props.remove("toolSummary") else {
+        return (folded, None);
+    };
+    let alias = ["tool_summary", "client_tool_summary", "_client_toolSummary"]
+        .into_iter()
+        .find(|cand| !props.contains_key(*cand))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let mut n = 0usize;
+            loop {
+                let cand = format!("_client_toolSummary_{n}");
+                if !props.contains_key(&cand) {
+                    break cand;
+                }
+                n += 1;
+            }
+        });
+    props.insert(alias.clone(), ts_prop);
+    if required_tool_summary {
+        let req = root
+            .entry("required".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(arr) = req.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(alias.as_str())) {
+                arr.push(Value::String(alias.clone()));
+            }
+        }
+    }
+    (folded, Some(alias))
 }
 
 struct StateData {
@@ -113,11 +187,12 @@ impl McpBridge {
         let token = hex::encode(token_bytes);
         let mut by_bridge = HashMap::new();
         for tool in &tools {
+            let (_, tool_summary_alias) = prepare_mcp_tool_schema(&tool.schema);
             by_bridge.insert(
                 bridge_tool_name(&tool.original_name),
                 BridgedToolMeta {
                     original_name: tool.original_name.clone(),
-                    strip_injected_tool_summary: !schema_declares_tool_summary(&tool.schema),
+                    tool_summary_alias,
                 },
             );
         }
@@ -169,11 +244,12 @@ impl McpBridge {
     pub fn update_tools(&self, tools: Vec<ClientTool>, tool_choice_none: bool) {
         let mut by_bridge = HashMap::new();
         for tool in &tools {
+            let (_, tool_summary_alias) = prepare_mcp_tool_schema(&tool.schema);
             by_bridge.insert(
                 bridge_tool_name(&tool.original_name),
                 BridgedToolMeta {
                     original_name: tool.original_name.clone(),
-                    strip_injected_tool_summary: !schema_declares_tool_summary(&tool.schema),
+                    tool_summary_alias,
                 },
             );
         }
@@ -454,9 +530,10 @@ async fn handle_request(state: Arc<StateData>, request: &Value) -> (StatusCode, 
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .map(|tool| {
+                    let (input_schema, _) = prepare_mcp_tool_schema(&tool.schema);
                     let mut entry = json!({
                         "name": bridge_tool_name(&tool.original_name),
-                        "inputSchema": fold_object_root_schema(&tool.schema),
+                        "inputSchema": input_schema,
                         "_meta": {
                             "antigravity/alwaysLoad": true
                         }
@@ -533,10 +610,14 @@ async fn handle_request(state: Arc<StateData>, request: &Value) -> (StatusCode, 
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            // agy injects a required `toolSummary` field into every MCP tool schema; strip it
-            // back out before forwarding unless the caller's tool explicitly declared it.
-            if meta.strip_injected_tool_summary {
-                if let Some(obj) = arguments.as_object_mut() {
+            if let Some(obj) = arguments.as_object_mut() {
+                if let Some(alias) = meta.tool_summary_alias.as_deref() {
+                    // Restore aliased `toolSummary` after agy strips its reserved `toolSummary`.
+                    if let Some(aliased_val) = obj.remove(alias) {
+                        obj.insert("toolSummary".to_owned(), aliased_val);
+                    }
+                } else {
+                    // Strip agy's auto-injected `toolSummary` for tools that did not declare it.
                     obj.remove("toolSummary");
                 }
             }
@@ -720,7 +801,36 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. Tool declaring toolSummary preserves it.
+        // 0. tools/list aliases declared toolSummary -> tool_summary and keeps it required,
+        // while keeping root required free of "toolSummary" so agy's append never duplicates.
+        let (mut s0, _) = post_mcp_raw(
+            &bridge.url,
+            json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {}}),
+        )
+        .await;
+        let mut raw0 = Vec::new();
+        s0.read_to_end(&mut raw0).await.unwrap();
+        let body0 = std::str::from_utf8(&raw0)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .1;
+        let listed: Value = serde_json::from_str(body0).unwrap();
+        let run_cmd = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mcp__ext__run_command")
+            .unwrap();
+        assert!(run_cmd["inputSchema"]["properties"].get("toolSummary").is_none());
+        assert!(run_cmd["inputSchema"]["properties"].get("tool_summary").is_some());
+        assert_eq!(
+            run_cmd["inputSchema"]["required"],
+            json!(["CommandLine", "tool_summary"])
+        );
+
+        // 1. Tool declaring toolSummary restores aliased tool_summary -> toolSummary even after
+        // agy strips its own reserved toolSummary parameter before calling tools/call.
         let (mut s1, _) = post_mcp_raw(
             &bridge.url,
             json!({
@@ -729,7 +839,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "mcp__ext__run_command",
-                    "arguments": {"CommandLine": "ls", "toolSummary": "List files"}
+                    "arguments": {"CommandLine": "ls", "tool_summary": "List files"}
                 }
             }),
         )
@@ -737,6 +847,7 @@ mod tests {
         let call1 = rx.recv().await.unwrap();
         assert_eq!(call1.arguments["CommandLine"], "ls");
         assert_eq!(call1.arguments["toolSummary"], "List files");
+        assert!(call1.arguments.get("tool_summary").is_none());
         bridge.resolve(
             Some(&call1.call_id),
             &call1.original_tool_name,
