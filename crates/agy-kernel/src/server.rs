@@ -1,16 +1,22 @@
 use crate::{
     acp::{
-        AcpCancelHandle, AcpCapabilities, AcpEvent, AcpProcess, SetModelOutcome,
+        AcpCancelHandle, AcpCapabilities, AcpEvent, AcpProcess, ForkError, ForkMessageId,
+        SetModelOutcome,
         classify_upstream_error, eligibility_error, failure_notice_error, is_executor_error,
         is_failure_notice, probe_async_with_identity,
     },
-    config::{AccountConfig, KernelConfig, validate_proxy_url},
+    config::{AccountConfig, HistoryGuardMode, KernelConfig, validate_proxy_url},
     error::KernelError,
     fifo_diag::FifoDiagnostics,
     fingerprint::scoped_conversation_key,
-    isolation::{TurnSandboxDir, inspect_account_credential, validate_private_dir},
+    history::{HistoryHash, SegmentBuilder, compute_predicted_prefix_hash, short_hash},
+    isolation::{inspect_account_credential, validate_private_dir},
+    lineage::{Checkpoint, Head, LineageLease, LineageState},
     mcp_bridge::{ClientTool, FunctionCall, MCP_SERVER_NAME, McpBridge, ResolveOutcome},
-    pool::{AccountPool, AccountRegistry, ParkedContinuation, TurnPermit, WarmSession},
+    pool::{
+        AccountPool, AccountRegistry, KnownSession, ParkedContinuation, ParkedContinuationParts,
+        TurnPermit, WarmSession,
+    },
     protocol::{
         MIN_AGY_VERSION, ParsedTurn, ProviderResult, Usage, acp_prompt_blocks, bridge_tool_name,
         encode_partial_error_sse, encode_provider_result, encode_text_sse, gemini_finish_event,
@@ -39,7 +45,7 @@ use std::{
     },
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -53,6 +59,7 @@ use tokio::{
 /// multimodal or long-context turns before `max_request_bytes` is ever consulted; the slack
 /// lets `parse_envelope` answer slightly oversized bodies with a structured 413.
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024 + 64 * 1024;
+const MAX_LINEAGE_BASE_BYTES: usize = 256;
 
 struct ActiveTurnControl {
     cancel_tx: watch::Sender<bool>,
@@ -105,7 +112,7 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(config: KernelConfig) -> Self {
-        let accounts = AccountRegistry::new(config.accounts.clone());
+        let accounts = AccountRegistry::new(config.accounts.clone(), (&config).into());
         Self {
             config: Arc::new(Mutex::new(config)),
             accounts: Arc::new(accounts),
@@ -332,6 +339,8 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
         .unwrap_or_else(|| "unknown".into());
     let agy_compatible = semver_meets_min(&agy_version, MIN_AGY_VERSION);
     let mcp_http = probed.as_ref().is_some_and(|c| c.mcp_http);
+    let session_fork = probed.as_ref().is_some_and(|c| c.fork);
+    let history_guard = state.config.lock().await.history_guard;
 
     let pools = state.accounts.all();
     let mut accounts = Vec::with_capacity(pools.len());
@@ -340,8 +349,28 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
     let mut total_idle_slots = 0u64;
     let mut total_parked = 0u64;
     let mut total_queued = 0u64;
+    let mut lineage_count = 0usize;
+    let mut checkpoint_count = 0usize;
+    // continued, resets, shadow, tool history, fork ok, fork fallback, disk bytes, disk deleted
+    let mut rewind = [0u64; 8];
 
     for pool in pools {
+        let lineages = pool.lineages();
+        lineage_count += lineages.lineage_count();
+        checkpoint_count += lineages.checkpoint_count();
+        let stats = &lineages.stats;
+        for (total, counter) in rewind.iter_mut().zip([
+            &stats.continued,
+            &stats.resets,
+            &stats.shadow_mismatch,
+            &stats.tool_history_mismatch,
+            &stats.fork_ok,
+            &stats.fork_fallback,
+            &stats.disk_bytes,
+            &stats.disk_sessions_deleted,
+        ]) {
+            *total += counter.load(Ordering::Relaxed);
+        }
         let cfg = pool.config_snapshot();
         let cred_ok = inspect_account_credential(&cfg)
             .map(|v| v.present)
@@ -388,6 +417,9 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
     if mcp_http {
         cap_list.push("mcp_http_tools_v1");
     }
+    if session_fork {
+        cap_list.extend(["acp_session_fork_v1", "session_fork"]);
+    }
     let ready = state.ready.load(Ordering::SeqCst);
     let payload = json!({
         "ready": ready,
@@ -407,6 +439,19 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
             "idle_slots": total_idle_slots,
             "parked_continuations": total_parked,
             "max_concurrency": total_max_concurrency,
+            "history_guard": {
+                "mode": history_guard,
+                "continued": rewind[0],
+                "resets": rewind[1],
+                "shadow_mismatch": rewind[2],
+                "tool_history_mismatch": rewind[3],
+            },
+            "fork_ok": rewind[4],
+            "fork_fallback": rewind[5],
+            "lineage_count": lineage_count,
+            "checkpoint_count": checkpoint_count,
+            "session_disk_bytes": rewind[6],
+            "session_disk_deleted": rewind[7],
         },
         "capabilities": cap_list,
         "protocol_capabilities": {
@@ -415,6 +460,8 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
             "provider_result_v2": true,
             "gemini": true,
             "mcp_http_tools_v1": mcp_http,
+            "acp_session_fork_v1": session_fork,
+            "session_fork": session_fork,
             "image_generation_v1": false,
             "agy_version": agy_version,
             "min_agy_version": MIN_AGY_VERSION,
@@ -512,23 +559,24 @@ fn extract_client_tools(parsed: &ParsedTurn) -> Vec<ClientTool> {
         .collect()
 }
 
-fn encode_acp_update(message: &Value) -> Option<String> {
-    let method = message.get("method").and_then(Value::as_str)?;
-    if method != "session/update" {
-        return None;
+/// Model output carried by one `session/update`.
+enum ModelOutput<'a> {
+    Text { text: &'a str, thought: bool },
+    Image { mime: &'a str, data: &'a str },
+}
+
+impl ModelOutput<'_> {
+    fn encode(&self) -> String {
+        match self {
+            Self::Text { text, thought } => encode_text_sse(text, *thought),
+            Self::Image { mime, data } => gemini_image_event(mime, data),
+        }
     }
-    let params = message.get("params").unwrap_or(&Value::Null);
-    let update = params.get("update").unwrap_or(params);
-    let kind = update
-        .get("sessionUpdate")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    // Everything else (`user_message_chunk` echoes, tool calls, plans, usage, session info)
-    // is session metadata, not model output.
-    if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
-        return None;
-    }
-    let thought = kind == "agent_thought_chunk";
+}
+
+fn parse_acp_update(message: &Value) -> Option<ModelOutput<'_>> {
+    let update = model_update(message)?;
+    let thought = update["sessionUpdate"] == "agent_thought_chunk";
     let content = update.get("content").unwrap_or(update);
     if content.get("type").and_then(Value::as_str) == Some("image") {
         let mime = content
@@ -536,20 +584,100 @@ fn encode_acp_update(message: &Value) -> Option<String> {
             .and_then(Value::as_str)
             .unwrap_or("image/png");
         if let Some(data) = content.get("data").and_then(Value::as_str) {
-            return Some(gemini_image_event(mime, data));
+            return Some(ModelOutput::Image { mime, data });
         }
     }
-    if let Some(text) = content.get("text").and_then(Value::as_str) {
-        if !text.is_empty() {
-            return Some(encode_text_sse(text, thought));
+    [content, update]
+        .into_iter()
+        .filter_map(|source| source.get("text").and_then(Value::as_str))
+        .find(|text| !text.is_empty())
+        .map(|text| ModelOutput::Text { text, thought })
+}
+
+/// The `update` object of a model output chunk. Everything else (`user_message_chunk` echoes,
+/// tool calls, plans, usage, session info) is session metadata.
+fn model_update(message: &Value) -> Option<&Value> {
+    if message.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let params = message.get("params")?;
+    let update = params.get("update").unwrap_or(params);
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    matches!(kind, "agent_message_chunk" | "agent_thought_chunk").then_some(update)
+}
+
+/// What the model has produced for the current HTTP request.
+#[derive(Default)]
+struct TurnOutput {
+    /// Chat text shaped like agy's failure notice, withheld until the next event shows whether
+    /// the turn really ended there.
+    held_notice: Option<String>,
+    /// Everything delivered to the client, to recognize it when it comes back as history.
+    emitted: SegmentBuilder,
+    /// Last valid step id of the ACP turn, which may span several HTTP requests.
+    last_message_id: Option<ForkMessageId>,
+}
+
+impl TurnOutput {
+    /// Encodes one ACP notification for the client, withholding a possible failure notice.
+    fn absorb(&mut self, acp_session_id: &str, message: &Value) -> Option<String> {
+        let output = parse_acp_update(message);
+        self.record_message_id(acp_session_id, message);
+        let notice = match output {
+            Some(ModelOutput::Text {
+                text,
+                thought: false,
+            }) if is_failure_notice(text) => Some(text.to_owned()),
+            Some(_) => None,
+            None => return None,
+        };
+        // Any further output proves an earlier candidate was ordinary text: release it in order.
+        let released = self.release_notice();
+        self.held_notice = notice;
+        if self.held_notice.is_some() {
+            return released;
+        }
+        let output = output?;
+        match &output {
+            ModelOutput::Text {
+                text,
+                thought: false,
+            } => self.emitted.push_text(text),
+            ModelOutput::Text { .. } => {}
+            ModelOutput::Image { mime, data } => self.emitted.push_media(mime, data),
+        }
+        Some(released.unwrap_or_default() + &output.encode())
+    }
+
+    fn release_notice(&mut self) -> Option<String> {
+        let text = self.held_notice.take()?;
+        self.emitted.push_text(&text);
+        Some(encode_text_sse(&text, false))
+    }
+
+    fn record_calls(&mut self, calls: &[FunctionCall]) {
+        for call in calls {
+            self.emitted.push_call(
+                &call.original_tool_name,
+                Some(&call.arguments),
+                Some(&call.call_id),
+            );
         }
     }
-    if let Some(text) = update.get("text").and_then(Value::as_str) {
-        if !text.is_empty() {
-            return Some(encode_text_sse(text, thought));
+
+    fn record_message_id(&mut self, acp_session_id: &str, message: &Value) {
+        let foreign = message
+            .pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != acp_session_id);
+        let id = model_update(message)
+            .and_then(|update| update.get("messageId"))
+            .and_then(Value::as_str)
+            .and_then(ForkMessageId::parse);
+        if !foreign && id.is_some() {
+            self.last_message_id = id;
         }
     }
-    None
 }
 
 enum TurnItem {
@@ -589,37 +717,57 @@ struct ActiveStreamContext {
     max_response_bytes: usize,
     emitted_bytes: usize,
     event_rx: Option<mpsc::Receiver<AcpEvent>>,
-    /// Chat text shaped like agy's failure notice, withheld until the next event shows whether
-    /// the turn really ended there.
-    held_notice: Option<String>,
+    output: TurnOutput,
+    /// `H_m` and `m` of the request being answered.
+    input_hash: HistoryHash,
+    input_segments: usize,
+    /// See [`Head::diverged`].
+    diverged: bool,
+    fork_capable: bool,
+    /// agy ended the turn with a plain `end_turn`.
+    clean_end: bool,
     call_rx: Option<mpsc::UnboundedReceiver<FunctionCall>>,
     done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
     cancel_rx: watch::Receiver<bool>,
     cancel_handle: AcpCancelHandle,
     allowed_mcp_tools: Arc<SyncRwLock<Vec<String>>>,
     bridge: Option<McpBridge>,
-    sandbox: TurnSandboxDir,
+    lease: LineageLease,
     fifo: FifoDiagnostics,
 }
 
-/// Encodes one ACP notification for the client, withholding a possible failure notice.
-fn absorb_event(held_notice: &mut Option<String>, message: &Value) -> Option<String> {
-    let update = message.pointer("/params/update");
-    let notice = update
-        .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
-        .and_then(|u| u["content"]["text"].as_str())
-        .filter(|text| is_failure_notice(text));
-    let encoded = if notice.is_some() {
-        None
-    } else {
-        Some(encode_acp_update(message)?)
-    };
-    // Any further output proves an earlier candidate was ordinary text: release it in order.
-    let released = held_notice.take().map(|text| encode_text_sse(&text, false));
-    *held_notice = notice.map(str::to_owned);
-    match (released, encoded) {
-        (Some(first), Some(second)) => Some(first + &second),
-        (first, second) => first.or(second),
+impl ActiveStreamContext {
+    fn head(&self, checkpoint_key: Option<HistoryHash>) -> Head {
+        Head {
+            input_hash: self.input_hash,
+            input_segments: self.input_segments,
+            emitted: self.output.emitted.normalized(),
+            checkpoint_key,
+            diverged: self.diverged,
+        }
+    }
+
+    /// Makes a completed turn available to later rewinds.
+    fn commit_checkpoint(&mut self) -> Option<HistoryHash> {
+        let eligible = self.pool.lineage_policy().forks_enabled()
+            && self.fork_capable
+            && self.clean_end
+            && !self.ephemeral
+            && !self.diverged
+            && self.input_segments > 0;
+        let message_id = self.output.last_message_id.take().filter(|_| eligible)?;
+        let key =
+            compute_predicted_prefix_hash(self.input_hash, &self.output.emitted.normalized());
+        self.pool.lineages().commit_checkpoint(
+            self.lease.key(),
+            key,
+            Checkpoint {
+                acp_session_id: self.acp_session_id.clone(),
+                message_id,
+                session_identity: self.session_identity,
+            },
+        );
+        Some(key)
     }
 }
 
@@ -627,7 +775,7 @@ fn drain_buffered_chunks(ctx: &mut ActiveStreamContext) -> Vec<String> {
     let mut chunks = Vec::new();
     if let Some(rx) = ctx.event_rx.as_mut() {
         while let Ok(AcpEvent::Notification(message)) = rx.try_recv() {
-            chunks.extend(absorb_event(&mut ctx.held_notice, &message));
+            chunks.extend(ctx.output.absorb(&ctx.acp_session_id, &message));
         }
     }
     chunks
@@ -695,9 +843,8 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
                     // The call arrives over HTTP while its preceding text arrives over stdout.
                     // Flush that text now, or it would only surface after the tool result.
                     let mut leading_chunks = drain_buffered_chunks(ctx);
-                    if let Some(text) = ctx.held_notice.take() {
-                        leading_chunks.push(encode_text_sse(&text, false));
-                    }
+                    leading_chunks.extend(ctx.output.release_notice());
+                    ctx.output.record_calls(&batch);
                     return TurnItem::ToolCalls {
                         leading_chunks,
                         calls: batch,
@@ -715,7 +862,7 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
             } => {
                 match maybe_event {
                     Some(AcpEvent::Notification(msg)) => {
-                        if let Some(sse) = absorb_event(&mut ctx.held_notice, &msg) {
+                        if let Some(sse) = ctx.output.absorb(&ctx.acp_session_id, &msg) {
                             return TurnItem::Chunk(sse);
                         }
                     }
@@ -740,16 +887,17 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
                                 "agy ACP turn was cancelled",
                             ));
                         }
+                        ctx.clean_end = raw_stop == Some("end_turn");
                         let stop_reason = map_acp_stop_reason(raw_stop);
                         let usage = parse_usage_from_acp(&result);
-                        if let Some(text) = ctx.held_notice.take() {
+                        if let Some(text) = ctx.output.held_notice.as_deref() {
                             // agy reports a dead turn as chat text plus `end_turn`. Real model
                             // output always comes with usage; an executor error never is one.
-                            if usage.is_none() || is_executor_error(&text) {
-                                return TurnItem::Failed(failure_notice_error(&text));
+                            if usage.is_none() || is_executor_error(text) {
+                                return TurnItem::Failed(failure_notice_error(text));
                             }
-                            trailing_chunks.push(encode_text_sse(&text, false));
                         }
+                        trailing_chunks.extend(ctx.output.release_notice());
                         return TurnItem::Finished {
                             trailing_chunks,
                             stop_reason,
@@ -900,6 +1048,17 @@ async fn infer(
     let ephemeral =
         force_ephemeral || header_flag(&headers, "x-craggemini-session-ephemeral");
 
+    let lineage_header = header_str(&headers, "x-craggemini-lineage-base");
+    let lineage_base = lineage_header
+        .clone()
+        .filter(|base| base.len() <= MAX_LINEAGE_BASE_BYTES);
+    let lineage_state = if lineage_header.is_some() && lineage_base.is_none() {
+        LineageState::Unverified
+    } else {
+        LineageState::parse(header_str(&headers, "x-craggemini-lineage-state").as_deref())
+    };
+    let lineage_base = lineage_base.unwrap_or_else(|| raw_conversation_id.clone());
+
     let queue_budget = Duration::from_millis(
         turn.envelope
             .gateway_policy
@@ -919,13 +1078,23 @@ async fn infer(
     // Determine effective reset epoch and account-salted scoped conversation key.
     let old_epoch = pool.current_reset_epoch(&raw_conversation_id);
     let old_scoped = scoped_conversation_key(&account_cfg, &raw_conversation_id, old_epoch);
+    let lineage_key_of = |base: &str| {
+        scoped_conversation_key(&account_cfg, base, pool.current_reset_epoch(base))
+    };
     let scoped_conversation_id = if session_reset {
         pool.drop_conversation_state(&old_scoped).await;
+        if lineage_base == raw_conversation_id {
+            pool.lineages().retire(&old_scoped);
+        } else {
+            // Other branches of the same lineage may still be running.
+            pool.lineages().clear_checkpoints(&lineage_key_of(&lineage_base));
+        }
         let new_epoch = pool.bump_reset_epoch(&raw_conversation_id);
         scoped_conversation_key(&account_cfg, &raw_conversation_id, new_epoch)
     } else {
         old_scoped
     };
+    let lineage_key = lineage_key_of(&lineage_base);
 
     // Anti-replay check for any functionResponse call_id carried by this turn. A turn that is
     // rebuilt from its own full history never touches a live tool call, so it is exempt.
@@ -997,6 +1166,11 @@ async fn infer(
     };
     let session_identity = session_identity(&turn.parsed);
     let has_tool_results = !turn.parsed.function_responses.is_empty();
+    let input_hash = *turn
+        .parsed
+        .segment_hashes
+        .last()
+        .expect("the history digest always starts with H_0");
 
     // Tool results normally resume the parked ACP turn. When that turn is gone (kernel restart,
     // slot switch, eviction, lost response) or no longer matches, a request that carries the
@@ -1139,6 +1313,12 @@ async fn infer(
         *active_ctrl.acp_cancel.lock() = Some(parts.cancel_handle.clone());
         *active_ctrl.bridge.lock() = Some(parts.bridge.clone());
         parts.fifo.begin_turn();
+        // The pending call decides where a tool result goes, so an edited history cannot stop
+        // the turn here. It does disqualify the session from later strict comparisons.
+        let history_matches = parts.head.is_continued_by(&turn.parsed, lineage_state);
+        if !history_matches && pool.lineage_policy().guard != HistoryGuardMode::Off {
+            count(&pool.lineages().stats.tool_history_mismatch);
+        }
 
         ActiveStreamContext {
             pool: Arc::clone(&pool),
@@ -1161,14 +1341,22 @@ async fn infer(
             max_response_bytes,
             emitted_bytes: 0,
             event_rx: parts.event_rx,
-            held_notice: None,
+            output: TurnOutput {
+                last_message_id: parts.last_message_id,
+                ..TurnOutput::default()
+            },
+            input_hash,
+            input_segments: turn.parsed.segment_count,
+            diverged: parts.head.diverged || !history_matches,
+            fork_capable: parts.fork_capable,
+            clean_end: false,
             call_rx: Some(parts.call_rx),
             done_rx: parts.done_rx,
             cancel_rx,
             cancel_handle: parts.cancel_handle,
             allowed_mcp_tools: parts.allowed_mcp_tools,
             bridge: Some(parts.bridge),
-            sandbox: parts.sandbox,
+            lease: parts.lease,
             fifo: parts.fifo,
         }
     } else {
@@ -1180,6 +1368,7 @@ async fn infer(
             .collect();
 
         let pool_generation = pool.generation();
+        let mut previous_lineage = None;
         if !ephemeral {
             if has_tool_results {
                 // Rebuilding from history: a warm/resumed session would only receive the delta.
@@ -1188,117 +1377,186 @@ async fn infer(
                 pool.take_parked_continuation(&scoped_conversation_id).await
             {
                 // The client moved on without answering the tool call.
+                previous_lineage = abandoned.lineage_key().map(str::to_owned);
                 abandoned.abort().await;
             }
         }
-        let warm = if !ephemeral && !session_reset {
+        let stateful = !ephemeral && !session_reset && !has_tool_results;
+        let mut warm = if stateful {
             pool.take_warm_session(&scoped_conversation_id).await
         } else {
             None
         };
+        let known = if stateful {
+            pool.known_acp_session(&scoped_conversation_id)
+        } else {
+            None
+        };
+        // A conversation stays in the lineage it started in, even if a later request names a
+        // different base for it.
+        let existing = warm
+            .as_ref()
+            .map(|ws| (ws.head.clone(), ws.lease.key().to_owned()))
+            .or_else(|| {
+                known
+                    .as_ref()
+                    .map(|known| (known.head.clone(), known.lineage_key.clone()))
+            });
+        if let Some((_, key)) = &existing {
+            previous_lineage = Some(key.clone());
+        }
 
-        let (mut process, acp_session_id, bridge, call_rx, sandbox, fifo, used_warm) =
-            if let Some(mut ws) = warm {
-                // Recycle the warm session if its tool set or system prompt changed, or if the
-                // model switch fails on the live ACP session.
-                // agy reads `tools/list` once per session and our stateless endpoint cannot push
-                // `list_changed`, so a different tool set also needs a new process.
-                let tools_changed = match ws.bridge.as_ref() {
-                    Some(bridge) => !bridge.offers_same_tools(&client_tools),
-                    None => !client_tools.is_empty() && ws.process.capabilities.mcp_http,
-                };
-                let identity_changed = ws.session_identity != session_identity;
-                let model_switch_ok = if !turn.parsed.model.is_empty()
-                    && turn.parsed.model != ws.model
+        let guard = pool.lineage_policy().guard;
+        let stats = &pool.lineages().stats;
+        let continued = existing
+            .as_ref()
+            .is_some_and(|(head, _)| head.is_continued_by(&turn.parsed, lineage_state));
+        let mut diverged = existing.as_ref().is_some_and(|(head, _)| head.diverged);
+        let mut mode = known
+            .filter(|known| known.session_identity == session_identity)
+            .map(StartMode::Resume);
+        if stateful && existing.is_some() && !continued {
+            match guard {
+                HistoryGuardMode::Off => {}
+                HistoryGuardMode::Shadow => count(&stats.shadow_mismatch),
+                HistoryGuardMode::Enforce => count(&stats.resets),
+            }
+        }
+        if stateful && guard == HistoryGuardMode::Enforce {
+            if continued && turn.parsed.has_delta() {
+                count(&stats.continued);
+                if let Some((head, key)) = &existing
+                    && let Some(known_key) = &head.checkpoint_key
+                    && let Some(echoed) = turn.parsed.prefix_hash_before_latest
                 {
-                    ws.process
-                        .set_model_best_effort(&ws.acp_session_id, &turn.parsed.model)
-                        .await
-                } else {
-                    true
-                };
-                if tools_changed || identity_changed || !model_switch_ok {
-                    if identity_changed {
-                        pool.forget_acp_session(&scoped_conversation_id);
-                    }
-                    ws.shutdown().await;
-                    match start_fresh_acp_session(
-                        &agy_bin,
-                        &account_cfg,
-                        &pool,
-                        &scoped_conversation_id,
-                        &turn.parsed,
-                        session_identity,
-                        client_tools,
-                        bridged_names,
-                        timeout_ms,
-                        mcp_timeout,
-                        ephemeral,
-                    )
-                    .await
-                    {
-                        Ok(tuple) => tuple,
-                        Err(err) => {
-                            active_guard.disarm();
-                            pool.record_turn_failure(
-                                &err,
-                                circuit_failure_threshold,
-                                circuit_open_ms,
-                            );
-                            return error_response(err);
-                        }
-                    }
-                } else {
-                    let call_rx = if let Some(b) = ws.bridge.as_ref() {
-                        b.update_tools(client_tools, turn.parsed.tool_choice_none);
-                        Some(b.rebind_call_stream())
-                    } else {
-                        None
-                    };
-                    ws.process.set_allowed_mcp_tools(bridged_names);
-                    if let Some(level) = turn.parsed.thinking_level.as_deref() {
-                        ws.process
-                            .set_thinking_level(&ws.acp_session_id, level)
-                            .await;
-                    }
-                    (
-                        ws.process,
-                        ws.acp_session_id,
-                        ws.bridge,
-                        call_rx,
-                        ws.sandbox,
-                        ws.fifo,
-                        true,
-                    )
+                    pool.lineages().alias_checkpoint(key, known_key, echoed);
                 }
             } else {
-                match start_fresh_acp_session(
-                    &agy_bin,
-                    &account_cfg,
-                    &pool,
-                    &scoped_conversation_id,
-                    &turn.parsed,
-                    session_identity,
-                    client_tools,
-                    bridged_names,
-                    timeout_ms,
-                    mcp_timeout,
-                    ephemeral,
+                diverged = false;
+                mode = turn
+                    .parsed
+                    .prefix_hash_before_latest
+                    .filter(|_| pool.lineage_policy().forks_enabled() && turn.parsed.has_delta())
+                    .and_then(|prefix| {
+                        previous_lineage
+                            .iter()
+                            .chain([&lineage_key])
+                            .find_map(|key| {
+                                pool.lineages()
+                                    .lease_checkpoint(key, &prefix, &session_identity)
+                            })
+                    })
+                    .map(|(lease, checkpoint)| StartMode::Fork { lease, checkpoint });
+                tracing::debug!(
+                    prefix = %turn
+                        .parsed
+                        .prefix_hash_before_latest
+                        .as_ref()
+                        .map(short_hash)
+                        .unwrap_or_default(),
+                    segments = turn.parsed.segment_count,
+                    fork = mode.is_some(),
+                    "history does not continue the live session"
+                );
+                pool.forget_acp_session(&scoped_conversation_id);
+                if let Some(stale) = warm.take() {
+                    stale.shutdown().await;
+                }
+            }
+        }
+
+        let mut used_warm = None;
+        if let Some(mut ws) = warm {
+            // Recycle the warm session if its tool set or system prompt changed, or if the
+            // model switch fails on the live ACP session.
+            // agy reads `tools/list` once per session and our stateless endpoint cannot push
+            // `list_changed`, so a different tool set also needs a new process.
+            let tools_changed = match ws.bridge.as_ref() {
+                Some(bridge) => !bridge.offers_same_tools(&client_tools),
+                None => !client_tools.is_empty() && ws.process.capabilities.mcp_http,
+            };
+            let identity_changed = ws.session_identity != session_identity;
+            let model_switch_ok = if !turn.parsed.model.is_empty() && turn.parsed.model != ws.model
+            {
+                ws.process
+                    .set_model_best_effort(&ws.acp_session_id, &turn.parsed.model)
+                    .await
+            } else {
+                true
+            };
+            if tools_changed || identity_changed || !model_switch_ok {
+                ws.shutdown().await;
+            } else {
+                let call_rx = ws.bridge.as_ref().map(|bridge| {
+                    bridge.update_tools(client_tools.clone(), turn.parsed.tool_choice_none);
+                    bridge.rebind_call_stream()
+                });
+                ws.process.set_allowed_mcp_tools(bridged_names.clone());
+                if let Some(level) = turn.parsed.thinking_level.as_deref() {
+                    ws.process
+                        .set_thinking_level(&ws.acp_session_id, level)
+                        .await;
+                }
+                used_warm = Some(StartedSession {
+                    process: ws.process,
+                    acp_session_id: ws.acp_session_id,
+                    bridge: ws.bridge,
+                    call_rx,
+                    lease: ws.lease,
+                    fifo: ws.fifo,
+                    holds_history: true,
+                });
+            }
+        }
+        let started = match used_warm {
+            Some(session) => Ok(session),
+            None => {
+                // The old session stays unusable unless it is resumed or this turn completes.
+                if !ephemeral && mode.is_none() {
+                    pool.forget_acp_session(&scoped_conversation_id);
+                }
+                start_acp_session(
+                    StartRequest {
+                        agy_bin: &agy_bin,
+                        account_cfg: &account_cfg,
+                        pool: &pool,
+                        scoped_conversation_id: &scoped_conversation_id,
+                        lineage_key: &lineage_key,
+                        parsed: &turn.parsed,
+                        client_tools: &client_tools,
+                        bridged_names: &bridged_names,
+                        mcp_timeout,
+                        ephemeral,
+                    },
+                    mode.unwrap_or(StartMode::New),
                 )
                 .await
-                {
-                    Ok(tuple) => tuple,
-                    Err(err) => {
-                        active_guard.disarm();
-                        pool.record_turn_failure(&err, circuit_failure_threshold, circuit_open_ms);
-                        return error_response(err);
-                    }
-                }
-            };
+            }
+        };
+        let StartedSession {
+            mut process,
+            acp_session_id,
+            bridge,
+            call_rx,
+            lease,
+            fifo,
+            holds_history,
+        } = match started {
+            Ok(session) => session,
+            Err(err) => {
+                active_guard.disarm();
+                pool.record_turn_failure(&err, circuit_failure_threshold, circuit_open_ms);
+                return error_response(err);
+            }
+        };
+        if !holds_history {
+            diverged = false;
+        }
 
         let inline_system = !process.capabilities.antigravity_system_prompt_append;
-        let prompt_blocks = acp_prompt_blocks(&turn.parsed, inline_system, used_warm);
+        let prompt_blocks = acp_prompt_blocks(&turn.parsed, inline_system, holds_history);
         let cancel_handle = process.cancel_handle();
+        let fork_capable = process.capabilities.fork;
         let allowed_mcp_tools = process.allowed_tools_handle();
         *active_ctrl.acp_cancel.lock() = Some(cancel_handle.clone());
         *active_ctrl.bridge.lock() = bridge.clone();
@@ -1344,14 +1602,19 @@ async fn infer(
             max_response_bytes,
             emitted_bytes: 0,
             event_rx: Some(event_rx),
-            held_notice: None,
+            output: TurnOutput::default(),
+            input_hash,
+            input_segments: turn.parsed.segment_count,
+            diverged,
+            fork_capable,
+            clean_end: false,
             call_rx,
             done_rx,
             cancel_rx,
             cancel_handle,
             allowed_mcp_tools,
             bridge,
-            sandbox,
+            lease,
             fifo,
         }
     };
@@ -1642,138 +1905,224 @@ async fn infer(
         .expect("valid live SSE response")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_fresh_acp_session(
-    agy_bin: &std::path::Path,
-    account_cfg: &AccountConfig,
-    pool: &Arc<AccountPool>,
-    scoped_conversation_id: &str,
-    parsed: &ParsedTurn,
-    session_identity: [u8; 32],
-    client_tools: Vec<ClientTool>,
-    bridged_names: Vec<String>,
-    timeout_ms: u64,
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How a new `agy` process obtains the conversation so far.
+enum StartMode {
+    /// `session/new`, with the whole transcript in the first prompt.
+    New,
+    /// `session/resume` of this conversation's own last session.
+    Resume(KnownSession),
+    /// `session/fork` right after an earlier turn.
+    Fork {
+        lease: LineageLease,
+        checkpoint: Arc<Checkpoint>,
+    },
+}
+
+struct StartRequest<'a> {
+    agy_bin: &'a std::path::Path,
+    account_cfg: &'a AccountConfig,
+    pool: &'a Arc<AccountPool>,
+    scoped_conversation_id: &'a str,
+    lineage_key: &'a str,
+    parsed: &'a ParsedTurn,
+    client_tools: &'a [ClientTool],
+    bridged_names: &'a [String],
     mcp_timeout: Duration,
     ephemeral: bool,
-) -> Result<
-    (
-        AcpProcess,
-        String,
-        Option<McpBridge>,
-        Option<mpsc::UnboundedReceiver<FunctionCall>>,
-        TurnSandboxDir,
-        FifoDiagnostics,
-        bool,
-    ),
-    KernelError,
-> {
-    let sandbox_ttl_ms = if timeout_ms == 0 {
-        3_600_000
-    } else {
-        timeout_ms
-    };
-    let sandbox =
-        TurnSandboxDir::create(&account_cfg.work_dir, Duration::from_millis(sandbox_ttl_ms))?;
-    let fifo = FifoDiagnostics::create(
-        &account_cfg.run_dir,
-        &format!("turn-{}", uuid::Uuid::new_v4().simple()),
-    )?;
-    let mut process = match AcpProcess::spawn(agy_bin, account_cfg, &fifo).await {
-        Ok(p) => p,
-        Err(err) => {
-            if let Some(diag) = fifo.snapshot_after_failure().into_iter().last() {
-                return Err(eligibility_error(&diag));
-            }
-            return Err(err);
-        }
-    };
-    process.set_allowed_mcp_tools(bridged_names);
+}
 
-    let (bridge, call_rx) = if client_tools.is_empty() || !process.capabilities.mcp_http {
-        (None, None)
-    } else {
-        let (b, rx) = McpBridge::start(
-            account_cfg.account_id.clone(),
-            scoped_conversation_id.to_owned(),
-            client_tools,
-            parsed.tool_choice_none,
-            mcp_timeout,
-        )
-        .await
-        .map_err(|e| KernelError::worker_unavailable(format!("cannot start MCP bridge: {e}")))?;
-        (Some(b), Some(rx))
+struct StartedSession {
+    process: AcpProcess,
+    acp_session_id: String,
+    bridge: Option<McpBridge>,
+    call_rx: Option<mpsc::UnboundedReceiver<FunctionCall>>,
+    lease: LineageLease,
+    fifo: FifoDiagnostics,
+    /// The session already contains the history: send only the new user turn.
+    holds_history: bool,
+}
+
+/// Opens a session on a new process. Nothing has been sent to the client yet, so a failed
+/// resume or fork silently becomes a full replay.
+async fn start_acp_session(
+    request: StartRequest<'_>,
+    mode: StartMode,
+) -> Result<StartedSession, KernelError> {
+    let lineages = request.pool.lineages();
+    let (lease, mut source) = match mode {
+        _ if request.ephemeral => (lineages.lease_ephemeral()?, SessionSource::New),
+        StartMode::New => (lineages.lease(request.lineage_key)?, SessionSource::New),
+        StartMode::Resume(known) => (
+            lineages.lease(&known.lineage_key)?,
+            SessionSource::Resume(known.acp_session_id),
+        ),
+        StartMode::Fork { lease, checkpoint } => (lease, SessionSource::Fork(checkpoint)),
     };
+    loop {
+        let (mut process, fifo) = spawn_agy(&request).await?;
+        let (bridge, call_rx) =
+            if request.client_tools.is_empty() || !process.capabilities.mcp_http {
+                (None, None)
+            } else {
+                let (bridge, calls) = McpBridge::start(
+                    request.account_cfg.account_id.clone(),
+                    request.scoped_conversation_id.to_owned(),
+                    request.client_tools.to_vec(),
+                    request.parsed.tool_choice_none,
+                    request.mcp_timeout,
+                )
+                .await
+                .map_err(|e| {
+                    KernelError::worker_unavailable(format!("cannot start MCP bridge: {e}"))
+                })?;
+                (Some(bridge), Some(calls))
+            };
+        let mcp_servers = bridge
+            .as_ref()
+            .map(|b| vec![json!({"type": "http", "name": MCP_SERVER_NAME, "url": b.url})])
+            .unwrap_or_default();
 
-    let mcp_servers = bridge
-        .as_ref()
-        .map(|b| vec![json!({"type": "http", "name": MCP_SERVER_NAME, "url": b.url})])
-        .unwrap_or_default();
-
-    // Only attempt session/resume when non-ephemeral, supported, and the stored session identity
-    // matches the current request; otherwise forget the stale session and open fresh (N4).
-    let resumed_id = if !ephemeral && process.capabilities.resume {
-        match pool.known_acp_session(scoped_conversation_id) {
-            Some((prev_sid, prev_hash)) if prev_hash == session_identity => process
-                .resume_session(&prev_sid, sandbox.path(), mcp_servers.clone())
+        let inherited = match std::mem::replace(&mut source, SessionSource::New) {
+            SessionSource::New => None,
+            SessionSource::Resume(session_id) if process.capabilities.resume => process
+                .resume_session(&session_id, lease.cwd(), mcp_servers.clone())
                 .await
                 .ok(),
-            Some(_) => {
-                pool.forget_acp_session(scoped_conversation_id);
-                None
-            }
-            None => None,
-        }
-    } else {
-        None
-    };
-
-    let (session_id, used_warm) = if let Some(sid) = resumed_id {
-        (sid, true)
-    } else {
-        let sid = match process
-            .new_session(
-                sandbox.path(),
-                mcp_servers,
-                Some(parsed.system_prompt.as_str()),
-            )
-            .await
-        {
-            Ok(sid) => sid,
-            Err(err) => {
-                if let Some(diag) = fifo.snapshot_after_failure().into_iter().last() {
-                    return Err(eligibility_error(&diag));
+            SessionSource::Resume(_) => None,
+            SessionSource::Fork(checkpoint) => {
+                match fork(&request, &mut process, &lease, &checkpoint, mcp_servers.clone()).await {
+                    Ok(session_id) => session_id,
+                    Err(DiscardProcess) => {
+                        if let Some(bridge) = bridge {
+                            bridge.abort();
+                        }
+                        process.shutdown().await;
+                        continue;
+                    }
                 }
-                return Err(err);
             }
         };
-        (sid, false)
-    };
+        let holds_history = inherited.is_some();
+        let session_id = match inherited {
+            Some(id) => id,
+            None => match process
+                .new_session(
+                    lease.cwd(),
+                    mcp_servers,
+                    Some(request.parsed.system_prompt.as_str()),
+                )
+                .await
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    if let Some(diag) = fifo.snapshot_after_failure().into_iter().last() {
+                        return Err(eligibility_error(&diag));
+                    }
+                    return Err(err);
+                }
+            },
+        };
+        lease.track_session(&session_id);
 
-    // Ensure requested model is applied honestly: fail closed on explicit rejection rather
-    // than returning 200 with a lied `reported_model` (M1).
-    match process.set_model(&session_id, &parsed.model).await {
-        SetModelOutcome::Applied | SetModelOutcome::MethodUnsupported => {}
-        SetModelOutcome::Rejected(reason) => {
-            process.shutdown().await;
-            return Err(KernelError::new(
-                StatusCode::NOT_FOUND,
-                "gemini_model_unavailable",
-                format!("agy ACP rejected model {}: {reason}", parsed.model),
-            ));
+        // Ensure requested model is applied honestly: fail closed on explicit rejection rather
+        // than returning 200 with a lied `reported_model` (M1). A new process always starts on
+        // agy's default model, also for resumed and forked sessions.
+        let model = &request.parsed.model;
+        match process.set_model(&session_id, model).await {
+            SetModelOutcome::Applied | SetModelOutcome::MethodUnsupported => {}
+            SetModelOutcome::Rejected(reason) => {
+                process.shutdown().await;
+                return Err(KernelError::new(
+                    StatusCode::NOT_FOUND,
+                    "gemini_model_unavailable",
+                    format!("agy ACP rejected model {model}: {reason}"),
+                ));
+            }
+        }
+        if let Some(level) = request.parsed.thinking_level.as_deref() {
+            process.set_thinking_level(&session_id, level).await;
+        }
+        return Ok(StartedSession {
+            process,
+            acp_session_id: session_id,
+            bridge,
+            call_rx,
+            lease,
+            fifo,
+            holds_history,
+        });
+    }
+}
+
+enum SessionSource {
+    New,
+    Resume(String),
+    Fork(Arc<Checkpoint>),
+}
+
+/// The fork's outcome is unknown; whatever this process does next cannot be trusted.
+struct DiscardProcess;
+
+/// `Ok(None)` means agy declined and the same process can open a new session instead.
+async fn fork(
+    request: &StartRequest<'_>,
+    process: &mut AcpProcess,
+    lease: &LineageLease,
+    checkpoint: &Checkpoint,
+    mcp_servers: Vec<Value>,
+) -> Result<Option<String>, DiscardProcess> {
+    let lineages = request.pool.lineages();
+    if !process.capabilities.fork {
+        count(&lineages.stats.fork_fallback);
+        return Ok(None);
+    }
+    let outcome = process
+        .fork_session(
+            &checkpoint.acp_session_id,
+            &checkpoint.message_id,
+            lease.cwd(),
+            mcp_servers,
+            request.pool.lineage_policy().fork_timeout,
+        )
+        .await;
+    match outcome {
+        Ok(session_id) => {
+            count(&lineages.stats.fork_ok);
+            Ok(Some(session_id))
+        }
+        Err(error) => {
+            count(&lineages.stats.fork_fallback);
+            tracing::warn!(?error, "session/fork failed; replaying the full history");
+            if matches!(error, ForkError::Transport(_)) {
+                return Err(DiscardProcess);
+            }
+            lineages.evict_checkpoint(lease.key(), checkpoint, error.source_missing());
+            Ok(None)
         }
     }
-    if let Some(level) = parsed.thinking_level.as_deref() {
-        process.set_thinking_level(&session_id, level).await;
+}
+
+async fn spawn_agy(
+    request: &StartRequest<'_>,
+) -> Result<(AcpProcess, FifoDiagnostics), KernelError> {
+    let fifo = FifoDiagnostics::create(
+        &request.account_cfg.run_dir,
+        &format!("turn-{}", uuid::Uuid::new_v4().simple()),
+    )?;
+    match AcpProcess::spawn(request.agy_bin, request.account_cfg, &fifo).await {
+        Ok(mut process) => {
+            process.set_allowed_mcp_tools(request.bridged_names.to_vec());
+            Ok((process, fifo))
+        }
+        Err(err) => match fifo.snapshot_after_failure().into_iter().last() {
+            Some(diag) => Err(eligibility_error(&diag)),
+            None => Err(err),
+        },
     }
-    Ok((
-        process,
-        session_id,
-        bridge,
-        call_rx,
-        sandbox,
-        fifo,
-        used_warm,
-    ))
 }
 
 async fn park_tool_ctx(mut ctx: ActiveStreamContext) {
@@ -1782,22 +2131,28 @@ async fn park_tool_ctx(mut ctx: ActiveStreamContext) {
         // Mid-tool state is not resumable; it is remembered again once the turn completes.
         ctx.pool.forget_acp_session(&ctx.scoped_conversation_id);
     }
+    let head = ctx.head(None);
     if let (Some(bridge), Some(call_rx)) = (ctx.bridge, ctx.call_rx) {
         let cont = ParkedContinuation::new(
-            ctx.pool.account_id(),
-            ctx.scoped_conversation_id,
-            ctx.acp_session_id,
-            ctx.reported_model,
-            ctx.session_identity,
-            ctx.pool_generation,
-            bridge,
-            ctx.allowed_mcp_tools,
-            ctx.cancel_handle,
-            ctx.event_rx,
-            call_rx,
-            ctx.done_rx,
-            ctx.sandbox,
-            ctx.fifo,
+            ParkedContinuationParts {
+                account_id: ctx.pool.account_id(),
+                scoped_conversation_id: ctx.scoped_conversation_id,
+                acp_session_id: ctx.acp_session_id,
+                model: ctx.reported_model,
+                session_identity: ctx.session_identity,
+                generation: ctx.pool_generation,
+                bridge,
+                allowed_mcp_tools: ctx.allowed_mcp_tools,
+                cancel_handle: ctx.cancel_handle,
+                event_rx: ctx.event_rx,
+                call_rx,
+                done_rx: ctx.done_rx,
+                head,
+                last_message_id: ctx.output.last_message_id,
+                fork_capable: ctx.fork_capable,
+                lease: ctx.lease,
+                fifo: ctx.fifo,
+            },
             Instant::now() + ctx.mcp_tool_timeout,
         );
         ctx.pool.park_continuation(cont).await;
@@ -1821,12 +2176,21 @@ async fn cleanup_finished_ctx(
             ctx.circuit_open_ms,
         );
     }
+    let mut checkpoint_key = None;
+    if succeeded && ctx.pool_generation == ctx.pool.generation() {
+        checkpoint_key = ctx.commit_checkpoint();
+    }
+    let head = ctx.head(checkpoint_key);
     if !ctx.ephemeral {
         if succeeded && ctx.pool_generation == ctx.pool.generation() {
             ctx.pool.remember_acp_session(
                 &ctx.scoped_conversation_id,
-                ctx.acp_session_id.clone(),
-                ctx.session_identity,
+                KnownSession {
+                    acp_session_id: ctx.acp_session_id.clone(),
+                    session_identity: ctx.session_identity,
+                    head: head.clone(),
+                    lineage_key: ctx.lease.key().to_owned(),
+                },
             );
         } else {
             ctx.pool.forget_acp_session(&ctx.scoped_conversation_id);
@@ -1841,7 +2205,8 @@ async fn cleanup_finished_ctx(
                 session_identity: ctx.session_identity,
                 generation: ctx.pool_generation,
                 bridge: ctx.bridge,
-                sandbox: ctx.sandbox,
+                head,
+                lease: ctx.lease,
                 fifo: ctx.fifo,
                 last_used: Instant::now(),
             };

@@ -1251,6 +1251,7 @@ impl PlatformBuilder for GeminiNativeBuilder {
                 .unwrap_or("req_gemini_flat");
             let supports_acp_admission_v1 = draft_supports_acp_admission_v1(draft);
             let supports_acp_custom_agent_v1 = draft_supports_acp_custom_agent_v1(draft);
+            let supports_acp_session_fork_v1 = draft_supports_acp_session_fork_v1(draft);
 
             let mut env_obj = Map::new();
             env_obj.insert(
@@ -1324,6 +1325,26 @@ impl PlatformBuilder for GeminiNativeBuilder {
                         headers.insert("x-craggemini-conversation-id", hv);
                     }
                     env_obj.insert("conversation_id".to_owned(), Value::String(scoped_conv_id));
+                }
+                if supports_acp_session_fork_v1 && !is_ephemeral_probe {
+                    if let Some(lineage_base) = extra
+                        .get("gemini_lineage_base")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_gemini_conversation_id(s))
+                        && let Ok(hv) = HeaderValue::from_str(lineage_base)
+                    {
+                        headers.insert("x-craggemini-lineage-base", hv);
+                    }
+                    if let Some(lineage_state) = extra
+                        .get("gemini_lineage_state")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| matches!(*s, "verified" | "branched" | "unverified"))
+                        && let Ok(hv) = HeaderValue::from_str(lineage_state)
+                    {
+                        headers.insert("x-craggemini-lineage-state", hv);
+                    }
                 }
             }
             if let Some(gp_obj) = extra
@@ -1487,6 +1508,67 @@ fn draft_supports_acp_custom_agent_v1(draft: &AttemptDraft) -> bool {
             let root = val.get("routing").filter(|v| v.is_object()).unwrap_or(val);
             if let Some(obj) = root.as_object() {
                 if let Some(flag) = extract_acp_custom_agent_from_lookup(|k| obj.get(k)) {
+                    return flag;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_acp_session_fork_from_lookup<'a>(
+    get: impl Fn(&str) -> Option<&'a Value>,
+) -> Option<bool> {
+    if let Some(v) = get("acp_session_fork_v1").and_then(Value::as_bool) {
+        return Some(v);
+    }
+    if let Some(v) = get("target_protocol_capabilities")
+        .and_then(|c| c.get("acp_session_fork_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(v) = get("acp_policy")
+        .and_then(|p| p.get("acp_session_fork_v1"))
+        .and_then(Value::as_bool)
+    {
+        return Some(v);
+    }
+    if let Some(gem) = get("gemini").and_then(Value::as_object) {
+        if let Some(v) = gem
+            .get("acp_session_fork_v1")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                gem.get("acp_policy")
+                    .and_then(|p| p.get("acp_session_fork_v1"))
+                    .and_then(Value::as_bool)
+            })
+        {
+            return Some(v);
+        }
+    }
+    if get("capabilities")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str() == Some("acp_session_fork_v1"))
+        })
+    {
+        return Some(true);
+    }
+    None
+}
+
+fn draft_supports_acp_session_fork_v1(draft: &AttemptDraft) -> bool {
+    let extra = &draft.passthrough().extra_fields;
+    if let Some(flag) = extract_acp_session_fork_from_lookup(|k| extra.get(k)) {
+        return flag;
+    }
+    for key in ["gemini_inbound_policy", "gemini_routing_config"] {
+        if let Some(val) = extra.get(key) {
+            let root = val.get("routing").filter(|v| v.is_object()).unwrap_or(val);
+            if let Some(obj) = root.as_object() {
+                if let Some(flag) = extract_acp_session_fork_from_lookup(|k| obj.get(k)) {
                     return flag;
                 }
             }

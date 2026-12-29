@@ -903,6 +903,7 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
     let negotiated = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        acp_session_fork_v1: Some(true),
     });
     // `routing.json` WITHOUT any hand-written ACP flags (live `zero-routing.noflag.json` shape).
     let routing_noflag = json!({
@@ -1006,6 +1007,7 @@ pub(super) fn auto_negotiated_acp_custom_agent_drives_zero_profile_with_preceden
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                acp_session_fork_v1: None,
             }),
         ] {
             let env = envelope_for(ep, &routing_noflag, caps, false);
@@ -5503,10 +5505,12 @@ pub(super) fn gemini_session_preset_store_freezes_existing_session_and_uses_late
     let full = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: Some(true),
+        acp_session_fork_v1: None,
     });
     let admission_only = Some(WorkerAcpCapabilities {
         acp_admission_v1: Some(true),
         acp_custom_agent_v1: None,
+        acp_session_fork_v1: None,
     });
     let sk_c = Some("k1:pool1:0:sess-c");
     store.resolve_or_freeze(sk_c, None, Some("zero"));

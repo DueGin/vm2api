@@ -1,9 +1,9 @@
 use crate::{
-    acp::{AcpCancelHandle, AcpEvent, AcpProcess},
+    acp::{AcpCancelHandle, AcpEvent, AcpProcess, ForkMessageId},
     config::AccountConfig,
     error::KernelError,
     fifo_diag::FifoDiagnostics,
-    isolation::TurnSandboxDir,
+    lineage::{DiskReport, Head, LineageLease, LineagePolicy, LineageStore},
     mcp_bridge::{FunctionCall, McpBridge},
 };
 use dashmap::DashMap;
@@ -24,7 +24,8 @@ pub struct WarmSession {
     /// [`AccountPool::generation`] at spawn time; stale sessions are never reused.
     pub generation: u64,
     pub bridge: Option<McpBridge>,
-    pub sandbox: TurnSandboxDir,
+    pub head: Head,
+    pub lease: LineageLease,
     pub fifo: FifoDiagnostics,
     pub last_used: Instant,
 }
@@ -36,7 +37,8 @@ impl WarmSession {
         }
         self.process.shutdown().await;
         drop(self.fifo);
-        drop(self.sandbox);
+        // Only now may the lineage's files and working directory go away.
+        drop(self.lease);
     }
 }
 
@@ -53,7 +55,11 @@ pub struct ParkedContinuationParts {
     pub event_rx: Option<mpsc::Receiver<AcpEvent>>,
     pub call_rx: mpsc::UnboundedReceiver<FunctionCall>,
     pub done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
-    pub sandbox: TurnSandboxDir,
+    pub head: Head,
+    /// Last step id seen in the still unfinished ACP turn.
+    pub last_message_id: Option<ForkMessageId>,
+    pub fork_capable: bool,
+    pub lease: LineageLease,
     pub fifo: FifoDiagnostics,
 }
 
@@ -66,46 +72,18 @@ pub struct ParkedContinuation {
 }
 
 impl ParkedContinuation {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        account_id: String,
-        scoped_conversation_id: String,
-        acp_session_id: String,
-        model: String,
-        session_identity: [u8; 32],
-        generation: u64,
-        bridge: McpBridge,
-        allowed_mcp_tools: Arc<RwLock<Vec<String>>>,
-        cancel_handle: AcpCancelHandle,
-        event_rx: Option<mpsc::Receiver<AcpEvent>>,
-        call_rx: mpsc::UnboundedReceiver<FunctionCall>,
-        done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
-        sandbox: TurnSandboxDir,
-        fifo: FifoDiagnostics,
-        expires_at: Instant,
-    ) -> Self {
+    pub fn new(parts: ParkedContinuationParts, expires_at: Instant) -> Self {
         Self {
-            account_id: account_id.clone(),
-            scoped_conversation_id: scoped_conversation_id.clone(),
-            model: model.clone(),
+            account_id: parts.account_id.clone(),
+            scoped_conversation_id: parts.scoped_conversation_id.clone(),
+            model: parts.model.clone(),
             expires_at,
-            parts: Some(ParkedContinuationParts {
-                account_id,
-                scoped_conversation_id,
-                acp_session_id,
-                model,
-                session_identity,
-                generation,
-                bridge,
-                allowed_mcp_tools,
-                cancel_handle,
-                event_rx,
-                call_rx,
-                done_rx,
-                sandbox,
-                fifo,
-            }),
+            parts: Some(parts),
         }
+    }
+
+    pub fn lineage_key(&self) -> Option<&str> {
+        self.parts.as_ref().map(|p| p.lease.key())
     }
 
     pub fn bridge(&self) -> Option<&McpBridge> {
@@ -146,11 +124,17 @@ impl Drop for ParkedContinuation {
 /// request, so this map would otherwise grow for the lifetime of the kernel.
 const MAX_KNOWN_ACP_SESSIONS: usize = 4096;
 
-struct KnownSession {
-    acp_session_id: String,
-    session_identity: [u8; 32],
-    last_used: Instant,
+/// A session that is no longer running but whose last turn completed cleanly.
+#[derive(Clone)]
+pub struct KnownSession {
+    pub acp_session_id: String,
+    pub session_identity: [u8; 32],
+    pub head: Head,
+    pub lineage_key: String,
 }
+
+/// How often a pool looks at its session files; the reaper itself ticks far more frequently.
+const DISK_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 
 /// `session_idle_ttl_secs == 0` means "never expire" (same as the panel and gemini-host.py).
 fn idle_expired(last_used: Instant, ttl_secs: u64) -> bool {
@@ -181,16 +165,26 @@ pub struct AccountPool {
     queue: SyncMutex<VecDeque<oneshot::Sender<QueueWakeup>>>,
     conversations: Arc<DashMap<String, ()>>,
     reset_epochs: DashMap<String, u64>,
-    known_acp_sessions: DashMap<String, KnownSession>,
+    known_acp_sessions: DashMap<String, (KnownSession, Instant)>,
     consumed_call_ids: DashMap<String, Instant>,
     warm_sessions: Mutex<HashMap<String, WarmSession>>,
     parked: Mutex<HashMap<String, ParkedContinuation>>,
+    lineage_policy: LineagePolicy,
+    lineages: Arc<LineageStore>,
+    last_disk_cleanup: SyncMutex<Option<Instant>>,
 }
 
 impl AccountPool {
     pub fn new(config: AccountConfig) -> Self {
+        Self::with_policy(config, LineagePolicy::default())
+    }
+
+    pub fn with_policy(config: AccountConfig, lineage_policy: LineagePolicy) -> Self {
         let size = config.max_concurrency.clamp(1, 64);
         Self {
+            lineages: LineageStore::new(config.work_dir.clone(), lineage_policy.checkpoint_ttl),
+            lineage_policy,
+            last_disk_cleanup: SyncMutex::new(None),
             config: RwLock::new(config),
             generation: AtomicU64::new(0),
             paused: AtomicBool::new(false),
@@ -206,6 +200,28 @@ impl AccountPool {
             warm_sessions: Mutex::new(HashMap::new()),
             parked: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Takes over from a pool of the same account. Turns may still be running on the old one,
+    /// and their session files must stay protected from this pool's disk cleanup.
+    fn inherit_lineages(&mut self, previous: &Self) {
+        let same_files = {
+            let (old, new) = (previous.config.read(), self.config.read());
+            old.work_dir == new.work_dir
+                && old.gemini_dir() == new.gemini_dir()
+                && old.app_data_dir == new.app_data_dir
+        };
+        if same_files {
+            self.lineages = Arc::clone(&previous.lineages);
+        }
+    }
+
+    pub fn lineage_policy(&self) -> &LineagePolicy {
+        &self.lineage_policy
+    }
+
+    pub fn lineages(&self) -> &Arc<LineageStore> {
+        &self.lineages
     }
 
     pub fn config_snapshot(&self) -> AccountConfig {
@@ -423,34 +439,32 @@ impl AccountPool {
         *entry
     }
 
-    pub fn known_acp_session(&self, scoped_conversation_id: &str) -> Option<(String, [u8; 32])> {
-        self.known_acp_sessions
-            .get(scoped_conversation_id)
-            .map(|v| (v.acp_session_id.clone(), v.session_identity))
+    pub fn known_acp_session(&self, scoped_conversation_id: &str) -> Option<KnownSession> {
+        let (known, last_used) = self.known_acp_sessions.get(scoped_conversation_id)?.clone();
+        // A session its lineage no longer owns may already have been deleted from disk.
+        if last_used.elapsed() >= self.lineage_policy.checkpoint_ttl
+            || !self
+                .lineages
+                .owns_session(&known.lineage_key, &known.acp_session_id)
+        {
+            self.known_acp_sessions.remove(scoped_conversation_id);
+            return None;
+        }
+        Some(known)
     }
 
     /// Records a session whose last turn completed cleanly, making it eligible for
     /// `session/resume` once the live process is gone.
-    pub fn remember_acp_session(
-        &self,
-        scoped_conversation_id: &str,
-        acp_session_id: String,
-        session_identity: [u8; 32],
-    ) {
+    pub fn remember_acp_session(&self, scoped_conversation_id: &str, session: KnownSession) {
         if self.known_acp_sessions.len() >= MAX_KNOWN_ACP_SESSIONS {
-            let mut ages: Vec<Instant> =
-                self.known_acp_sessions.iter().map(|v| v.last_used).collect();
+            let mut ages: Vec<Instant> = self.known_acp_sessions.iter().map(|v| v.1).collect();
             ages.sort_unstable();
             let cutoff = ages[ages.len() / 4];
-            self.known_acp_sessions.retain(|_, v| v.last_used > cutoff);
+            self.known_acp_sessions.retain(|_, v| v.1 > cutoff);
         }
         self.known_acp_sessions.insert(
             scoped_conversation_id.to_owned(),
-            KnownSession {
-                acp_session_id,
-                session_identity,
-                last_used: Instant::now(),
-            },
+            (session, Instant::now()),
         );
     }
 
@@ -769,6 +783,7 @@ impl AccountPool {
             cont.abort().await;
         }
         self.known_acp_sessions.clear();
+        self.lineages.retire_all();
     }
 
     pub async fn reap_expired(&self) {
@@ -801,6 +816,32 @@ impl AccountPool {
         for p in expired_parked {
             p.abort().await;
         }
+        let checkpoint_ttl = self.lineage_policy.checkpoint_ttl;
+        self.known_acp_sessions
+            .retain(|_, (_, last_used)| last_used.elapsed() < checkpoint_ttl);
+        self.lineages.reap_expired();
+    }
+
+    fn disk_cleanup_due(&self) -> bool {
+        let mut last = self.last_disk_cleanup.lock();
+        let due = last.is_none_or(|at| at.elapsed() >= DISK_CLEANUP_INTERVAL);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    }
+
+    /// Deletes expired and over-budget agy session files of this account.
+    pub async fn clean_session_files(&self) -> DiskReport {
+        let app_dir = {
+            let config = self.config.read();
+            config.gemini_dir().join(&config.app_data_dir)
+        };
+        let lineages = Arc::clone(&self.lineages);
+        let policy = self.lineage_policy.clone();
+        tokio::task::spawn_blocking(move || lineages.collect_garbage(&app_dir, &policy))
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn idle_session_count(&self) -> usize {
@@ -856,17 +897,19 @@ impl Drop for TurnPermit {
 
 pub struct AccountRegistry {
     accounts: DashMap<String, Arc<AccountPool>>,
+    lineage_policy: LineagePolicy,
 }
 
 impl AccountRegistry {
-    pub fn new(accounts: Vec<AccountConfig>) -> Self {
+    pub fn new(accounts: Vec<AccountConfig>, lineage_policy: LineagePolicy) -> Self {
         let registry = Self {
             accounts: DashMap::new(),
+            lineage_policy,
         };
         for config in accounts {
             registry.accounts.insert(
                 config.account_id.clone(),
-                Arc::new(AccountPool::new(config)),
+                Arc::new(AccountPool::with_policy(config, registry.lineage_policy.clone())),
             );
         }
         registry
@@ -886,10 +929,12 @@ impl AccountRegistry {
     }
 
     pub async fn register(&self, config: AccountConfig) {
-        let old = self.accounts.insert(
-            config.account_id.clone(),
-            Arc::new(AccountPool::new(config)),
-        );
+        let id = config.account_id.clone();
+        let mut pool = AccountPool::with_policy(config, self.lineage_policy.clone());
+        if let Some(previous) = self.get(&id) {
+            pool.inherit_lineages(&previous);
+        }
+        let old = self.accounts.insert(id, Arc::new(pool));
         if let Some(prev) = old {
             prev.recycle_idle().await;
         }
@@ -908,6 +953,9 @@ impl AccountRegistry {
     pub async fn reap_all(&self) {
         for pool in self.all() {
             pool.reap_expired().await;
+            if pool.disk_cleanup_due() {
+                pool.clean_session_files().await;
+            }
         }
     }
 

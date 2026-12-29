@@ -1,4 +1,5 @@
 use crate::error::KernelError;
+use crate::history::{HistoryDigest, HistoryHash, NormalizedAssistant};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -160,6 +161,21 @@ pub struct ParsedTurn {
     pub media: Vec<MediaItem>,
     pub latest_user_media: Vec<MediaItem>,
     pub model: String,
+    /// `H_0 ..= H_m` over the canonical same-role segments; see [`crate::history`].
+    pub segment_hashes: Vec<HistoryHash>,
+    /// `m`: number of same-role segments, the last one being the current turn.
+    pub segment_count: usize,
+    /// `H_{m-1}` when the current turn directly follows an assistant segment.
+    pub prefix_hash_before_latest: Option<HistoryHash>,
+    pub last_assistant_segment: Option<NormalizedAssistant>,
+}
+
+impl ParsedTurn {
+    /// The current turn carries something that can be sent to a session already holding the
+    /// history. Without it `acp_prompt_blocks` would fall back to the whole transcript.
+    pub fn has_delta(&self) -> bool {
+        !self.latest_user_text.is_empty() || !self.latest_user_media.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +278,7 @@ pub fn parse_turn(body: &Value, model_default: &str) -> Result<ParsedTurn, Kerne
     let mut latest_user_text = String::new();
     let mut latest_user_media = Vec::new();
     let mut tool_results_self_contained = false;
+    let mut history = HistoryDigest::empty();
 
     if let Some(contents) = body
         .get("contents")
@@ -323,7 +340,9 @@ pub fn parse_turn(body: &Value, model_default: &str) -> Result<ParsedTurn, Kerne
             tool_results_self_contained =
                 tool_results_match_history(&arr[..trailing_start], &function_responses);
             prompt_text = join_prompt_within_budget(&history_text, &latest_text);
+            history = HistoryDigest::from_items(arr);
         } else {
+            history = HistoryDigest::from_prompt(contents);
             collect_content(
                 contents,
                 &mut prompt_text,
@@ -334,6 +353,7 @@ pub fn parse_turn(body: &Value, model_default: &str) -> Result<ParsedTurn, Kerne
     } else if let Some(raw_prompt) = body.get("prompt").and_then(Value::as_str) {
         prompt_text.push_str(raw_prompt);
         latest_user_text.push_str(raw_prompt);
+        history = HistoryDigest::from_prompt(&Value::String(raw_prompt.to_owned()));
     }
 
     if prompt_text.len() > MAX_PROMPT_TEXT_BYTES {
@@ -414,6 +434,10 @@ pub fn parse_turn(body: &Value, model_default: &str) -> Result<ParsedTurn, Kerne
         media,
         latest_user_media,
         model,
+        segment_count: history.segment_count(),
+        prefix_hash_before_latest: history.prefix_before_latest(),
+        segment_hashes: history.hashes,
+        last_assistant_segment: history.last_assistant,
     })
 }
 
@@ -647,7 +671,7 @@ fn validate_media(media: &[MediaItem]) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn normalize_mime(mime: &str) -> String {
+pub(crate) fn normalize_mime(mime: &str) -> String {
     match mime.trim().to_ascii_lowercase().as_str() {
         "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => "audio/wav".to_owned(),
         "audio/x-m4a" => "audio/m4a".to_owned(),
@@ -699,8 +723,7 @@ pub fn acp_prompt_blocks(
             "text": format!("[System Instructions]\n{}\n", turn.system_prompt)
         }));
     }
-    let has_delta = !turn.latest_user_text.is_empty() || !turn.latest_user_media.is_empty();
-    let text = if warm_delta_only && has_delta {
+    let text = if warm_delta_only && turn.has_delta() {
         &turn.latest_user_text
     } else {
         &turn.prompt_text

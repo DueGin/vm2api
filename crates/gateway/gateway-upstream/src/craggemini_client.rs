@@ -62,6 +62,7 @@ const MAX_CACHED_WORKER_CAPS: usize = 256;
 pub struct WorkerAcpCapabilities {
     pub acp_admission_v1: Option<bool>,
     pub acp_custom_agent_v1: Option<bool>,
+    pub acp_session_fork_v1: Option<bool>,
 }
 
 impl WorkerAcpCapabilities {
@@ -84,11 +85,14 @@ impl WorkerAcpCapabilities {
         Self {
             acp_admission_v1: flag("acp_admission_v1"),
             acp_custom_agent_v1: flag("acp_custom_agent_v1"),
+            acp_session_fork_v1: flag("acp_session_fork_v1"),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.acp_admission_v1.is_none() && self.acp_custom_agent_v1.is_none()
+        self.acp_admission_v1.is_none()
+            && self.acp_custom_agent_v1.is_none()
+            && self.acp_session_fork_v1.is_none()
     }
 }
 
@@ -4560,6 +4564,18 @@ mod tests {
         );
         assert_eq!(caps.acp_admission_v1, Some(true));
         assert_eq!(caps.acp_custom_agent_v1, Some(true));
+        assert_eq!(caps.acp_session_fork_v1, None);
+
+        let with_fork = WorkerAcpCapabilities::from_worker_json(
+            Some(&serde_json::json!(["acp_admission_v1", "acp_session_fork_v1"])),
+            Some(&serde_json::json!({
+                "acp_admission_v1": true,
+                "acp_custom_agent_v1": false,
+                "acp_session_fork_v1": true
+            })),
+        );
+        assert_eq!(with_fork.acp_session_fork_v1, Some(true));
+        assert_eq!(with_fork.acp_custom_agent_v1, Some(false));
 
         // Older worker: no custom agent anywhere -> None (never emit custom_agent_profile).
         let old = WorkerAcpCapabilities::from_worker_json(
@@ -4595,6 +4611,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                acp_session_fork_v1: None,
             })
         );
     }
@@ -4675,6 +4692,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                acp_session_fork_v1: None,
             })
         );
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
@@ -4749,6 +4767,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: Some(true),
+                acp_session_fork_v1: None,
             })
         );
         // TTL cache: the second resolution does not re-probe the worker.
@@ -4859,6 +4878,7 @@ mod tests {
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
                 acp_custom_agent_v1: None,
+                acp_session_fork_v1: None,
             })
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);

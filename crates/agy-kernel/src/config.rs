@@ -1,5 +1,5 @@
 use crate::error::KernelError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -37,6 +37,19 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
+/// What to do when a request's history no longer matches the live ACP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryGuardMode {
+    /// Never compare; always continue the live session.
+    Off,
+    /// Compare and count mismatches, but still continue the live session.
+    Shadow,
+    /// Fork or replay instead of continuing a session whose history differs.
+    #[default]
+    Enforce,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct KernelConfig {
@@ -65,6 +78,18 @@ pub struct KernelConfig {
     pub circuit_failure_threshold: usize,
     pub circuit_open_ms: u64,
     pub allow_mock_acp: bool,
+    pub history_guard: HistoryGuardMode,
+    /// Rewind through ACP `session/fork`. Needs `history_guard = enforce`, and an `agy` that
+    /// advertises the capability; otherwise a rewind replays the full history.
+    pub session_fork: bool,
+    /// Sliding lifetime of fork checkpoints and of sessions remembered for `session/resume`.
+    pub checkpoint_ttl_secs: u64,
+    pub fork_timeout_ms: u64,
+    /// Age after which unused session files are deleted; `0` disables the age limit.
+    pub disk_retention_secs: u64,
+    /// Budget for session files; the oldest unused ones go first. `0` disables the budget.
+    pub max_disk_bytes_per_account: u64,
+    pub disk_cleanup: bool,
     pub accounts: Vec<AccountConfig>,
 }
 impl Default for KernelConfig {
@@ -95,6 +120,13 @@ impl Default for KernelConfig {
             circuit_failure_threshold: 0,
             circuit_open_ms: 30_000,
             allow_mock_acp: false,
+            history_guard: HistoryGuardMode::Enforce,
+            session_fork: true,
+            checkpoint_ttl_secs: 7_200,
+            fork_timeout_ms: 10_000,
+            disk_retention_secs: 86_400,
+            max_disk_bytes_per_account: 512 * 1024 * 1024,
+            disk_cleanup: true,
             accounts: Vec::new(),
         }
     }
@@ -241,6 +273,17 @@ impl KernelConfig {
             100,
         )?;
         validate_range("circuit_open_ms", self.circuit_open_ms, 0, 3_600_000)?;
+        validate_range("checkpoint_ttl_secs", self.checkpoint_ttl_secs, 1, 604_800)?;
+        validate_range("fork_timeout_ms", self.fork_timeout_ms, 1, 120_000)?;
+        // A checkpoint must never outlive the session files it points at.
+        if self.disk_cleanup
+            && self.disk_retention_secs != 0
+            && self.disk_retention_secs <= self.checkpoint_ttl_secs
+        {
+            return Err(KernelError::bad_request(
+                "disk_retention_secs must exceed checkpoint_ttl_secs",
+            ));
+        }
         for account in &mut self.accounts {
             account.validate()?;
         }
@@ -432,6 +475,36 @@ mod tests {
     fn secret_debug_is_redacted() {
         let secret = SecretString::new("token-value-123456".into());
         assert!(!format!("{secret:?}").contains("token-value"));
+    }
+    #[test]
+    fn rewind_settings_default_safely_and_reject_checkpoints_outliving_their_files() {
+        let load = |extra: serde_json::Value| {
+            let mut raw = serde_json::json!({
+                "run_dir": "/tmp/r", "agy_bin": "/tmp/agy", "internal_token": "0123456789abcdef"
+            });
+            raw.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            load_from_bytes(raw.to_string().as_bytes())
+        };
+        let config = load(serde_json::json!({})).unwrap();
+        assert_eq!(config.history_guard, HistoryGuardMode::Enforce);
+        assert!(config.session_fork && config.disk_cleanup);
+        assert_eq!((config.checkpoint_ttl_secs, config.fork_timeout_ms), (7_200, 10_000));
+        assert_eq!(config.disk_retention_secs, 86_400);
+        assert_eq!(config.max_disk_bytes_per_account, 512 * 1024 * 1024);
+
+        for (raw, mode) in [
+            ("off", HistoryGuardMode::Off),
+            ("shadow", HistoryGuardMode::Shadow),
+            ("enforce", HistoryGuardMode::Enforce),
+        ] {
+            let config = load(serde_json::json!({"history_guard": raw})).unwrap();
+            assert_eq!(config.history_guard, mode);
+            assert_eq!(serde_json::to_value(mode).unwrap(), raw);
+        }
+        assert!(load(serde_json::json!({"history_guard": "maybe"})).is_err());
+        assert!(load(serde_json::json!({"disk_retention_secs": 7_200})).is_err());
+        assert!(load(serde_json::json!({"disk_retention_secs": 0})).is_ok());
+        assert!(load(serde_json::json!({"disk_retention_secs": 60, "disk_cleanup": false})).is_ok());
     }
     #[test]
     fn proxy_url_is_strict() {

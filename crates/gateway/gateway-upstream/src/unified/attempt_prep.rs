@@ -20,6 +20,7 @@ use super::{
     gemini_attempt_is_zero_mode, has_compact_header, is_codex_compaction_request,
     is_compact_flat_request, is_google_ai_plan_model, isolate_trailing_branch_tool_call_ids,
     lookup_session_last_message_id, materialize_remote_image_sources, populate_acp_extra_fields,
+    populate_session_fork_extra_field,
     quota_reads, request_prep::AnthropicPromptRisk, resolve_continuing_node_keys_for_family,
     resolve_gemini_target_channel_plan, resolve_legacy_allowed_node_keys_for_request,
     resolve_slot_prompt_flags, resolve_stable_outbound_epoch_generation,
@@ -408,12 +409,19 @@ impl FailoverRunner {
             attempt_routed_gemini_conv_id,
             gemini_lineage_branched,
             gemini_fresh_branch_cold_seed,
+            gemini_lineage_verified,
             attempt_gemini_lineage_lease,
         ) = if let Some(ref binding) = attempt_continuation_binding {
             let lease = self
                 .gemini_conversation_lineage()
                 .reserve_conv_inflight(slot_ctx.account_id.as_str(), &binding.conversation_id);
-            (Some(binding.conversation_id.clone()), false, false, lease)
+            (
+                Some(binding.conversation_id.clone()),
+                false,
+                false,
+                false,
+                lease,
+            )
         } else if let Some(ref base_cid) = attempt_base_gemini_conv_id {
             let base_has_unmatched_pending_tools = self
                 .gemini_tool_continuations()
@@ -434,10 +442,11 @@ impl FailoverRunner {
                 Some(resolved.routed_conv_id),
                 resolved.branched,
                 resolved.fresh_branch,
+                resolved.verified,
                 resolved.inflight_guard,
             )
         } else {
-            (None, false, false, None)
+            (None, false, false, false, None)
         };
 
         if attempt_continuation_binding.is_some()
@@ -458,6 +467,40 @@ impl FailoverRunner {
                 .passthrough_mut()
                 .extra_fields
                 .remove("gemini_continuation_conversation_id");
+        }
+        if target_channel == TargetChannel::GeminiCrag {
+            let extra = &mut draft.passthrough_mut().extra_fields;
+            if !is_gemini_compact
+                && !is_ephemeral_probe
+                && let Some(lineage_base) = attempt_base_gemini_conv_id
+                    .as_deref()
+                    .or_else(|| {
+                        attempt_continuation_binding
+                            .as_ref()
+                            .map(|b| b.conversation_id.as_str())
+                    })
+            {
+                let lineage_state = if attempt_continuation_binding.is_some() {
+                    "unverified"
+                } else if gemini_lineage_verified {
+                    "verified"
+                } else if gemini_lineage_branched {
+                    "branched"
+                } else {
+                    "unverified"
+                };
+                extra.insert(
+                    "gemini_lineage_base".to_owned(),
+                    Value::String(lineage_base.to_owned()),
+                );
+                extra.insert(
+                    "gemini_lineage_state".to_owned(),
+                    Value::String(lineage_state.to_owned()),
+                );
+            } else {
+                extra.remove("gemini_lineage_base");
+                extra.remove("gemini_lineage_state");
+            }
         }
 
         let prefix_session_seed = if is_gemini_compact {
@@ -560,6 +603,30 @@ impl FailoverRunner {
                     &mut draft.passthrough_mut().extra_fields,
                 );
             }
+        } else if target_channel == TargetChannel::GeminiCrag
+            && !is_gemini_compact
+            && !is_ephemeral_probe
+            && (attempt_base_gemini_conv_id.is_some() || attempt_continuation_binding.is_some())
+        {
+            let caps_path = if slot_ctx.account_id.is_empty() {
+                "/internal/v1/messages".to_owned()
+            } else {
+                format!("/internal/v1/accounts/{}/messages", slot_ctx.account_id)
+            };
+            let worker_caps = self
+                .gemini_client()
+                .resolve_target_capabilities(
+                    vm_rec.as_deref(),
+                    &caps_path,
+                    facts.requested_model.as_str(),
+                )
+                .await;
+            populate_session_fork_extra_field(
+                &routing_snap.raw,
+                target_channel,
+                worker_caps,
+                &mut draft.passthrough_mut().extra_fields,
+            );
         }
         if target_channel == TargetChannel::GeminiCrag
             && !turn_binding_is_api_key

@@ -173,7 +173,8 @@ async fn craggemini_client_rejects_symlinked_kernel_json_for_scan_and_sibling_to
             caps,
             Some(WorkerAcpCapabilities {
                 acp_admission_v1: Some(true),
-                acp_custom_agent_v1: Some(false)
+                acp_custom_agent_v1: Some(false),
+                acp_session_fork_v1: None,
             })
         );
         let (path, headers) = observed_rx.recv().await.unwrap();
@@ -389,6 +390,7 @@ async fn craggemini_client_interoperates_with_live_agy_kernel_uds() {
         Some(WorkerAcpCapabilities {
             acp_admission_v1: Some(true),
             acp_custom_agent_v1: Some(false),
+            acp_session_fork_v1: Some(false),
         }),
         "CragGeminiClient must negotiate open_agy honest ACP capabilities"
     );
@@ -568,4 +570,381 @@ async fn craggemini_client_rejects_group_or_world_writable_kernel_json() {
             .await,
         None
     );
+}
+
+fn write_fork_mock_agy(path: &Path, state_file: &Path) {
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, uuid
+
+STATE_PATH = {state_path:?}
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {{"sessions": {{}}}}
+
+def save_state(st):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_PATH)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "antigravity-cli", "version": "1.6.4"}},
+                "agentCapabilities": {{
+                    "mcpCapabilities": {{"http": True}},
+                    "promptCapabilities": {{"image": True, "audio": True, "embeddedContext": True}},
+                    "sessionCapabilities": {{"resume": {{}}, "fork": {{}}, "close": {{}}, "load": {{}}, "list": {{}}}},
+                    "_meta": {{"antigravity": {{"tier": True, "systemPrompt": {{"append": True}}, "turnUsage": True}}}},
+                }},
+            }},
+        }}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        st = load_state()
+        st["sessions"][sid] = []
+        save_state(st)
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/fork":
+        src = params.get("sessionId")
+        fork_meta = ((params.get("_meta") or {{}}).get("jetbrains") or {{}}).get("air", {{}}).get("fork") or {{}}
+        fork_mid = fork_meta.get("messageId", "")
+        st = load_state()
+        if src not in st["sessions"] or not fork_mid.startswith("step-"):
+            sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32602, "message": "bad fork"}}}}) + "\n")
+            sys.stdout.flush()
+            continue
+        step = int(fork_mid.split("-", 1)[1])
+        sid = str(uuid.uuid4())
+        st["sessions"][sid] = list(st["sessions"][src][:step])
+        save_state(st)
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"sessionId": sid}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        prompt_text = ""
+        for blk in params.get("prompt", []):
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                prompt_text += blk.get("text", "")
+        st = load_state()
+        hist = st["sessions"].setdefault(sid, [])
+        hist.append(prompt_text.strip())
+        step = len(hist)
+        save_state(st)
+        seen = "SEEN:[" + ",".join(hist) + "]"
+        notif = {{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": f"step-{{step}}",
+                    "content": {{"type": "text", "text": seen}},
+                }},
+            }},
+        }}
+        sys.stdout.write(json.dumps(notif) + "\n")
+        sys.stdout.flush()
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "stopReason": "end_turn",
+                "_meta": {{"antigravity": {{"turnUsage": {{"inputTokens": 9, "outputTokens": 5}}}}}},
+            }},
+        }}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method in ("session/set_model", "session/set_config_option"):
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/close":
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}) + "\n")
+        sys.stdout.flush()
+        break
+    elif mid is not None:
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32601, "message": "Method not found"}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+        state_path = state_file.to_string_lossy()
+    );
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn craggemini_client_negotiates_acp_session_fork_v1_and_drives_lineage_fork_over_uds() {
+    let tmp = ShortTempDir::new("oagyfork");
+    let env_id = "gemini-dddddddddddddddddddddddd";
+    let token = "tok-open-agy-fork-compat-0123456789";
+
+    let host_sock = tmp.path().join("control.sock");
+    let slot_dir = tmp.path().join("d").join("slot0");
+    let acc_run_dir = slot_dir.join("acc");
+    let home_dir = tmp.path().join("home");
+    let app_dir = home_dir.join(".gemini").join("antigravity-cli");
+    let work_dir = tmp.path().join("work");
+    for d in [&slot_dir, &acc_run_dir, &app_dir, &work_dir] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let oauth_path = app_dir.join("antigravity-oauth-token");
+    fs::write(
+        &oauth_path,
+        r#"{"token":{"access_token":"dummy-fork-token"}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&oauth_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let state_file = tmp.path().join("mock_sessions.json");
+    let mock_agy = tmp.path().join("mock-agy-fork");
+    write_fork_mock_agy(&mock_agy, &state_file);
+
+    let sock_path = slot_dir.join("kernel.sock");
+    fs::write(
+        slot_dir.join("kernel.json"),
+        json!({
+            "kernel_backend": "open_agy",
+            "internal_token": token,
+            "vm_id": env_id,
+            "accounts": [{ "account_id": env_id, "env_id": env_id }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config = KernelConfig {
+        kernel_backend: "open_agy".into(),
+        run_dir: slot_dir.clone(),
+        socket_path: Some(sock_path.clone()),
+        internal_token: SecretString::new(token.into()),
+        session_id: env_id.into(),
+        vm_id: env_id.into(),
+        model: "gemini-4-neon".into(),
+        agy_bin: mock_agy,
+        timeout_ms: 15_000,
+        first_byte_timeout_ms: 5_000,
+        idle_timeout_ms: 5_000,
+        mcp_tool_timeout_ms: 5_000,
+        accounts: vec![AccountConfig {
+            account_id: env_id.into(),
+            env_id: env_id.into(),
+            agy_home: home_dir,
+            gemini_dir: None,
+            app_data_dir: "antigravity-cli".into(),
+            work_dir,
+            run_dir: acc_run_dir,
+            proxy_id: "proxy-gw".into(),
+            proxy_sha256: "f".repeat(64),
+            proxy_url: Some("http://127.0.0.1:1".into()),
+            max_concurrency: 2,
+            model: "gemini-4-neon".into(),
+            slot_seed: Some(SecretString::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            )),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let server_task = tokio::spawn(async move {
+        let _ = agy_kernel::server::serve(config).await;
+    });
+    for _ in 0..100 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sock_path.exists(), "agy-kernel failed to bind kernel.sock");
+
+    let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+    let ctrl_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = ctrl_listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: http::Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(bytes::Bytes::from_static(br#"{"allowed":true}"#)))
+                            .unwrap(),
+                    )
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client = CragGeminiClient::new(
+        tmp.path().to_path_buf(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_host_socket(host_sock);
+
+    let vm = VmRuntimeRecord {
+        vm_id: CompactString::from(env_id),
+        node_key: CompactString::from(format!("gemini_env:{env_id}")),
+        account_id: Some(CompactString::from(env_id)),
+        ..Default::default()
+    };
+    let endpoint_path = format!("/internal/v1/accounts/{env_id}/messages");
+
+    // 1. Negotiates acp_session_fork_v1 = Some(true) from /internal/health.
+    let caps = client
+        .resolve_target_capabilities(Some(&vm), &endpoint_path, "gemini-4-neon")
+        .await;
+    assert_eq!(
+        caps,
+        Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: Some(false),
+            acp_session_fork_v1: Some(true),
+        })
+    );
+
+    let base_cid = "cs_0123456789abcdef01234567";
+    let branch_cid = "cs_fedcba9876543210fedcba98";
+
+    let send_turn = |req_id: &str, conv_id: &str, state: &str, contents: Vec<serde_json::Value>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-craggemini-lineage-base",
+            http::HeaderValue::from_static(base_cid),
+        );
+        headers.insert(
+            "x-craggemini-lineage-state",
+            http::HeaderValue::from_str(state).unwrap(),
+        );
+        OutboundRequest {
+            endpoint_path: CompactString::from(endpoint_path.clone()),
+            headers,
+            payload: GeminiNativePayload {
+                model: Some("gemini-4-neon".into()),
+                contents: contents.clone(),
+                ..Default::default()
+            },
+            transport_envelope: Some(json!({
+                "request_id": req_id,
+                "stream": true,
+                "conversation_id": conv_id,
+                "gateway_policy": {
+                    "first_byte_timeout_ms": 5000,
+                    "stream_idle_timeout_ms": 5000
+                },
+                "body": {
+                    "model": "gemini-4-neon",
+                    "contents": contents
+                }
+            })),
+        }
+    };
+
+    // Turn 1: initial turn on base lineage.
+    let t1_contents = vec![json!({"role": "user", "parts": [{"text": "ALPHA"}]})];
+    let mut r1 = client
+        .dispatch_gemini(
+            Some(&vm),
+            &send_turn("req_fork_1", base_cid, "unverified", t1_contents),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status, StatusCode::OK);
+    let sse1 = String::from_utf8(r1.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(sse1.contains("SEEN:[ALPHA]"), "sse1={sse1}");
+
+    // Turn 2: verified continuation on base lineage -> must continue without reset.
+    let t2_contents = vec![
+        json!({"role": "user", "parts": [{"text": "ALPHA"}]}),
+        json!({"role": "model", "parts": [{"text": "SEEN:[ALPHA]"}]}),
+        json!({"role": "user", "parts": [{"text": "BETA"}]}),
+    ];
+    let mut r2 = client
+        .dispatch_gemini(
+            Some(&vm),
+            &send_turn("req_fork_2", base_cid, "verified", t2_contents),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, StatusCode::OK);
+    let sse2 = String::from_utf8(r2.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(sse2.contains("SEEN:[ALPHA,BETA]"), "sse2={sse2}");
+
+    // Turn 2b: Orca-style rewind back to Turn 1 on branched conversation_id -> must fork!
+    let t2b_contents = vec![
+        json!({"role": "user", "parts": [{"text": "ALPHA"}]}),
+        json!({"role": "model", "parts": [{"text": "SEEN:[ALPHA]"}]}),
+        json!({"role": "user", "parts": [{"text": "GAMMA"}]}),
+    ];
+    let mut r3 = client
+        .dispatch_gemini(
+            Some(&vm),
+            &send_turn("req_fork_3", branch_cid, "branched", t2b_contents),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status, StatusCode::OK);
+    let sse3 = String::from_utf8(r3.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(sse3.contains("SEEN:[ALPHA,GAMMA]"), "sse3={sse3}");
+    assert!(!sse3.contains("BETA"), "rewound turn must not leak BETA: {sse3}");
+
+    // Verify /internal/health counters prove real fork_ok == 1, fork_fallback == 0, resets == 0.
+    let health_resp = hyper::client::conn::http1::handshake(TokioIo::new(
+        tokio::net::UnixStream::connect(&sock_path).await.unwrap(),
+    ))
+    .await
+    .unwrap();
+    let (mut sender, conn) = health_resp;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let hreq = http::Request::builder()
+        .method("GET")
+        .uri("http://localhost/internal/health")
+        .header("x-kin-internal-token", token)
+        .body(Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let hres = sender.send_request(hreq).await.unwrap();
+    assert_eq!(hres.status(), StatusCode::OK);
+    let hbody = http_body_util::BodyExt::collect(hres.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let health: serde_json::Value = serde_json::from_slice(&hbody).unwrap();
+    assert_eq!(health["pool"]["fork_ok"], 1, "health={health}");
+    assert_eq!(health["pool"]["fork_fallback"], 0, "health={health}");
+    assert_eq!(health["pool"]["history_guard"]["continued"], 1, "health={health}");
+    assert_eq!(health["pool"]["history_guard"]["resets"], 0, "health={health}");
+
+    ctrl_task.abort();
+    server_task.abort();
 }

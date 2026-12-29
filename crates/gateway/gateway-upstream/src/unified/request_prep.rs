@@ -2049,6 +2049,13 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_custom_agent.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
+    let acp_session_fork = resolve_acp_session_fork_cap(
+        routing_raw,
+        gemini_obj.and_then(Value::as_object),
+        caps_obj.as_ref(),
+        worker_caps,
+    );
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2060,11 +2067,95 @@ pub(super) fn populate_acp_extra_fields(
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
     }
+    if let Some(supported) = acp_session_fork {
+        extra.insert("acp_session_fork_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("acp_session_fork_v1".to_owned(), Value::Bool(supported));
+    }
     if let Some(caps) = merged_caps {
         extra.insert(
             "target_protocol_capabilities".to_owned(),
             Value::Object(caps),
         );
+    }
+}
+
+fn resolve_acp_session_fork_cap(
+    routing_raw: &Value,
+    gemini_obj: Option<&serde_json::Map<String, Value>>,
+    caps_obj: Option<&serde_json::Map<String, Value>>,
+    worker_caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
+) -> Option<bool> {
+    let cap_list_has = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "acp_session_fork_v1")
+        });
+    caps_obj
+        .and_then(|c| c.get("acp_session_fork_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("acp_session_fork_v1").and_then(Value::as_bool))
+        .or_else(|| {
+            routing_raw
+                .get("acp_policy")
+                .and_then(|p| p.get("acp_session_fork_v1"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("acp_session_fork_v1")
+                    .or_else(|| {
+                        g.get("acp_policy")
+                            .and_then(|p| p.get("acp_session_fork_v1"))
+                    })
+                    .and_then(Value::as_bool)
+            })
+        })
+        .or_else(|| {
+            routing_raw
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_acp_session_fork_v1")
+                        .or_else(|| c.get("acp_session_fork_v1"))
+                })
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_session_fork_v1))
+}
+
+/// Propagate only `acp_session_fork_v1` for non-zero-mode GeminiCrag attempts so closed-source
+/// workers and zero-mode WAF behavior stay completely unaffected.
+pub(super) fn populate_session_fork_extra_field(
+    routing_raw: &Value,
+    target_channel: TargetChannel,
+    worker_caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
+    extra: &mut std::collections::BTreeMap<String, Value>,
+) {
+    if target_channel != TargetChannel::GeminiCrag {
+        return;
+    }
+    let gemini_obj = routing_raw.get("gemini").and_then(Value::as_object);
+    let caps_obj = routing_raw
+        .get("target_protocol_capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("target_protocol_capabilities")))
+        .or_else(|| gemini_obj.and_then(|g| g.get("protocol_capabilities")))
+        .or_else(|| routing_raw.get("protocol_capabilities"))
+        .and_then(Value::as_object);
+    if let Some(supported) =
+        resolve_acp_session_fork_cap(routing_raw, gemini_obj, caps_obj, worker_caps)
+    {
+        extra.insert("acp_session_fork_v1".to_owned(), Value::Bool(supported));
+        let map = extra
+            .entry("target_protocol_capabilities".to_owned())
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(obj) = map.as_object_mut() {
+            obj.insert("acp_session_fork_v1".to_owned(), Value::Bool(supported));
+        }
     }
 }
 
@@ -3019,5 +3110,50 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         )
     } else {
         lookup(session_id)
+    }
+}
+
+#[cfg(test)]
+mod session_fork_cap_tests {
+    use super::*;
+    use crate::craggemini_client::WorkerAcpCapabilities;
+    use serde_json::json;
+
+    #[test]
+    fn populate_session_fork_extra_field_only_sets_fork_cap_for_gemini_crag() {
+        let caps = Some(WorkerAcpCapabilities {
+            acp_admission_v1: Some(true),
+            acp_custom_agent_v1: Some(true),
+            acp_session_fork_v1: Some(true),
+        });
+        let mut extra = std::collections::BTreeMap::new();
+        populate_session_fork_extra_field(&json!({}), TargetChannel::GeminiCrag, caps, &mut extra);
+        assert_eq!(extra.get("acp_session_fork_v1"), Some(&Value::Bool(true)));
+        assert!(!extra.contains_key("acp_admission_v1"));
+        assert!(!extra.contains_key("acp_custom_agent_v1"));
+        assert_eq!(
+            extra
+                .get("target_protocol_capabilities")
+                .and_then(|v| v.get("acp_session_fork_v1")),
+            Some(&Value::Bool(true))
+        );
+
+        // Explicit routing.json false overrides worker capability.
+        let mut override_extra = std::collections::BTreeMap::new();
+        populate_session_fork_extra_field(
+            &json!({"gemini": {"acp_session_fork_v1": false}}),
+            TargetChannel::GeminiCrag,
+            caps,
+            &mut override_extra,
+        );
+        assert_eq!(
+            override_extra.get("acp_session_fork_v1"),
+            Some(&Value::Bool(false))
+        );
+
+        // Non-GeminiCrag channels remain untouched.
+        let mut other = std::collections::BTreeMap::new();
+        populate_session_fork_extra_field(&json!({}), TargetChannel::GoogleAiPlan, caps, &mut other);
+        assert!(other.is_empty());
     }
 }

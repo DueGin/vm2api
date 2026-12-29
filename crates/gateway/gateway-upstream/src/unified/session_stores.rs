@@ -2762,6 +2762,10 @@ pub(crate) struct GeminiLineageResolution {
     pub(crate) routed_conv_id: String,
     pub(crate) branched: bool,
     pub(crate) fresh_branch: bool,
+    /// True ONLY when `route_by_prefix` matched a non-conflicted head whose `head_digest`
+    /// equaled `prefix_digest` and whose pending tool calls matched (never true on an
+    /// unoccupied-base fallback after gateway restart / >1h TTL expiry).
+    pub(crate) verified: bool,
     pub(crate) inflight_guard: Option<GeminiLineageInflightGuard>,
 }
 
@@ -2932,6 +2936,7 @@ fn allocate_unique_branch_conv_id(
                 routed_conv_id: cand,
                 branched: true,
                 fresh_branch: true,
+                verified: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -2948,6 +2953,7 @@ fn allocate_unique_branch_conv_id(
                 routed_conv_id: cand,
                 branched: true,
                 fresh_branch: true,
+                verified: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -2971,6 +2977,7 @@ fn allocate_unique_branch_conv_id(
                 routed_conv_id: cand,
                 branched: true,
                 fresh_branch: true,
+                verified: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -3097,6 +3104,7 @@ impl GeminiConversationLineageStore {
                 routed_conv_id: base.to_owned(),
                 branched: false,
                 fresh_branch: false,
+                verified: false,
                 inflight_guard: None,
             };
         }
@@ -3108,6 +3116,7 @@ impl GeminiConversationLineageStore {
                 routed_conv_id: base.to_owned(),
                 branched: false,
                 fresh_branch: false,
+                verified: false,
                 inflight_guard: None,
             };
         };
@@ -3140,6 +3149,7 @@ impl GeminiConversationLineageStore {
                         routed_conv_id: cand,
                         branched: true,
                         fresh_branch: is_fresh,
+                        verified: false,
                         inflight_guard: Some(lease),
                     };
                 }
@@ -3181,6 +3191,7 @@ impl GeminiConversationLineageStore {
                             routed_conv_id: route.active_conv_id,
                             branched,
                             fresh_branch: false,
+                            verified: true,
                             inflight_guard: Some(lease),
                         };
                     }
@@ -3204,6 +3215,7 @@ impl GeminiConversationLineageStore {
                 routed_conv_id: base.to_owned(),
                 branched: false,
                 fresh_branch: false,
+                verified: false,
                 inflight_guard: Some(lease),
             };
         }
@@ -3213,6 +3225,7 @@ impl GeminiConversationLineageStore {
                 routed_conv_id: base.to_owned(),
                 branched: false,
                 fresh_branch: false,
+                verified: false,
                 inflight_guard: None,
             };
         }
@@ -3241,6 +3254,7 @@ impl GeminiConversationLineageStore {
                     routed_conv_id: cand,
                     branched: true,
                     fresh_branch: is_fresh,
+                    verified: !is_fresh,
                     inflight_guard: Some(lease),
                 };
             }
@@ -3914,5 +3928,100 @@ mod prev_response_store_memory_tests {
             assert_eq!(store.prune_expired(), 1);
             assert_eq!(store.lookup_session_root("resp_over_cap_3"), None);
         }
+    }
+
+    #[test]
+    fn gemini_lineage_resolution_marks_verified_only_on_head_matched_prefix_route() {
+        let store = GeminiConversationLineageStore::new();
+        let base = "cs_0123456789abcdef01234567";
+        let t1_user = vec![FlatItem::user_text(0, "turn 1")];
+
+        // 1. Fresh/unoccupied base -> NOT verified (restart / >1h TTL indistinguishable from fresh).
+        let r1 = store.resolve_conversation_id("acct-1", base, &t1_user, true, false, &[], 0, None, None);
+        assert_eq!(r1.routed_conv_id, base);
+        assert!(!r1.branched);
+        assert!(!r1.verified);
+        drop(r1.inflight_guard);
+
+        store.record_settled_turn(
+            "acct-1",
+            base,
+            base,
+            &t1_user,
+            &[FlatBlock::Text {
+                text: "answer 1".into(),
+                signature: None,
+                phase: None,
+            }],
+            &[],
+            false,
+        );
+
+        // 2. Normal Turn 2 extending Turn 1 -> verified = true!
+        let t2_items = vec![
+            FlatItem::user_text(0, "turn 1"),
+            FlatItem::assistant_text(1, "answer 1"),
+            FlatItem::user_text(2, "turn 2"),
+        ];
+        let r2 = store.resolve_conversation_id("acct-1", base, &t2_items, true, false, &[], 0, None, None);
+        assert_eq!(r2.routed_conv_id, base);
+        assert!(!r2.branched);
+        assert!(r2.verified);
+        drop(r2.inflight_guard);
+
+        store.record_settled_turn(
+            "acct-1",
+            base,
+            base,
+            &t2_items,
+            &[FlatBlock::Text {
+                text: "answer 2".into(),
+                signature: None,
+                phase: None,
+            }],
+            &[],
+            false,
+        );
+
+        // 3. Rewind back to Turn 1 with a different Turn 2 -> branched = true, verified = false!
+        let rewind_items = vec![
+            FlatItem::user_text(0, "turn 1"),
+            FlatItem::assistant_text(1, "answer 1"),
+            FlatItem::user_text(2, "turn 2 edited"),
+        ];
+        let r3 = store.resolve_conversation_id("acct-1", base, &rewind_items, true, false, &[], 0, None, None);
+        assert_ne!(r3.routed_conv_id, base);
+        assert!(r3.branched);
+        assert!(!r3.verified);
+        let branch_cid = r3.routed_conv_id.clone();
+        drop(r3.inflight_guard);
+
+        store.record_settled_turn(
+            "acct-1",
+            base,
+            &branch_cid,
+            &rewind_items,
+            &[FlatBlock::Text {
+                text: "answer 2b".into(),
+                signature: None,
+                phase: None,
+            }],
+            &[],
+            false,
+        );
+
+        // 4. Turn 3 continuing the settled branch -> routed to same branch, verified = true!
+        let branch_t3_items = vec![
+            FlatItem::user_text(0, "turn 1"),
+            FlatItem::assistant_text(1, "answer 1"),
+            FlatItem::user_text(2, "turn 2 edited"),
+            FlatItem::assistant_text(3, "answer 2b"),
+            FlatItem::user_text(4, "turn 3b"),
+        ];
+        let r4 = store.resolve_conversation_id("acct-1", base, &branch_t3_items, true, false, &[], 0, None, None);
+        assert_eq!(r4.routed_conv_id, branch_cid);
+        assert!(r4.branched);
+        assert!(r4.verified);
+        drop(r4.inflight_guard);
     }
 }

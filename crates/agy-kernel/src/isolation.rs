@@ -2,10 +2,11 @@ use crate::config::AccountConfig;
 use crate::error::KernelError;
 use base64::Engine;
 use serde_json::Value;
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -310,78 +311,72 @@ pub fn command_for_account(program: &Path, account: &AccountConfig) -> Command {
     command
 }
 
-pub struct TurnSandboxDir {
-    path: PathBuf,
-    created_at: SystemTime,
-    ttl: Duration,
+const WORKSPACE_PREFIX: &str = ".agy-ws-";
+
+/// Private working directory of one conversation lineage.
+///
+/// The name depends only on the lineage: agy appends every new `cwd` it sees on
+/// `session/resume` and `session/fork` to the workspace list in the system prompt, so a random
+/// directory per turn would keep changing (and growing) that prompt.
+pub fn workspace_path(work_dir: &Path, lineage_key: &str) -> PathBuf {
+    let digest = Sha256::digest(lineage_key.as_bytes());
+    work_dir.join(format!("{WORKSPACE_PREFIX}{}", hex::encode(&digest[..16])))
 }
-impl TurnSandboxDir {
-    pub fn create(work_dir: &Path, ttl: Duration) -> Result<Self, KernelError> {
-        validate_private_dir(work_dir)?;
-        let path = work_dir.join(format!(
-            ".agy-turn-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir(&path)
-            .map_err(|e| KernelError::bad_request(format!("cannot create turn sandbox: {e}")))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-            .map_err(|e| KernelError::bad_request(format!("cannot secure turn sandbox: {e}")))?;
-        Ok(Self {
-            path,
-            created_at: SystemTime::now(),
-            ttl,
-        })
-    }
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-    pub fn write_media(
-        &self,
-        name: &str,
-        mime: &str,
-        encoded: &str,
-        max_bytes: usize,
-        allowed_mimes: &[&str],
-    ) -> Result<PathBuf, KernelError> {
-        if !allowed_mimes.contains(&mime)
-            || name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name == "."
-            || name == ".."
-        {
-            return Err(KernelError::bad_request("invalid media name or MIME type"));
+
+pub fn prepare_workspace(work_dir: &Path, lineage_key: &str) -> Result<PathBuf, KernelError> {
+    validate_private_dir(work_dir)?;
+    let path = workspace_path(work_dir, lineage_key);
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_private_dir(&path)?;
+            // Marks the directory as in use for `sweep_workspaces`.
+            let _ = File::open(&path).and_then(|dir| dir.set_modified(SystemTime::now()));
         }
-        use base64::Engine;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .map_err(|_| KernelError::bad_request("invalid base64 media payload"))?;
-        if decoded.len() > max_bytes {
-            return Err(KernelError::bad_request("media payload exceeds size limit"));
+        Err(error) => {
+            return Err(KernelError::worker_unavailable(format!(
+                "cannot create workspace: {error}"
+            )));
         }
-        let path = self.path.join(name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|e| {
-                KernelError::bad_request(format!("cannot create media spool file: {e}"))
-            })?;
-        use std::io::Write;
-        file.write_all(&decoded)
-            .map_err(|e| KernelError::bad_request(format!("cannot write media spool file: {e}")))?;
-        Ok(path)
     }
-    pub fn expired(&self) -> bool {
-        self.created_at.elapsed().unwrap_or_default() >= self.ttl
+    // Also corrects a restrictive or permissive umask and a loosened existing directory.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| KernelError::worker_unavailable(format!("cannot secure workspace: {e}")))?;
+    Ok(path)
+}
+
+pub fn remove_workspace(work_dir: &Path, lineage_key: &str) {
+    let path = workspace_path(work_dir, lineage_key);
+    if validate_private_dir(&path).is_ok() {
+        let _ = fs::remove_dir_all(&path);
     }
 }
-impl Drop for TurnSandboxDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+
+/// Removes workspaces left behind by an earlier kernel process.
+pub fn sweep_workspaces(work_dir: &Path, in_use: &HashSet<PathBuf>, min_age: Duration) {
+    if validate_private_dir(work_dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_workspace = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(WORKSPACE_PREFIX))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let path = entry.path();
+        if !is_workspace || in_use.contains(&path) || validate_private_dir(&path).is_err() {
+            continue;
+        }
+        let age = fs::symlink_metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        if age.is_some_and(|age| age >= min_age) {
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -438,6 +433,40 @@ mod tests {
         assert!(env.keys().all(|key| !key.starts_with("ANTHROPIC_")
             && !key.starts_with("OPENAI_")
             && !key.starts_with("CLAUDE_")));
+    }
+
+    #[test]
+    fn workspaces_are_stable_private_and_never_follow_symlinks() {
+        let work = std::env::temp_dir().join(format!("agy-ws-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&work).unwrap();
+        let first = prepare_workspace(&work, "lineage-a").unwrap();
+        assert_eq!(first, prepare_workspace(&work, "lineage-a").unwrap());
+        assert_ne!(first, prepare_workspace(&work, "lineage-b").unwrap());
+        assert!(!first.to_string_lossy().contains("lineage-a"));
+        assert_eq!(fs::metadata(&first).unwrap().mode() & 0o777, 0o700);
+        fs::write(first.join("left-over"), b"x").unwrap();
+        remove_workspace(&work, "lineage-a");
+        assert!(!first.exists());
+
+        // A planted symlink is neither used nor followed on removal.
+        let outside = work.join("outside");
+        fs::DirBuilder::new().mode(0o700).create(&outside).unwrap();
+        fs::write(outside.join("keep"), b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, &first).unwrap();
+        assert!(prepare_workspace(&work, "lineage-a").is_err());
+        remove_workspace(&work, "lineage-a");
+        sweep_workspaces(&work, &HashSet::new(), Duration::ZERO);
+        assert!(outside.join("keep").exists());
+
+        // The sweep only removes unused directories carrying our own name pattern.
+        fs::remove_file(&first).unwrap();
+        let kept = prepare_workspace(&work, "lineage-a").unwrap();
+        let stale = prepare_workspace(&work, "lineage-c").unwrap();
+        sweep_workspaces(&work, &HashSet::from([kept.clone()]), Duration::from_secs(60));
+        assert!(stale.exists(), "too young");
+        sweep_workspaces(&work, &HashSet::from([kept.clone()]), Duration::ZERO);
+        assert!(kept.exists() && !stale.exists() && outside.exists());
+        fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]

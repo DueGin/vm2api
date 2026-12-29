@@ -67,6 +67,7 @@ async fn run() -> Result<(), KernelError> {
                 "embedded_context": capability.embedded_context,
                 "session_resume": capability.resume,
                 "session_close": capability.close,
+                "session_fork": capability.fork,
                 "antigravity_tier": capability.antigravity_tier,
                 "antigravity_system_prompt_append": capability.antigravity_system_prompt_append,
                 "antigravity_turn_usage": capability.antigravity_turn_usage

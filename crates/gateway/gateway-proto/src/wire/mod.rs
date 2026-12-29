@@ -684,6 +684,9 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "acp_spec"
                 | "acp_admission_v1"
                 | "acp_custom_agent_v1"
+                | "acp_session_fork_v1"
+                | "gemini_lineage_base"
+                | "gemini_lineage_state"
                 | "custom_agent_profile"
                 | "target_protocol_capabilities"
                 | "capabilities"
@@ -760,6 +763,9 @@ mod tests {
         ("acp_spec", r#"{"acp_admission_v1":true}"#),
         ("acp_admission_v1", "true"),
         ("acp_custom_agent_v1", "true"),
+        ("acp_session_fork_v1", "true"),
+        ("gemini_lineage_base", r#""cs_spoofed0123456789abcdef""#),
+        ("gemini_lineage_state", r#""verified""#),
         ("custom_agent_profile", r#""coding-agent""#),
         (
             "target_protocol_capabilities",

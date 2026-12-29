@@ -37,6 +37,7 @@ pub struct AcpCapabilities {
     pub embedded_context: bool,
     pub resume: bool,
     pub close: bool,
+    pub fork: bool,
     pub load: bool,
     pub list: bool,
     pub antigravity_tier: bool,
@@ -55,6 +56,46 @@ pub enum SetModelOutcome {
     Applied,
     MethodUnsupported,
     Rejected(String),
+}
+
+/// ACP `messageId` naming a step inside one specific agy session.
+///
+/// agy 1.6.4 answers an empty or missing `messageId` by silently forking from the *end* of the
+/// conversation, which would bring deleted turns back. Only `step-<digits>` can be constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkMessageId(String);
+
+impl ForkMessageId {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let digits = raw.strip_prefix("step-")?;
+        (!digits.is_empty() && digits.len() <= 19 && digits.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ForkError {
+    /// agy answered with an error, so nothing was forked and the process is still usable.
+    Rejected { code: Option<i64>, message: String },
+    /// Timeout or broken pipe: the outcome is unknown and the process must be discarded.
+    Transport(String),
+}
+
+impl ForkError {
+    /// The source session itself is gone, not just the requested step.
+    pub fn source_missing(&self) -> bool {
+        matches!(self, Self::Rejected { code: Some(-32002), .. })
+    }
+}
+
+/// Why a JSON-RPC request did not produce a result.
+enum RequestFailure {
+    Rpc(Option<i64>, String),
+    Transport(String),
 }
 
 #[derive(Clone)]
@@ -314,6 +355,48 @@ impl AcpProcess {
         Ok(resolved)
     }
 
+    /// Branches `source_session_id` right after the turn containing `fork_message_id`.
+    ///
+    /// Must run on a freshly spawned process: a long-lived one keeps a stale snapshot of a
+    /// session it forked before, and renames MCP tools when a server URL changes. The forked
+    /// session inherits the source's system prompt; sending it again would append a second copy.
+    pub async fn fork_session(
+        &mut self,
+        source_session_id: &str,
+        fork_message_id: &ForkMessageId,
+        cwd: &Path,
+        mcp_servers: Vec<Value>,
+        timeout: Duration,
+    ) -> Result<String, ForkError> {
+        let mut meta = json!({
+            "jetbrains": {"air": {"fork": {"version": 1, "messageId": fork_message_id.as_str()}}}
+        });
+        if !mcp_servers.is_empty() {
+            meta["antigravity"] = json!({"eagerMcpServers": [MCP_SERVER_NAME]});
+        }
+        let params = json!({
+            "sessionId": source_session_id,
+            "cwd": cwd,
+            "mcpServers": mcp_servers,
+            "_meta": meta
+        });
+        let result = self
+            .request_raw("session/fork", params, timeout)
+            .await
+            .map_err(|failure| match failure {
+                RequestFailure::Rpc(code, message) => ForkError::Rejected { code, message },
+                RequestFailure::Transport(message) => ForkError::Transport(message),
+            })?;
+        let forked = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && *id != source_session_id)
+            .ok_or_else(|| ForkError::Transport("session/fork returned no new sessionId".into()))?
+            .to_owned();
+        *self.session_id.lock().await = Some(forked.clone());
+        Ok(forked)
+    }
+
     pub async fn set_model(&mut self, session: &str, model: &str) -> SetModelOutcome {
         if model.trim().is_empty() {
             return SetModelOutcome::Applied;
@@ -331,8 +414,10 @@ impl AcpProcess {
                 self.applied_thinking_level = None;
                 SetModelOutcome::Applied
             }
-            Err((Some(-32601), _)) => SetModelOutcome::MethodUnsupported,
-            Err((_, msg)) => SetModelOutcome::Rejected(msg),
+            Err(RequestFailure::Rpc(Some(-32601), _)) => SetModelOutcome::MethodUnsupported,
+            Err(RequestFailure::Rpc(_, msg) | RequestFailure::Transport(msg)) => {
+                SetModelOutcome::Rejected(msg)
+            }
         }
     }
 
@@ -363,7 +448,7 @@ impl AcpProcess {
                     self.applied_thinking_level = Some(level.to_owned());
                     return true;
                 }
-                Err((Some(-32601), _)) => return false,
+                Err(RequestFailure::Rpc(Some(-32601), _)) => return false,
                 Err(_) => {}
             }
         }
@@ -558,7 +643,7 @@ impl AcpProcess {
         method: &str,
         params: Value,
         budget: Duration,
-    ) -> Result<Value, (Option<i64>, String)> {
+    ) -> Result<Value, RequestFailure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.write(json!({
             "jsonrpc": "2.0",
@@ -567,13 +652,15 @@ impl AcpProcess {
             "params": params
         }))
         .await
-        .map_err(|e| (None, e.message))?;
+        .map_err(|e| RequestFailure::Transport(e.message))?;
         let deadline = Instant::now() + budget;
         loop {
             let message = timeout_at(deadline, self.messages.recv())
                 .await
-                .map_err(|_| (None, format!("agy ACP {method} timed out")))?
-                .ok_or_else(|| (None, "agy ACP process exited".to_owned()))?;
+                .map_err(|_| RequestFailure::Transport(format!("agy ACP {method} timed out")))?
+                .ok_or_else(|| {
+                    RequestFailure::Transport("agy ACP process exited".to_owned())
+                })?;
             if is_response_to(&message, id) {
                 if let Some(error) = message.get("error") {
                     let code = error.get("code").and_then(Value::as_i64);
@@ -582,13 +669,13 @@ impl AcpProcess {
                         .and_then(Value::as_str)
                         .unwrap_or("agy ACP request failed")
                         .to_owned();
-                    return Err((code, msg));
+                    return Err(RequestFailure::Rpc(code, msg));
                 }
                 return Ok(message.get("result").cloned().unwrap_or(Value::Null));
             }
             self.answer_agent_request(&message)
                 .await
-                .map_err(|e| (None, e.message))?;
+                .map_err(|e| RequestFailure::Transport(e.message))?;
         }
     }
 
@@ -903,6 +990,7 @@ impl AcpCapabilities {
             embedded_context: false,
             resume: false,
             close: false,
+            fork: false,
             load: false,
             list: false,
             antigravity_tier: false,
@@ -954,6 +1042,7 @@ impl AcpCapabilities {
                 .unwrap_or(false),
             resume: cap_enabled(sessions.and_then(|v| v.get("resume"))),
             close: cap_enabled(sessions.and_then(|v| v.get("close"))),
+            fork: cap_enabled(sessions.and_then(|v| v.get("fork"))),
             load: cap_enabled(sessions.and_then(|v| v.get("load")))
                 || caps
                     .get("loadSession")
@@ -1137,10 +1226,24 @@ mod tests {
         assert_eq!(caps.version.as_deref(), Some("1.6.4"));
         assert!(caps.mcp_http);
         assert!(caps.image && caps.audio && caps.embedded_context);
-        assert!(caps.resume && caps.close && caps.load && caps.list);
+        assert!(caps.resume && caps.close && caps.load && caps.list && caps.fork);
         assert!(caps.antigravity_tier);
         assert!(caps.antigravity_system_prompt_append);
         assert!(caps.antigravity_turn_usage);
+    }
+
+    #[test]
+    fn fork_message_id_only_accepts_step_numbers() {
+        assert_eq!(ForkMessageId::parse("step-7").unwrap().as_str(), "step-7");
+        for bad in [
+            "", " ", "step-", "step", "7", "step-7 ", " step-7", "step-7\n", "step--7", "step-7a",
+            "Step-7", "xstep-7", "step-\u{0667}", "step-99999999999999999999999",
+        ] {
+            assert!(ForkMessageId::parse(bad).is_none(), "{bad:?}");
+        }
+        assert!(!AcpCapabilities::from_initialize(&json!({
+            "agentCapabilities": {"sessionCapabilities": {"resume": {}}}
+        })).fork);
     }
 
     #[test]

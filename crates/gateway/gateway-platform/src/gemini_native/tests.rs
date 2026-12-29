@@ -3706,3 +3706,81 @@ fn legacy_acp_policy_reject_without_acp_overrides_is_unchanged() {
     let compact = both(1_048_576, 190_000, true).unwrap();
     assert!(measure_acp_prompt_text_bytes(&compact.payload) >= 260_000);
 }
+
+#[test]
+fn gemini_native_emits_lineage_headers_only_when_acp_session_fork_v1_is_enabled() {
+    let build = |fork_cap: Option<bool>, state: &str, compact: bool, ephemeral: bool| {
+        let ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            account_id: CompactString::const_new("vm-01"),
+            ..Default::default()
+        };
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.passthrough.extra_fields.insert(
+            "gemini_lineage_base".to_owned(),
+            Value::String("cs_0123456789abcdef01234567".to_owned()),
+        );
+        req.passthrough.extra_fields.insert(
+            "gemini_lineage_state".to_owned(),
+            Value::String(state.to_owned()),
+        );
+        if let Some(flag) = fork_cap {
+            req.passthrough
+                .extra_fields
+                .insert("acp_session_fork_v1".to_owned(), Value::Bool(flag));
+        }
+        if compact {
+            req.passthrough
+                .extra_fields
+                .insert("is_compact".to_owned(), Value::Bool(true));
+        }
+        if ephemeral {
+            req.passthrough
+                .extra_fields
+                .insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+        }
+        req.after_parse();
+        GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+            .unwrap()
+    };
+
+    // Closed-source worker without capability: NEVER emit lineage headers.
+    let closed = build(None, "verified", false, false);
+    assert!(!closed.headers.contains_key("x-craggemini-lineage-base"));
+    assert!(!closed.headers.contains_key("x-craggemini-lineage-state"));
+
+    let disabled = build(Some(false), "branched", false, false);
+    assert!(!disabled.headers.contains_key("x-craggemini-lineage-base"));
+    assert!(!disabled.headers.contains_key("x-craggemini-lineage-state"));
+
+    // open_agy worker with acp_session_fork_v1: emit both headers for valid states.
+    for state in ["verified", "branched", "unverified"] {
+        let out = build(Some(true), state, false, false);
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-lineage-base")
+                .and_then(|v| v.to_str().ok()),
+            Some("cs_0123456789abcdef01234567")
+        );
+        assert_eq!(
+            out.headers
+                .get("x-craggemini-lineage-state")
+                .and_then(|v| v.to_str().ok()),
+            Some(state)
+        );
+    }
+
+    // Invalid state value is dropped; compact and ephemeral probes omit lineage headers.
+    let bad_state = build(Some(true), "spoofed", false, false);
+    assert!(!bad_state.headers.contains_key("x-craggemini-lineage-state"));
+    let compact_out = build(Some(true), "verified", true, false);
+    assert!(!compact_out.headers.contains_key("x-craggemini-lineage-base"));
+    let ephem_out = build(Some(true), "verified", false, true);
+    assert!(!ephem_out.headers.contains_key("x-craggemini-lineage-base"));
+}
