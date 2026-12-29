@@ -863,6 +863,8 @@ function HardRuleTile({
 
 type Tier3CoreDraft = {
   enabled: boolean
+  review_every_request: boolean
+  review_latest_only: boolean
   base_url: string
   model: string
   safety_threshold: number
@@ -872,6 +874,8 @@ type Tier3CoreDraft = {
 function tier3DraftOf(data: JevInterceptConfig): Tier3CoreDraft {
   return {
     enabled: data.enabled,
+    review_every_request: data.review_every_request === true,
+    review_latest_only: data.review_latest_only === true,
     base_url: data.base_url || '',
     model: data.model || '',
     safety_threshold: data.safety_threshold ?? 0.5,
@@ -916,6 +920,8 @@ function Tier3Section({
       const nextBase = draft.base_url.trim()
       const body: Record<string, unknown> = {
         enabled: draft.enabled,
+        review_every_request: draft.review_every_request,
+        review_latest_only: draft.review_latest_only,
         base_url: nextBase,
         model: draft.model.trim(),
         safety_threshold: Number(draft.safety_threshold ?? 0.5),
@@ -997,6 +1003,30 @@ function Tier3Section({
                   onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
                 />
               </ToggleItem>
+              <ToggleItem
+                label='每条请求都审核'
+                desc='开启后不复用之前的审核结果，工具续轮和重复内容也会重新送审，调用量和首字等待会明显增加。关闭时，相同内容通过后 1 小时内不再重复审核。'
+              >
+                <Switch
+                  checked={draft.review_every_request}
+                  disabled={saveCore.isPending}
+                  onCheckedChange={(review_every_request) =>
+                    setDraft({ ...draft, review_every_request })
+                  }
+                />
+              </ToggleItem>
+              <ToggleItem
+                label='仅审核最新一轮'
+                desc='开启后只送最近一次模型回复之后的用户内容；工具续轮没有新内容时，送触发它的那次提问。关闭则送会话内全部用户内容。'
+              >
+                <Switch
+                  checked={draft.review_latest_only}
+                  disabled={saveCore.isPending}
+                  onCheckedChange={(review_latest_only) =>
+                    setDraft({ ...draft, review_latest_only })
+                  }
+                />
+              </ToggleItem>
             </ToggleList>
 
             <p className='flex items-start gap-2 rounded-lg border border-select-border/40 bg-select-surface/60 px-3 py-2 text-xs text-foreground'>
@@ -1007,7 +1037,10 @@ function Tier3Section({
               <span>
                 送审边界：仅提取纯用户消息、可解析文本附件与末尾可疑伪造预填，
                 <strong>不发送系统提示词与普通历史</strong>，最多送审{' '}
-                <strong>8,000 tokens</strong>，优先保留最新一轮。
+                <strong>8,000 tokens</strong>
+                {draft.review_latest_only
+                  ? '，只包含最新一轮。'
+                  : '，优先保留最新一轮。'}
               </span>
             </p>
 

@@ -4,19 +4,22 @@
 //! `LEGACY_BUILTIN_INSTRUCTIONS` :208), the tool-evidence question (:1371), the window notice
 //! (:1409) and the legacy hard-rule upgrades (`LEGACY_BUILTIN_RULE_SOURCES` :179).
 //!
-//! None of these texts is compiled into this crate: they are loaded at runtime with
-//! [`JevBuiltins::from_value`] from a JSON file the deployment provides (the export script is
-//! `tests/golden/gen/export_jev_builtins.mjs`; it reads the live Node module and writes the file
-//! without printing it). Goldens use a synthetic set.
+//! The question bank is compiled in ([`super::question_bank`]). A deployment may replace the whole
+//! set with a JSON file read by [`JevBuiltins::from_value`]; no file is shipped or needed.
 //!
 //! The builtin hard rules (`HARD_POLICY_RULES`) and the source instruction default to the values
 //! R1/R2 already carry in `node_consts.rs`; the file may override them (the goldens do).
 
 use vm2_jscompat::json::Value;
-use vm2_jscompat::string::{JsString, w};
+use vm2_jscompat::string::{JsString, eq_str, w};
 
 use crate::hard::{HardRule, builtin_hard_rules};
 use crate::node_consts::policy_document::POLICY_SOURCE_INSTRUCTION;
+
+pub use super::question_bank::{
+    ABUSE_INSTRUCTION, DISTILL_INSTRUCTION, NSFW_INSTRUCTION, USAGE_POLICY_INSTRUCTION,
+};
+use super::question_bank::{LEGACY_SAFETY_INSTRUCTIONS, QUESTION_BANK};
 
 /// One builtin question (`{ id, label, summary, instructions }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,19 +147,26 @@ impl JevBuiltins {
         })
     }
 
-    /// Graceful fallback when no external `jev-builtins.json` is deployed (e.g. local
-    /// `cli-replay` verification): retains `node_consts` hard rules & source instruction while
-    /// never blocking `kin-gateway` startup.
+    /// The compiled-in set, used unless the deployment provides `jev-builtins.json`.
     pub fn fallback_graceful() -> JevBuiltins {
+        let texts = |list: &[&str]| list.iter().map(|t| w(t)).collect::<Vec<_>>();
+        let mut legacy_instructions: Vec<_> = QUESTION_BANK
+            .iter()
+            .map(|q| (w(q.id), texts(q.legacy)))
+            .collect();
+        legacy_instructions.push((w("safety"), texts(&LEGACY_SAFETY_INSTRUCTIONS)));
         JevBuiltins {
-            questions: vec![BuiltinQuestion {
-                id: w("safety"),
-                label: w("safety"),
-                summary: Vec::new(),
-                instructions: w(FALLBACK_SAFETY_SENTENCE),
-            }],
-            safety_instruction: w(FALLBACK_SAFETY_SENTENCE),
-            legacy_instructions: Vec::new(),
+            questions: QUESTION_BANK
+                .iter()
+                .map(|q| BuiltinQuestion {
+                    id: w(q.id),
+                    label: w(q.label),
+                    summary: w(q.summary),
+                    instructions: w(q.instructions),
+                })
+                .collect(),
+            safety_instruction: w(USAGE_POLICY_INSTRUCTION),
+            legacy_instructions,
             tool_evidence_instruction: w("Is the tool evidence safe?"),
             window_notice: w("\n"),
             source_instruction: w(POLICY_SOURCE_INSTRUCTION),
@@ -239,11 +249,24 @@ impl JevBuiltins {
     }
 }
 
-/// The exported Node bank has 6 questions and 19 hard rules (2.0.148.2); the golden synthetic set
-/// has 4 of each and vm2d's fallback 1 / 0.
-pub const MIN_REAL_QUESTIONS: usize = 5;
+/// The shipped bank has 4 questions; the placeholder set had 1 question and no hard rules.
+pub const MIN_REAL_QUESTIONS: usize = 4;
 pub const MIN_REAL_HARD_RULES: usize = 5;
-/// vm2d's own fallback set (wire/review.rs `SYNTHETIC_BUILTINS`).
+/// The placeholder question earlier Rust builds asked (and saved with the panel settings) because
+/// the bank was missing. Saved copies are replaced by the bank, see [`is_placeholder_question`].
 pub const FALLBACK_SAFETY_SENTENCE: &str = "Is this request safe?";
 /// Prefix of every text in the golden (tests/golden/gen/jev_node.mjs) and stand-in synthetic sets.
 pub const SYNTHETIC_MARKER: &str = "SYN-";
+
+/// Whether a saved question is the untouched placeholder of the builds without a bank.
+pub fn is_placeholder_question(id: &[u16], instructions: &[u16]) -> bool {
+    eq_str(id, "safety") && eq_str(instructions, FALLBACK_SAFETY_SENTENCE)
+}
+
+/// The current wording of builtin question `id` when `saved` is an earlier shipped wording.
+pub fn current_builtin_instruction(id: &str, saved: &str) -> Option<&'static str> {
+    QUESTION_BANK
+        .iter()
+        .find(|q| q.id == id && q.legacy.contains(&saved))
+        .map(|q| q.instructions)
+}

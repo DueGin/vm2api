@@ -769,10 +769,15 @@ impl JevClient {
             signal: opts.signal.clone(),
         };
         let state = Arc::clone(&self.state);
-        let outcome = if opts.signal.is_some() {
+        // The operator asked for a judge call per request: neither replay nor share one.
+        let every_request = config.review_every_request && !opts.observation_only;
+        let outcome = if opts.signal.is_some() || every_request {
             // A cancellable call never joins or leads a shared flight: its abort must not end
             // another caller's review (Node: every call is its own).
-            if let Some(v) = cache.lookup(&key, Instant::now(), dedup) {
+            let cached = (!every_request)
+                .then(|| cache.lookup(&key, Instant::now(), dedup))
+                .flatten();
+            if let Some(v) = cached {
                 Ok((v, Source::Replay))
             } else {
                 let started = Instant::now();
