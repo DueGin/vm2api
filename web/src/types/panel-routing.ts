@@ -436,6 +436,8 @@ export type JevInterceptConfig = {
   max_state_chars: number
   expand_base64: boolean
   strip_reminders: boolean
+  review_every_request?: boolean
+  review_latest_only?: boolean
   categories: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]

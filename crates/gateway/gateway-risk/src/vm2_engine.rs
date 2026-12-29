@@ -142,6 +142,7 @@ impl PreparedReview {
             return vm2_review::document::jev_user_only_document(
                 Some(&self.inbound),
                 Some(&self.inbound),
+                cfg.jev.review_latest_only,
             );
         }
         build_user_only_jev_document(&self.inbound, cfg, ctx)
@@ -982,9 +983,14 @@ fn build_user_only_jev_document(
     cfg: &GateConfig,
     body_ctx: Option<&PreDispatchBodyContext<'_>>,
 ) -> Vec<u16> {
+    let latest_only = cfg.jev.review_latest_only;
     if let Some(raw) = body_ctx.and_then(|c| c.inbound_json) {
         let raw_js = to_js(raw);
-        return vm2_review::document::jev_user_only_document(Some(&raw_js), Some(inbound_js));
+        return vm2_review::document::jev_user_only_document(
+            Some(&raw_js),
+            Some(inbound_js),
+            latest_only,
+        );
     }
     if let Some(flat) = body_ctx.and_then(|c| c.normalized_flat) {
         let extracted = crate::text_prepare::extract_jev_user_and_attachment_text(
@@ -1000,9 +1006,9 @@ fn build_user_only_jev_document(
         let synth = to_js(&json!({
             "messages": [{ "role": "user", "content": head }]
         }));
-        return vm2_review::document::jev_user_only_document(Some(&synth), None);
+        return vm2_review::document::jev_user_only_document(Some(&synth), None, false);
     }
-    vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
+    vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js), latest_only)
 }
 
 // Share the existing review pool. Acquire before copying any body and keep

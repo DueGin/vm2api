@@ -426,7 +426,7 @@ async fn oversized_system_and_tools_still_send_the_latest_user_text_to_jev() {
         // The fused engine reads its own document from the same view.
         let view =
             vm2_jscompat::json::parse(&review_prefix::limited(body).unwrap().to_string()).unwrap();
-        let doc = vm2_review::document::jev_user_only_document(Some(&view), Some(&view));
+        let doc = vm2_review::document::jev_user_only_document(Some(&view), Some(&view), false);
         assert!(vm2_jscompat::string::lossy(&doc).contains(ask), "{i}");
     }
 }

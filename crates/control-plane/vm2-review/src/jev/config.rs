@@ -17,6 +17,8 @@ use crate::hard::HardRule;
 use crate::js::{is_integer, is_true, not_false, number, string_or_empty};
 
 pub const JEV_SETTING: &str = "jev_intercept";
+/// Switches that are off unless the operator turned them on.
+const REVIEW_SWITCHES: [&str; 2] = ["review_every_request", "review_latest_only"];
 pub const JEV_CATEGORIES: [&str; 4] = ["nsfw", "distill", "crack", "jailbreak"];
 pub const POLICY_BLOCK_MESSAGE: &str = "请求被协议拦截";
 pub const POLICY_NOUL: f64 = 0.5;
@@ -421,6 +423,8 @@ pub fn default_jev_config(b: &JevBuiltins) -> Value {
     o.set("max_state_chars", Value::Number(16000.0));
     o.set("expand_base64", Value::Bool(true));
     o.set("strip_reminders", Value::Bool(true));
+    o.set("review_every_request", Value::Bool(false));
+    o.set("review_latest_only", Value::Bool(false));
     o.set("patterns", arr(vec![]));
     o.set("rules", Value::Null);
     Value::Object(o)
@@ -588,6 +592,9 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         "strip_reminders",
         Value::Bool(not_false(get(raw, "strip_reminders"))),
     );
+    for key in REVIEW_SWITCHES {
+        o.set(key, Value::Bool(is_true(get(raw, key))));
+    }
     o.set("patterns", str_arr(&patterns));
     o.set(
         "rules",
@@ -632,6 +639,10 @@ pub struct JevConfig {
     pub max_state_chars: i64,
     pub expand_base64: bool,
     pub strip_reminders: bool,
+    /// Ask the judge for every request instead of replaying a cached verdict.
+    pub review_every_request: bool,
+    /// Send only the latest round of user text, not the whole conversation's.
+    pub review_latest_only: bool,
     pub patterns: Vec<JsString>,
     pub rules: Option<Vec<HardRule>>,
 }
@@ -712,6 +723,8 @@ impl JevConfig {
             max_state_chars: num_of(v, "max_state_chars") as i64,
             expand_base64: not_false(v.get("expand_base64")),
             strip_reminders: not_false(v.get("strip_reminders")),
+            review_every_request: is_true(v.get("review_every_request")),
+            review_latest_only: is_true(v.get("review_latest_only")),
             patterns: strs_of(v.get("patterns")),
             rules,
         }
@@ -967,6 +980,9 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     o.set("max_state_chars", clone_field(&c, "max_state_chars"));
     o.set("expand_base64", clone_field(&c, "expand_base64"));
     o.set("strip_reminders", clone_field(&c, "strip_reminders"));
+    for key in REVIEW_SWITCHES {
+        o.set(key, clone_field(&c, key));
+    }
     let mut defaults = Object::new();
     defaults.set("safety_instruction", s(""));
     defaults.set("question_ids", str_arr(&b.question_ids()));
@@ -978,6 +994,9 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     defaults.set("max_state_chars", Value::Number(16000.0));
     defaults.set("expand_base64", Value::Bool(true));
     defaults.set("strip_reminders", Value::Bool(true));
+    for key in REVIEW_SWITCHES {
+        defaults.set(key, Value::Bool(false));
+    }
     defaults.set("openai_platform_enabled", Value::Bool(false));
     defaults.set("google_platform_enabled", Value::Bool(false));
     for key in [
@@ -1159,6 +1178,8 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
         "typesafe_long_context",
         "expand_base64",
         "strip_reminders",
+        "review_every_request",
+        "review_latest_only",
         "openai_platform_enabled",
         "google_platform_enabled",
     ] {

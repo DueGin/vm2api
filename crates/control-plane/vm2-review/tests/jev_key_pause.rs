@@ -289,3 +289,59 @@ fn the_settings_page_replaces_a_key_through_endpoints() {
     );
     assert_eq!(keys, w(&format!(r#"["{KEY}","sk-judge-test-4"]"#)));
 }
+
+#[tokio::test]
+async fn review_every_request_asks_the_judge_again_for_the_same_text() {
+    let (client, judge, clock, cfg) = setup(429);
+    client.classify_raw(&w("warm up"), Some(&cfg), None).await;
+    clock.0.fetch_add(30_001, Ordering::SeqCst);
+    let calls = || judge.calls.load(Ordering::SeqCst);
+
+    let text = w("same text");
+    client.classify_raw(&text, Some(&cfg), None).await;
+    let replayed = client.classify_raw(&text, Some(&cfg), None).await;
+    assert_eq!(replayed.reason(), Some(w("replay").as_slice()));
+    assert_eq!(calls(), 2);
+
+    let every = save(&client, &cfg, r#"{"review_every_request":true}"#);
+    for expected in [3, 4] {
+        let verdict = client.classify_raw(&text, Some(&every), None).await;
+        assert_eq!(verdict.reason(), Some(w("safe").as_slice()));
+        assert_eq!(calls(), expected);
+    }
+    // Concurrent identical requests are not merged either.
+    tokio::join!(
+        client.classify_raw(&text, Some(&every), None),
+        client.classify_raw(&text, Some(&every), None),
+    );
+    assert_eq!(calls(), 6);
+}
+
+#[test]
+fn review_switches_are_off_by_default_saved_and_validated() {
+    let b = JevBuiltins::fallback_graceful();
+    let flags = |cfg: &json::Value| {
+        let c = JevConfig::from_raw(&b, Some(cfg));
+        (c.review_every_request, c.review_latest_only)
+    };
+    let old = json::parse(r#"{"enabled":true}"#).unwrap();
+    assert_eq!(flags(&old), (false, false));
+    let patch = json::parse(r#"{"review_every_request":true,"review_latest_only":true}"#).unwrap();
+    let PatchOutcome::Applied { stored, public, .. } = apply_jev_patch(&b, Some(&old), &patch)
+    else {
+        panic!("patch rejected")
+    };
+    assert_eq!(flags(&stored), (true, true));
+    assert_eq!(flags(&public), (true, true));
+    // An unrelated save keeps them.
+    let other = json::parse(r#"{"timeout_ms":5000}"#).unwrap();
+    let PatchOutcome::Applied { stored, .. } = apply_jev_patch(&b, Some(&stored), &other) else {
+        panic!("patch rejected")
+    };
+    assert_eq!(flags(&stored), (true, true));
+    let bad = json::parse(r#"{"review_latest_only":"yes"}"#).unwrap();
+    assert!(matches!(
+        apply_jev_patch(&b, Some(&old), &bad),
+        PatchOutcome::Invalid(_)
+    ));
+}
