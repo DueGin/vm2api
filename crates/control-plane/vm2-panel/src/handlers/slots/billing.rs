@@ -83,6 +83,14 @@ fn codex_org_uuid(v: &Value) -> Option<&Value> {
         .flatten()
 }
 
+pub(crate) fn canonical_billing_vm_id(v: &Value, raw_vm_id: &str) -> String {
+    if super::gemini::is_gemini_vm_val(v) {
+        vm2_slot::slot_code::canonical_slot_id(raw_vm_id, "gemini")
+    } else {
+        raw_vm_id.to_owned()
+    }
+}
+
 /// `lookupBilling(index, accOrVm)`.
 pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
     let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
@@ -96,9 +104,12 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
     .filter(|a| truthy(*a))
     .map(string)
     .collect();
-    let vm = or(&[v.get("vm_id"), v.get("id")])
+    let raw_vm = or(&[v.get("vm_id"), v.get("id")])
         .filter(|id| truthy(Some(id)))
         .map(|id| string(Some(id)));
+    let vm = raw_vm
+        .as_deref()
+        .map(|id| canonical_billing_vm_id(v, id));
     // A Business organization can contain multiple independently used slots. Keep
     // their (account, VM) rows separate before trying legacy single-key fallbacks.
     let mut keys: Vec<String> = vm
@@ -106,6 +117,9 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
         .into_iter()
         .flat_map(|vm| accounts.iter().map(move |a| account_vm_key(a, vm)))
         .collect();
+    if let Some(canonical_vm) = vm.as_ref().filter(|c| raw_vm.as_ref() != Some(*c)) {
+        keys.push(format!("vm:{canonical_vm}"));
+    }
     keys.extend(
         [
             k("id:", "account_id"),
@@ -133,7 +147,10 @@ pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Optio
             // A reused VM can also retain rows for its previous credential.
             if !accounts.is_empty() && truthy(row.get("account_id")) {
                 let account = string(row.get("account_id"));
-                if account != *vm && !accounts.contains(&account) {
+                if account != *vm
+                    && raw_vm.as_deref() != Some(account.as_str())
+                    && !accounts.contains(&account)
+                {
                     continue;
                 }
             }
@@ -155,6 +172,7 @@ fn billing_window_of(
     q: &Value,
 ) -> Value {
     let codex = super::summary::is_codex_vm_val(vm);
+    let gemini = super::gemini::is_gemini_vm_val(vm);
     let q = if codex {
         &vm["codex_usage"]["quota"]
     } else {
@@ -165,7 +183,7 @@ fn billing_window_of(
         "vm_id": vm_id.cloned(),
         "reset_5h": super::js::or_null(&[q.get("reset_5h"), vm.get("reset_5h")]),
         "reset_7d": super::js::or_null(&[q.get("reset_7d"), vm.get("reset_7d")]),
-        "reset_7d_oi": if codex { Value::Null } else { super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]) },
+        "reset_7d_oi": if codex || gemini { Value::Null } else { super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]) },
     })
 }
 
@@ -190,6 +208,11 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
     let index = super::view::AccountIndex::new(accounts);
     for vm in vms {
         let vm_acct = or(&[vm.get("account_uuid"), codex_org_uuid(vm)]);
+        let canonical_vm_id = vm
+            .get("id")
+            .filter(|id| truthy(Some(id)))
+            .map(|id| Value::String(canonical_billing_vm_id(vm, &string(Some(id)))));
+        let vm_id_for_billing = canonical_vm_id.as_ref().or_else(|| vm.get("id"));
         let key_a = format!("{}\0{}", s(or(&[vm_acct, vm.get("id")])), s(vm.get("id")));
         let key_b = format!("{}\0{}", s(vm_acct), s(vm.get("id")));
         if seen.contains(&key_a) || seen.contains(&key_b) {
@@ -198,7 +221,7 @@ pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) 
         let acc = index.find(accounts, vm);
         let q = quota_from_account(acc, None, now);
         let id = or(&[super::js::at(acc, "account_id"), vm_acct, vm.get("id")]).cloned();
-        out.push(billing_window_of(id.as_ref(), vm.get("id"), vm, &q));
+        out.push(billing_window_of(id.as_ref(), vm_id_for_billing, vm, &q));
     }
     out
 }
@@ -438,18 +461,64 @@ fn is_synthetic_lifecycle_source(lc: &Value) -> bool {
 
 /// `applyLifetimeUsage(vm, index)`.
 pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
-    let key = if truthy(vm.get("has_token")) {
-        if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
-            truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
+    let vm_val = Value::Object(vm.clone());
+    let (archive_cost, archive_tokens) = if truthy(vm.get("has_token")) {
+        if super::gemini::is_gemini_vm_val(&vm_val) {
+            let mut keys: Vec<String> = Vec::new();
+            let mut push_key = |key: String| {
+                if !key.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            };
+            if let Some(cred_key) = vm
+                .get("credential_lifecycle")
+                .and_then(|lc| lc.get("credential_key"))
+                .filter(|v| truthy(Some(v)))
+                .map(|v| string(Some(v)))
+                .filter(|k| k.starts_with("gemini:"))
+            {
+                push_key(cred_key);
+            }
+            if let Some(email) = vm
+                .get("email")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| string(Some(v)).trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+            {
+                push_key(format!("gemini:email:{email}"));
+            }
+            if let Some(raw_id) = vm
+                .get("id")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| string(Some(v)).trim().to_owned())
+                .filter(|id| !id.is_empty())
+            {
+                push_key(format!("gemini:slot:{raw_id}"));
+            }
+            keys.into_iter().fold((0.0, 0.0), |(cost, tokens), key| {
+                match index.get(&key).copied() {
+                    Some(row) => (
+                        cost + number_or0(row.get("total_cost")),
+                        tokens + number_or0(row.get("total_tokens")),
+                    ),
+                    None => (cost, tokens),
+                }
+            })
         } else {
-            truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
+            let key = if super::summary::is_codex_vm_val(&vm_val) {
+                truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
+            } else {
+                truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
+            };
+            let row = key.and_then(|key| index.get(&key).copied());
+            (
+                number_or0(row.and_then(|r| r.get("total_cost"))),
+                number_or0(row.and_then(|r| r.get("total_tokens"))),
+            )
         }
     } else {
-        None
+        (0.0, 0.0)
     };
-    let row = key.and_then(|key| index.get(&key).copied());
-    let archive_cost = number_or0(row.and_then(|r| r.get("total_cost")));
-    let archive_tokens = number_or0(row.and_then(|r| r.get("total_tokens")));
     let archive_has_cost = archive_cost > 0.0;
     let archive_has_usage = archive_has_cost || archive_tokens > 0.0;
     // A zero-cost lifecycle (e.g. only failed/0-cost requests) must never shadow positive archived
@@ -827,5 +896,182 @@ mod tests {
         );
         assert_eq!(scope.account_id, Some(json!("acct-codex-7")));
         assert!(scope.has_cost);
+    }
+
+    #[test]
+    fn docker_gemini_slot_matches_canonical_billing_windows_lifetime_and_detail_scope() {
+        let now = date_parse("2026-12-29T10:00:00.000Z").unwrap();
+        let billing = json!({
+            "accounts": [
+                {
+                    "account_id": "vm-01",
+                    "vm_id": "gemini:vm-01",
+                    "requests": 161,
+                    "today_requests": 161,
+                    "today_cost": 7.85,
+                    "total_cost": 7.85,
+                    "input_tokens": 200_000,
+                    "output_tokens": 50_000,
+                    "cache_read_tokens": 1_100_000,
+                    "cache_creation_tokens": 30_000,
+                    "today_input_tokens": 200_000,
+                    "today_output_tokens": 50_000,
+                    "today_cache_read_tokens": 1_100_000,
+                    "today_cache_creation_tokens": 30_000,
+                    "window_5h_cost": 5.27,
+                    "window_5h_requests": 67,
+                    "window_5h_tokens": 769_675,
+                    "window_7d_cost": 7.85,
+                    "window_7d_requests": 161,
+                    "window_7d_tokens": 1_380_000,
+                    "health_24h": [[161, 0]]
+                }
+            ],
+            "lifetime_accounts": [
+                {
+                    "account_id": "gemini:slot:vm-01",
+                    "total_cost": 5.27,
+                    "total_tokens": 769_675
+                },
+                {
+                    "account_id": "gemini:email:user@example.com",
+                    "total_cost": 2.58,
+                    "total_tokens": 610_325
+                }
+            ]
+        });
+        let raw_vm01 = json!({
+            "id": "vm-01",
+            "platform": "google",
+            "family": "gemini",
+            "dataplane": "open_agy",
+            "open_agy": {
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "email": "User@Example.com",
+                "models": ["gemini-4-neon"],
+                "usage_source": "agy_usage",
+                "last_checked_at": "2026-12-29T09:55:00.000Z",
+                "usage_probed_at": "2026-12-29T09:55:00.000Z",
+                "data_at": "2026-12-29T09:55:00.000Z",
+                "quota_groups": [
+                    {
+                        "name": "Gemini",
+                        "windows": [
+                            {
+                                "id": "gemini-5h",
+                                "period": "5h",
+                                "remaining_fraction": 0.8,
+                                "reset_at": "2026-12-29T14:00:00.000Z"
+                            },
+                            {
+                                "id": "gemini-weekly",
+                                "period": "weekly",
+                                "remaining_fraction": 0.9,
+                                "reset_at": "2027-01-04T00:00:00.000Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let raw_vm02 = json!({
+            "id": "vm-02",
+            "platform": "google",
+            "family": "gemini",
+            "dataplane": "open_agy",
+            "open_agy": {
+                "auth_state": "authorized",
+                "auth_method": "oauth",
+                "email": "other@example.com"
+            }
+        });
+        let raw_cleared = json!({
+            "id": "vm-01",
+            "platform": "google",
+            "family": "gemini",
+            "dataplane": "open_agy",
+            "open_agy": {
+                "auth_state": "unauthorized",
+                "auth_method": "oauth"
+            }
+        });
+
+        let summary01 = super::super::summary::summarize_vm(&raw_vm01, now);
+        let summary02 = super::super::summary::summarize_vm(&raw_vm02, now);
+        let mut list = vec![summary01.clone(), summary02.clone()];
+        let mut dashboard = list.clone();
+        stamp_vm_billing(&mut list, Some(&billing), now);
+        stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], now as i64);
+
+        for (label, row) in [("list", &list[0]), ("dashboard", &dashboard[0])] {
+            assert_eq!(row["today_cost"], json!(7.85), "{label}");
+            assert_eq!(row["total_cost"], json!(7.85), "{label}");
+            assert_eq!(row["today_tokens"], json!(1_380_000), "{label}");
+            assert_eq!(row["total_tokens"], json!(1_380_000), "{label}");
+            assert_eq!(row["window_5h_cost"], json!(5.27), "{label}");
+            assert_eq!(row["window_7d_cost"], json!(7.85), "{label}");
+            assert_eq!(row["health_24h"], json!([[161, 0]]), "{label}");
+            let lt_cost = row["lifetime_usage"]["cost"].as_f64().unwrap();
+            assert!((lt_cost - 7.85).abs() < 1e-6, "{label}: {row}");
+            assert_eq!(row["lifetime_usage"]["tokens"], json!(1_380_000), "{label}");
+        }
+
+        // Sibling Docker Gemini slot with no usage must stay 0.
+        assert_eq!(list[1]["today_cost"], json!(0));
+        assert_eq!(list[1]["total_tokens"], json!(0));
+        assert_eq!(list[1]["lifetime_usage"], json!({"cost": 0, "tokens": 0}));
+        assert_eq!(dashboard[1]["today_cost"], json!(0));
+
+        // Cleared Docker Gemini slot (`has_token == false`) must not expose archive lifetime spend.
+        let mut cleared_list = vec![super::super::summary::summarize_vm(&raw_cleared, now)];
+        stamp_vm_billing(&mut cleared_list, Some(&billing), now);
+        assert_eq!(
+            cleared_list[0]["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0})
+        );
+
+        // `account_windows_for_billing` emits canonical `gemini:vm-01` and open_agy reset times.
+        let windows = account_windows_for_billing(&[], &[summary01], now);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["account_id"], json!("vm-01"));
+        assert_eq!(windows[0]["vm_id"], json!("gemini:vm-01"));
+        assert_eq!(windows[0]["reset_5h"], json!("2026-12-29T14:00:00.000Z"));
+        assert_eq!(windows[0]["reset_7d"], json!("2027-01-04T00:00:00.000Z"));
+        assert_eq!(windows[0]["reset_7d_oi"], Value::Null);
+
+        // `detail_billing_scope` and `build_vm_detail` resolve canonical `gemini:vm-01`.
+        let inputs = ListInputs {
+            billing: Some(billing),
+            ..Default::default()
+        };
+        let scope = crate::handlers::slots::detail::detail_billing_scope(
+            &raw_vm01,
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            false,
+            now,
+        );
+        assert_eq!(scope.vm_id, Some(json!("gemini:vm-01")));
+        assert!(scope.has_cost);
+
+        let detail = build_vm_detail(
+            "vm-01",
+            Some(&raw_vm01),
+            &[raw_vm01.clone(), raw_vm02],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(detail["data"]["vm"]["today_cost"], json!(7.85));
+        assert_eq!(detail["data"]["vm"]["total_tokens"], json!(1_380_000));
+        assert_eq!(detail["data"]["billing"]["today_cost"], json!(7.85));
+        assert_eq!(detail["data"]["billing"]["total_cost"], json!(7.85));
     }
 }

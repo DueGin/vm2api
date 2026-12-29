@@ -889,30 +889,48 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
     vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
+fn record_canonical_slot_id(record: &Value, raw_id: &str) -> String {
+    if vm2_panel::handlers::slots::gemini::is_gemini_vm_val(record) {
+        vm2_slot::slot_code::canonical_slot_id(raw_id, "gemini")
+    } else {
+        raw_id.to_owned()
+    }
+}
+
 /// Per-slot active lifecycle summaries for `/api/panel/vms`.
 pub async fn slot_lifecycles(
     store: &vm2_store::Store,
     records: &[Value],
 ) -> Option<std::collections::HashMap<String, Value>> {
-    let mut ids: Vec<String> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut query_ids: Vec<String> = Vec::new();
     for r in records {
         if let Some(id) = clean(r.get("id")) {
-            if !ids.contains(&id) {
-                ids.push(id);
+            if !pairs.iter().any(|(raw, _)| raw == &id) {
+                let canonical = record_canonical_slot_id(r, &id);
+                if !query_ids.contains(&canonical) {
+                    query_ids.push(canonical.clone());
+                }
+                if canonical != id && !query_ids.contains(&id) {
+                    query_ids.push(id.clone());
+                }
+                pairs.push((id, canonical));
             }
         }
     }
     let found = store
         .credential_lifecycles()
-        .list_active_by_slots(&ids)
+        .list_active_by_slots(&query_ids)
         .await
         .ok()?;
     let now = vm2_jscompat::time::now_millis();
     Some(
-        ids.into_iter()
-            .map(|id| {
+        pairs
+            .into_iter()
+            .map(|(id, canonical)| {
                 let v = found
-                    .get(&id)
+                    .get(&canonical)
+                    .or_else(|| found.get(&id))
                     .and_then(|l| serde_json::to_value(l).ok())
                     .and_then(|row| {
                         vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
@@ -1021,12 +1039,28 @@ pub async fn slot_identity_map(
     store: &vm2_store::Store,
     records: &[Value],
 ) -> Option<std::collections::HashMap<String, Value>> {
-    let ids: Vec<String> = records.iter().filter_map(|r| clean(r.get("id"))).collect();
-    let found = store.slot_identities().list_by_ids(&ids).await.ok()?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut query_ids: Vec<String> = Vec::new();
+    for r in records {
+        if let Some(id) = clean(r.get("id")) {
+            if !pairs.iter().any(|(raw, _)| raw == &id) {
+                let canonical = record_canonical_slot_id(r, &id);
+                if !query_ids.contains(&canonical) {
+                    query_ids.push(canonical.clone());
+                }
+                if canonical != id && !query_ids.contains(&id) {
+                    query_ids.push(id.clone());
+                }
+                pairs.push((id, canonical));
+            }
+        }
+    }
+    let found = store.slot_identities().list_by_ids(&query_ids).await.ok()?;
     Some(
-        ids.into_iter()
-            .filter_map(|id| {
-                let i = found.get(&id)?;
+        pairs
+            .into_iter()
+            .filter_map(|(id, canonical)| {
+                let i = found.get(&canonical).or_else(|| found.get(&id))?;
                 Some((
                     id,
                     json!({

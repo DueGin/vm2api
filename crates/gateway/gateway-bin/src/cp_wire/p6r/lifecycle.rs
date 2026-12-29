@@ -21,26 +21,47 @@ pub(super) async fn owned_slots(
     if !vm_ids.is_empty() {
         let vms = Arc::clone(vms);
         let owner = owner.to_owned();
-        vm_ids = tokio::task::spawn_blocking(move || {
-            vm_ids.retain(|id| vm_is_owned(&vms, id, &owner));
-            vm_ids
+        let (kept_vms, gemini_vms) = tokio::task::spawn_blocking(move || {
+            let mut kept = Vec::with_capacity(vm_ids.len());
+            let mut gemini = Vec::new();
+            for id in vm_ids {
+                if let Some(is_gemini) = vm_ownership_kind(&vms, &id, &owner) {
+                    if is_gemini {
+                        gemini.push(id.clone());
+                    }
+                    kept.push(id);
+                }
+            }
+            (kept, gemini)
         })
         .await
         .ok()?;
+        vm_ids = kept_vms;
+        for id in gemini_vms {
+            if !env_ids.contains(&id) {
+                env_ids.push(id);
+            }
+        }
     }
     Some((vm_ids, env_ids))
 }
 
-fn vm_is_owned(vms: &VmStore, id: &str, owner: &str) -> bool {
+fn vm_ownership_kind(vms: &VmStore, id: &str, owner: &str) -> Option<bool> {
     let Ok(Some(vm)) = vms.read(id) else {
-        return false;
+        return None;
     };
-    vm.get("id").and_then(JsValue::as_str) == Some(id)
+    let owned = vm.get("id").and_then(JsValue::as_str) == Some(id)
         && vm
             .get("owner_user_id")
             .and_then(JsValue::as_str)
             .map(str::trim)
-            == Some(owner)
+            == Some(owner);
+    owned.then(|| vm2_slot::kind::is_gemini_vm(&JsValue::Object(vm)))
+}
+
+#[cfg(test)]
+fn vm_is_owned(vms: &VmStore, id: &str, owner: &str) -> bool {
+    vm_ownership_kind(vms, id, owner).is_some()
 }
 
 #[cfg(test)]
@@ -61,6 +82,13 @@ mod tests {
         assert!(!vm_is_owned(&vms, "slot", "a"));
         fs::write(&path, r#"{"id":"slot","owner_user_id":"a"}"#).unwrap();
         assert!(vm_is_owned(&vms, "slot", "a"));
+        assert_eq!(vm_ownership_kind(&vms, "slot", "a"), Some(false));
+        fs::write(
+            &path,
+            r#"{"id":"slot","owner_user_id":"a","platform":"google","dataplane":"open_agy"}"#,
+        )
+        .unwrap();
+        assert_eq!(vm_ownership_kind(&vms, "slot", "a"), Some(true));
         for data in [
             r#"{"id":"slot","owner_user_id":null}"#,
             r#"{"id":"slot","owner_user_id":"b"}"#,

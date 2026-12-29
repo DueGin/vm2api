@@ -790,10 +790,15 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
         _bypass: bool,
     ) -> vm2_panel::handlers::slots::detail::DetailFacts {
         let now = vm2_jscompat::time::now_millis();
+        let canonical_id = if vm2_panel::handlers::slots::gemini::is_gemini_vm_val(record) {
+            vm2_slot::slot_code::canonical_slot_id(id, "gemini")
+        } else {
+            id.to_owned()
+        };
         let lifecycle = async {
             match &self.store {
                 Some(st) => Some(
-                    slot_lifecycle_detail(st, id, now)
+                    slot_lifecycle_detail(st, &canonical_id, now)
                         .await
                         .unwrap_or(Value::Null),
                 ),
@@ -802,7 +807,7 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
         };
         let identity = async {
             match &self.store {
-                Some(st) => vm2_panel::slot_usage::resolve_slot_identity(st, id).await,
+                Some(st) => vm2_panel::slot_usage::resolve_slot_identity(st, &canonical_id).await,
                 None => None,
             }
         };

@@ -678,6 +678,55 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     }
 
+    // 1d. Gemini environment / Docker Open AGY slot that cannot serve the requested model
+    //     (`404 gemini_model_unavailable`, e.g. an Ultra-only model requested on a Pro slot):
+    //     the slot and its other models are still healthy. Cool only this model on this node
+    //     along the model cooldown ladder; no node cooldown, no Sink, no `consecutive_failures`.
+    if lease.node_type == NodeType::GeminiEnv
+        && !lease.model.is_empty()
+        && is_gemini_model_unavailable_failure(failure)
+    {
+        let scope = lease.model.clone();
+        let dur_ms = {
+            let mut st = node_rt.inner.lock();
+            let entry = st
+                .model_cooldowns
+                .entry(scope.clone())
+                .or_insert(ModelCooldownEntry {
+                    until_ms: 0,
+                    reason: CompactString::const_new(GEMINI_MODEL_UNAVAILABLE_SIGNATURE),
+                    ladder_step: 0,
+                });
+            let step = if lease.is_probe_one {
+                entry.ladder_step
+            } else {
+                let s = entry.ladder_step;
+                entry.ladder_step =
+                    (entry.ladder_step + 1).min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                s
+            };
+            let dur_ms =
+                MODEL_COOLDOWN_LADDER_MS[(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)];
+            let target_until = now_ms.saturating_add(dur_ms);
+            if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                entry.until_ms = target_until;
+                entry.reason = CompactString::const_new(GEMINI_MODEL_UNAVAILABLE_SIGNATURE);
+            }
+            st.sync_fast(&node_rt.fast);
+            dur_ms
+        };
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "model={scope} dur_ms={dur_ms} reason={GEMINI_MODEL_UNAVAILABLE_SIGNATURE}"
+            )),
+        );
+        return FailureVerdict::Recorded;
+    }
+
     // 2. Permanent account ban / unrecoverable fault
     if effective_class == ErrorClass::PermanentBan {
         let mut st = node_rt.inner.lock();
@@ -1803,6 +1852,7 @@ const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
 /// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
 /// for it, so operators can tell it apart from a generic 400.
 pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
+pub const GEMINI_MODEL_UNAVAILABLE_SIGNATURE: &str = "gemini_model_unavailable";
 pub const CODEX_AUDIO_UNSUPPORTED_SIGNATURE: &str = "codex_audio_unsupported";
 /// A 429 the slot kernel answered from its own principal cooldown: nothing went upstream and
 /// every model on the slot is refused until it lifts. The `rate_limit` wording makes the park a
@@ -1855,6 +1905,13 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
             .any(is_account_model_unsupported_text)
 }
 
+/// `true` when a failure report carries `gemini_model_unavailable` (account/slot catalog lacks the model).
+fn is_gemini_model_unavailable_failure(f: &FailureReport) -> bool {
+    f.error_signature
+        .as_deref()
+        .is_some_and(|sig| sig.eq_ignore_ascii_case(GEMINI_MODEL_UNAVAILABLE_SIGNATURE))
+}
+
 /// Failures attributed to the request instead of the node (see [`is_request_fault`] and
 /// [`is_first_byte_timeout`]).
 ///
@@ -1867,6 +1924,9 @@ pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool
         return false;
     }
     if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
+        return false;
+    }
+    if node_type == NodeType::GeminiEnv && is_gemini_model_unavailable_failure(f) {
         return false;
     }
     is_request_fault(infer_error_class(f), f.http_status) || is_first_byte_timeout(f)
@@ -2525,6 +2585,128 @@ mod tests {
                 .expect("second signature 400 must extend the model cooldown");
             assert_eq!(mc.until_ms, later + MODEL_COOLDOWN_LADDER_MS[1]);
             assert_eq!(mc.ladder_step, 2);
+        }
+    }
+
+    #[test]
+    fn gemini_model_unavailable_cools_only_requested_model_without_node_cooldown() {
+        let mk_lease = |node_key: &CompactString, model: &str| ActiveLease {
+            lifecycle: Default::default(),
+            unverified_parent: false,
+            codex_grant: Default::default(),
+            image_scope: None,
+            lease_id: CompactString::const_new("lease_g1"),
+            request_id: CompactString::const_new("req_gemini_model_unavailable"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p_google"),
+            resolved_pool_id: CompactString::const_new("p_google"),
+            model: CompactString::from(model),
+            model_group: None,
+            input_audio: false,
+            model_family: ModelFamily::Gemini,
+            settings_family: ModelFamily::Gemini,
+            quota_group: None,
+            provider: Provider::Google,
+            node_key: node_key.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::const_new("vm-01"),
+            session_key: ScopedSessionKey::new("p_google", ModelFamily::Gemini, "s1"),
+            raw_session_id: None,
+            session_id_source: None,
+            ancestors: None,
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            daily_image_account_key: None,
+            account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let key = CompactString::const_new("gemini_env:vm-01");
+        let node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(key.clone(), Arc::clone(&node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+
+        let failure = FailureReport {
+            http_status: 404,
+            error_class: ErrorClass::Server5xx,
+            error_signature: Some(GEMINI_MODEL_UNAVAILABLE_SIGNATURE.to_owned()),
+            error_message: Some("Unknown model ID: gemini-4-argon".to_owned()),
+            ..Default::default()
+        };
+        assert!(!is_request_scoped_failure(NodeType::GeminiEnv, &failure));
+        assert_eq!(
+            apply_failure(
+                &mk_lease(&key, "gemini-4-argon"),
+                &failure,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                5_000,
+            ),
+            FailureVerdict::Recorded
+        );
+        {
+            let st = node.inner.lock();
+            let mc = st
+                .model_cooldowns
+                .get("gemini-4-argon")
+                .expect("gemini_model_unavailable must cool only the missing model");
+            assert_eq!(mc.until_ms, 5_000 + MODEL_COOLDOWN_LADDER_MS[0]);
+            assert_eq!(mc.reason.as_str(), GEMINI_MODEL_UNAVAILABLE_SIGNATURE);
+            assert!(st.model_cooldowns.get("gemini-4-neon").is_none());
+            assert_eq!(st.node_cooldown_until_ms, 0);
+            assert_eq!(st.consecutive_failures, 0);
+            assert_eq!(st.sink_seq, 0);
+        }
+
+        // Repeat hit after expiry advances the model-only ladder without harming node health.
+        let later = 5_000 + MODEL_COOLDOWN_LADDER_MS[0] + 1;
+        assert_eq!(
+            apply_failure(
+                &mk_lease(&key, "gemini-4-argon"),
+                &failure,
+                None,
+                &nodes,
+                &poison_tracker,
+                &provider_last_healthy,
+                &sink_counter,
+                &delta_ring,
+                &events,
+                later,
+            ),
+            FailureVerdict::Recorded
+        );
+        {
+            let st = node.inner.lock();
+            let mc = st.model_cooldowns.get("gemini-4-argon").unwrap();
+            assert_eq!(mc.until_ms, later + MODEL_COOLDOWN_LADDER_MS[1]);
+            assert_eq!(mc.ladder_step, 2);
+            assert_eq!(st.node_cooldown_until_ms, 0);
+            assert_eq!(st.consecutive_failures, 0);
         }
     }
 

@@ -161,8 +161,12 @@ pub fn detail_billing_scope(
             let idx = index_billing_accounts(b);
             lookup_billing(&idx, &summary).is_some()
         });
+    let vm_id = summary
+        .get("id")
+        .filter(|v| truthy(Some(v)))
+        .map(|id| Value::String(super::billing::canonical_billing_vm_id(&summary, &string(Some(id)))));
     BillingScope {
-        vm_id: summary.get("id").filter(|v| truthy(Some(v))).cloned(),
+        vm_id,
         account_id,
         closed_windows,
         has_cost,

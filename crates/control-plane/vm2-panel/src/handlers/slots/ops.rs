@@ -1314,7 +1314,7 @@ pub async fn health(
     Extension(meta): Extension<RequestMeta>,
 ) -> Response {
     let id = seg4(&meta.path);
-    let Some(_) = (match record_or(&state, &id).await {
+    let Some(record) = (match record_or(&state, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     }) else {
@@ -1335,7 +1335,8 @@ pub async fn health(
     };
     let now = now_ms(&state);
     let start = iso(now - i64::from(slots) * i64::from(slot_min) * 60_000);
-    let Some((buckets, top)) = rt.health(&id, now, slots, slot_min, &start) else {
+    let health_vm_id = super::billing::canonical_billing_vm_id(&record, &id);
+    let Some((buckets, top)) = rt.health(&health_vm_id, now, slots, slot_min, &start) else {
         return msg(503, "request log unavailable");
     };
     json(
