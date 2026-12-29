@@ -7,6 +7,9 @@
 use super::js::{at, coalesce, num, number_or0, or_null, path, truthy};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
+use vm2_catalog::gemini_policy::catalog::{
+    collapse_antigravity_models, index_account_model_catalog,
+};
 use vm2_catalog::gemini_policy::quota_admission::{
     is_aux_tab_quota_model, is_gemini_quota_unprobeable, summarize_gemini_quota,
 };
@@ -293,21 +296,24 @@ pub fn public_open_agy(vm: &Value, now_ms: i64) -> Value {
         "credits".into(),
         Value::Array(sanitize_credits(at(agy, "credits"))),
     );
-    let models = at(agy, "models").and_then(Value::as_array);
-    let models: Vec<Value> = models
+    let raw_models: Vec<String> = at(agy, "models")
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|m| m.is_string())
-        .cloned()
+        .filter_map(|m| m.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
         .collect();
-    out.insert("models".into(), Value::Array(models.clone()));
+    let catalog = sanitize_model_catalog(at(agy, "model_catalog"));
+    let idx = index_account_model_catalog(Some(&json!({"model_catalog": &catalog})));
+    let collapsed_models: Vec<Value> = collapse_antigravity_models(&raw_models, &idx)
+        .into_iter()
+        .map(|c| Value::String(c.public_id))
+        .collect();
+    out.insert("models".into(), Value::Array(collapsed_models));
     for key in ["models_discovered", "runtime_ready", "billing_ready"] {
         out.insert(key.into(), json!(at(agy, key) == Some(&json!(true))));
     }
-    out.insert(
-        "model_catalog".into(),
-        Value::Array(sanitize_model_catalog(at(agy, "model_catalog"))),
-    );
+    out.insert("model_catalog".into(), Value::Array(catalog));
     out.insert(
         "quotas".into(),
         Value::Array(sanitize_quotas(at(agy, "quotas"))),
@@ -359,11 +365,7 @@ pub fn public_open_agy(vm: &Value, now_ms: i64) -> Value {
                 obj.insert("checked_at".into(), checked);
             }
         }
-        let enabled: Vec<String> = models
-            .iter()
-            .filter_map(|m| m.as_str().map(str::to_owned))
-            .collect();
-        summarize_gemini_quota(Some(&account), &enabled, now_ms, None)
+        summarize_gemini_quota(Some(&account), &raw_models, now_ms, None)
     };
     if let Value::Object(obj) = &mut out {
         obj.insert("quota_status".into(), quota_status);
@@ -984,5 +986,39 @@ mod tests {
         assert_eq!(summary["open_agy"]["quota_status"]["snapshot_state"], "fresh");
         assert_eq!(summary["open_agy"]["data_at"], "2026-12-29T00:00:00Z");
         assert!((summary["utilization_5h"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn public_open_agy_collapses_tiered_models_for_panel_while_keeping_quota_raw() {
+        let now = now_ms();
+        let mut vm = slot();
+        vm["open_agy"] = json!({
+            "auth_state": "authorized",
+            "email": "a@example.org",
+            "models": [
+                "gemini-4-neon-low",
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+                "gemini-4-neon-xhigh",
+                "gemini-3.1-flash-image",
+                "tab_flash_lite_preview"
+            ],
+            "models_discovered": true,
+            "model_catalog": [
+                {"id": "gemini-4-neon-high", "provider": "google", "quota_group": "gemini"},
+                {"id": "gemini-3.1-flash-image", "provider": "google", "quota_group": "image"}
+            ],
+            "quotas": [
+                {"model": "gemini-4-neon-high", "remaining_fraction": 0.8, "reset_at": "2030-01-01T00:00:00Z"},
+                {"model": "gemini-3.1-flash-image", "remaining_fraction": 0.6, "reset_at": "2030-01-01T00:00:00Z"}
+            ],
+            "data_at": "2026-12-29T00:00:00Z"
+        });
+        let summary = summarize_vm(&vm, now as f64);
+        assert_eq!(
+            summary["open_agy"]["models"],
+            json!(["gemini-4-neon", "gemini-3.1-flash-image"])
+        );
+        assert_eq!(summary["open_agy"]["quota_status"]["snapshot_state"], "fresh");
     }
 }

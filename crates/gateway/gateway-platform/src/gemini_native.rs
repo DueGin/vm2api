@@ -2151,7 +2151,10 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
         match k.as_str() {
             "type" => {
                 if let Some(t_str) = v.as_str() {
-                    out.insert("type".to_owned(), Value::String(t_str.to_owned()));
+                    out.insert(
+                        "type".to_owned(),
+                        Value::String(t_str.trim().to_ascii_lowercase()),
+                    );
                 } else if let Some(arr) = v.as_array() {
                     // JSON Schema `["string", "null"]` -> `type: "string", nullable: true`
                     let mut primary: Option<String> = None;
@@ -2161,7 +2164,7 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                             if s.eq_ignore_ascii_case("null") {
                                 nullable = true;
                             } else if primary.is_none() {
-                                primary = Some(s.to_owned());
+                                primary = Some(s.trim().to_ascii_lowercase());
                             }
                         }
                     }
@@ -2170,6 +2173,23 @@ pub(crate) fn sanitize_gemini_parameters_schema(schema: &Value, depth: usize) ->
                     }
                     if nullable {
                         out.insert("nullable".to_owned(), Value::Bool(true));
+                    }
+                }
+            }
+            "required" => {
+                if let Some(arr) = v.as_array() {
+                    let mut seen: Vec<&str> = Vec::new();
+                    let mut req: Vec<Value> = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if !seen.contains(&s) {
+                                seen.push(s);
+                                req.push(Value::String(s.to_owned()));
+                            }
+                        }
+                    }
+                    if !req.is_empty() {
+                        out.insert("required".to_owned(), Value::Array(req));
                     }
                 }
             }

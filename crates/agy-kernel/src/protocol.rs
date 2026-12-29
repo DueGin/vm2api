@@ -950,10 +950,22 @@ fn looks_like_hashed_suffix(name: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Folds root-level `oneOf` / `anyOf` / `allOf` JSON Schemas into an object root by
-/// merging properties across all object variants and intersecting required fields.
+/// Folds root-level `oneOf` / `anyOf` / `allOf` JSON Schemas into an object root and
+/// recursively sanitizes the schema to satisfy `agy`'s JSON Schema Draft 2020-12 toolbox
+/// validator (deduplicating `required` / `enum`, stripping root `toolSummary` from `required`
+/// because `agy` unconditionally appends `"toolSummary"` to every MCP tool's `required` list,
+/// lowercasing OpenAPI uppercase types, and repairing draft-04/07 incompatibilities).
 pub fn fold_object_root_schema(schema: &Value) -> Value {
-    if schema.get("type").and_then(Value::as_str) == Some("object")
+    let folded = fold_object_root_inner(schema);
+    sanitize_mcp_json_schema(&folded, 0, true)
+}
+
+fn fold_object_root_inner(schema: &Value) -> Value {
+    let is_obj_root = schema
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("object"));
+    if is_obj_root
         && schema.get("oneOf").is_none()
         && schema.get("anyOf").is_none()
         && schema.get("allOf").is_none()
@@ -966,7 +978,10 @@ pub fn fold_object_root_schema(schema: &Value) -> Value {
             let mut intersected_required: Option<Vec<String>> = None;
             let mut found_object = false;
             for item in items {
-                let is_obj = item.get("type").and_then(Value::as_str) == Some("object")
+                let is_obj = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("object"))
                     || item.get("properties").and_then(Value::as_object).is_some();
                 if !is_obj {
                     continue;
@@ -977,16 +992,14 @@ pub fn fold_object_root_schema(schema: &Value) -> Value {
                         merged_props.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
-                let variant_req: Vec<String> = item
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut variant_req = Vec::new();
+                if let Some(arr) = item.get("required").and_then(Value::as_array) {
+                    for entry in arr.iter().filter_map(Value::as_str) {
+                        if !variant_req.iter().any(|seen: &String| seen == entry) {
+                            variant_req.push(entry.to_owned());
+                        }
+                    }
+                }
                 intersected_required = Some(match intersected_required {
                     None => variant_req,
                     Some(prev) if key == "allOf" => {
@@ -1023,6 +1036,206 @@ pub fn fold_object_root_schema(schema: &Value) -> Value {
     let mut result = schema.as_object().cloned().unwrap_or_default();
     result.insert("type".into(), Value::String("object".into()));
     Value::Object(result)
+}
+
+fn normalize_json_schema_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "array" => Some("array"),
+        "boolean" => Some("boolean"),
+        "integer" => Some("integer"),
+        "null" => Some("null"),
+        "number" => Some("number"),
+        "object" => Some("object"),
+        "string" => Some("string"),
+        _ => None,
+    }
+}
+
+fn non_negative_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+            return Some(f as u64);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        return s.trim().parse::<u64>().ok();
+    }
+    None
+}
+
+fn sanitize_mcp_json_schema(schema: &Value, depth: usize, strip_root_tool_summary: bool) -> Value {
+    if depth > 24 {
+        return if depth == 0 {
+            json!({"type": "object", "properties": {}})
+        } else {
+            json!({})
+        };
+    }
+    let Some(obj) = schema.as_object() else {
+        return if depth == 0 {
+            json!({"type": "object", "properties": {}})
+        } else if schema.is_boolean() {
+            schema.clone()
+        } else {
+            json!({})
+        };
+    };
+
+    let mut out = Map::new();
+    for (k, v) in obj {
+        match k.as_str() {
+            // Strip draft-04/07 metaschema URIs and OpenAPI-only `nullable` that can clash with
+            // agy's strict JSON Schema Draft 2020-12 validator.
+            "$schema" | "nullable" => {}
+            "type" => {
+                if let Some(t) = v.as_str().and_then(normalize_json_schema_type) {
+                    out.insert(k.clone(), Value::String(t.to_owned()));
+                } else if let Some(arr) = v.as_array() {
+                    let mut types: Vec<&'static str> = Vec::new();
+                    for item in arr {
+                        if let Some(t) = item.as_str().and_then(normalize_json_schema_type) {
+                            if !types.contains(&t) {
+                                types.push(t);
+                            }
+                        }
+                    }
+                    if types.len() == 1 {
+                        out.insert(k.clone(), Value::String(types[0].to_owned()));
+                    } else if !types.is_empty() {
+                        out.insert(
+                            k.clone(),
+                            Value::Array(
+                                types.into_iter().map(|t| Value::String(t.to_owned())).collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+            "required" => {
+                if let Some(arr) = v.as_array() {
+                    let mut req: Vec<Value> = Vec::new();
+                    let mut seen: Vec<&str> = Vec::new();
+                    for item in arr {
+                        let Some(name) = item.as_str() else {
+                            continue;
+                        };
+                        // `agy` unconditionally appends `"toolSummary"` to every MCP tool's root
+                        // `required` list without deduplicating, causing Draft 2020-12
+                        // `uniqueItems` failure when the caller already required `"toolSummary"`.
+                        if depth == 0 && strip_root_tool_summary && name == "toolSummary" {
+                            continue;
+                        }
+                        if !seen.contains(&name) {
+                            seen.push(name);
+                            req.push(Value::String(name.to_owned()));
+                        }
+                    }
+                    if !req.is_empty() {
+                        out.insert(k.clone(), Value::Array(req));
+                    }
+                }
+            }
+            "enum" => {
+                if let Some(arr) = v.as_array() {
+                    let mut vals: Vec<Value> = Vec::new();
+                    for item in arr {
+                        if !vals.contains(item) {
+                            vals.push(item.clone());
+                        }
+                    }
+                    if !vals.is_empty() {
+                        out.insert(k.clone(), Value::Array(vals));
+                    }
+                }
+            }
+            "properties" | "patternProperties" | "$defs" | "definitions" => {
+                if let Some(map) = v.as_object() {
+                    let mut clean = Map::with_capacity(map.len());
+                    for (pk, pv) in map {
+                        clean.insert(pk.clone(), sanitize_mcp_json_schema(pv, depth + 1, false));
+                    }
+                    out.insert(k.clone(), Value::Object(clean));
+                }
+            }
+            "additionalProperties" | "not" | "if" | "then" | "else" => {
+                if v.is_boolean() {
+                    out.insert(k.clone(), v.clone());
+                } else if v.is_object() {
+                    out.insert(k.clone(), sanitize_mcp_json_schema(v, depth + 1, false));
+                }
+            }
+            "items" => {
+                if v.is_boolean() {
+                    out.insert(k.clone(), v.clone());
+                } else if v.is_object() {
+                    out.insert(k.clone(), sanitize_mcp_json_schema(v, depth + 1, false));
+                } else if let Some(arr) = v.as_array() {
+                    // Draft 2020-12 forbids array-valued `items`; lift tuple schemas to `prefixItems`.
+                    let cleaned: Vec<Value> = arr
+                        .iter()
+                        .filter(|elem| elem.is_object() || elem.is_boolean())
+                        .map(|elem| sanitize_mcp_json_schema(elem, depth + 1, false))
+                        .collect();
+                    if !cleaned.is_empty() && !out.contains_key("prefixItems") {
+                        out.insert("prefixItems".to_owned(), Value::Array(cleaned));
+                    }
+                }
+            }
+            "prefixItems" | "oneOf" | "anyOf" | "allOf" => {
+                if let Some(arr) = v.as_array() {
+                    let cleaned: Vec<Value> = arr
+                        .iter()
+                        .filter(|elem| elem.is_object() || elem.is_boolean())
+                        .map(|elem| sanitize_mcp_json_schema(elem, depth + 1, false))
+                        .collect();
+                    if !cleaned.is_empty() {
+                        out.insert(k.clone(), Value::Array(cleaned));
+                    }
+                }
+            }
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+            | "maxProperties" => {
+                if let Some(n) = non_negative_u64(v) {
+                    out.insert(k.clone(), Value::from(n));
+                }
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                // Draft-04 used boolean `exclusiveMinimum`/`exclusiveMaximum`; Draft 2020-12 requires numbers.
+                if v.is_number() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "multipleOf" => {
+                if v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "uniqueItems" => {
+                if v.is_boolean() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            "title" | "description" | "format" | "pattern" => {
+                if v.is_string() {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if depth == 0 {
+        out.insert("type".to_owned(), Value::String("object".to_owned()));
+        if !out.get("properties").is_some_and(Value::is_object) {
+            out.insert("properties".to_owned(), Value::Object(Map::new()));
+        }
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -1153,6 +1366,52 @@ mod tests {
         assert!(folded["properties"]["a"].is_object());
         assert!(folded["properties"]["b"].is_object());
         assert_eq!(folded["required"], json!(["shared"]));
+    }
+
+    #[test]
+    fn fold_object_root_sanitizes_tool_summary_duplicates_and_draft_2020_12() {
+        let sanitized = fold_object_root_schema(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "OBJECT",
+            "properties": {
+                "CommandLine": {"type": "STRING", "minLength": "1"},
+                "toolSummary": {"type": "STRING", "nullable": true},
+                "WaitMsBeforeAsync": {"type": "INTEGER", "exclusiveMinimum": true, "minimum": 500},
+                "nested": {
+                    "type": "OBJECT",
+                    "required": ["a", "b", "a", "toolSummary"],
+                    "properties": {
+                        "a": {"type": "STRING", "enum": ["x", "y", "x"]},
+                        "b": {"type": "ARRAY", "items": [{"type": "STRING"}]},
+                        "toolSummary": {"type": "STRING"}
+                    }
+                }
+            },
+            "required": ["CommandLine", "toolSummary", "WaitMsBeforeAsync", "CommandLine"]
+        }));
+        assert_eq!(sanitized["type"], "object");
+        assert!(sanitized.get("$schema").is_none());
+        // Root `toolSummary` is removed from `required` so `agy`'s own append does not duplicate it,
+        // while `CommandLine` is deduplicated and nested `toolSummary` stays intact.
+        assert_eq!(sanitized["required"], json!(["CommandLine", "WaitMsBeforeAsync"]));
+        assert_eq!(sanitized["properties"]["CommandLine"]["type"], "string");
+        assert_eq!(sanitized["properties"]["CommandLine"]["minLength"], 1);
+        assert_eq!(sanitized["properties"]["toolSummary"]["type"], "string");
+        assert!(sanitized["properties"]["toolSummary"].get("nullable").is_none());
+        assert_eq!(sanitized["properties"]["WaitMsBeforeAsync"]["type"], "integer");
+        assert!(sanitized["properties"]["WaitMsBeforeAsync"].get("exclusiveMinimum").is_none());
+        assert_eq!(
+            sanitized["properties"]["nested"]["required"],
+            json!(["a", "b", "toolSummary"])
+        );
+        assert_eq!(
+            sanitized["properties"]["nested"]["properties"]["a"]["enum"],
+            json!(["x", "y"])
+        );
+        assert_eq!(
+            sanitized["properties"]["nested"]["properties"]["b"]["prefixItems"],
+            json!([{"type": "string"}])
+        );
     }
 
     #[test]

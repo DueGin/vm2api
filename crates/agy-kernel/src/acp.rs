@@ -925,6 +925,12 @@ pub fn failure_notice_error(notice: &str) -> KernelError {
         .filter(|ch| !ch.is_control())
         .take(1024)
         .collect();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("advertises an invalid parameter schema")
+        || lower.contains("not valid against metaschema")
+    {
+        return KernelError::bad_request(detail);
+    }
     classify_upstream_error(&detail).unwrap_or_else(|| {
         KernelError::new(http::StatusCode::BAD_GATEWAY, "acp_turn_failed", detail)
     })
@@ -1283,6 +1289,10 @@ mod tests {
         }
         let opaque = failure_notice_error("\n\u{26a0} Agent execution terminated due to error.\n");
         assert_eq!((opaque.status.as_u16(), opaque.code), (502, "acp_turn_failed"));
+        let schema_err = failure_notice_error(
+            "\n\u{26a0} agent executor error: building toolbox: tool \"mcp_client-tools_run_command\" advertises an invalid parameter schema: not valid against metaschema\n",
+        );
+        assert_eq!((schema_err.status.as_u16(), schema_err.code), (400, "gemini_invalid_request"));
         assert!(!is_failure_notice("\u{26a0} Back up your data first."));
         assert!(classify_upstream_error("Error 5000 files").is_none());
         assert!(classify_upstream_error("failed").is_none());

@@ -56,7 +56,10 @@ async fn fake_model(State(requests): State<Requests>, uri: Uri, body: String) ->
         let mut requests = requests.lock().unwrap();
         part = json!({"text": format!("ANSWER-{}", requests.len())});
         if last.to_string().contains("CALL_TOOL") {
-            let tool = tool_names(&request).pop().expect("client tool offered to the model");
+            let tool = tool_names(&request)
+                .into_iter()
+                .find(|name| name.ends_with("weather"))
+                .expect("weather client tool offered to the model");
             // agy adds a mandatory `toolSummary` to every tool schema.
             let args = json!({"city": "Paris", "toolSummary": "weather"});
             part = json!({"functionCall": {"name": tool, "args": args}});
@@ -298,9 +301,24 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
 
     let mut first = turn_request("c1", "cs_real", "FIRST");
     first["body"]["systemInstruction"] = json!({"parts": [{"text": "RULES-ONE"}]});
-    first["body"]["tools"] = json!([{"functionDeclarations": [{
-        "name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
-    }]}]);
+    first["body"]["tools"] = json!([{"functionDeclarations": [
+        {
+            "name": "weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        },
+        {
+            "name": "mcp__ext__run_command",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "CommandLine": {"type": "STRING"},
+                    "toolSummary": {"type": "STRING"},
+                    "WaitMsBeforeAsync": {"type": "INTEGER"}
+                },
+                "required": ["CommandLine", "toolSummary", "WaitMsBeforeAsync"]
+            }
+        }
+    ]}]);
     first["body"]["contents"][0]["parts"]
         .as_array_mut()
         .unwrap()
@@ -322,7 +340,9 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     assert_eq!(sandbox.model_saw(), ["FIRST", "SECOND", "THIRD"]);
     let request = sandbox.last_request();
     assert!(request["contents"].to_string().contains(PNG), "media survives the fork");
-    assert_eq!(tool_names(&request), ["mcp_client-tools_weather"]);
+    let mut names = tool_names(&request);
+    names.sort();
+    assert_eq!(names, ["mcp_client-tools_mcp__ext__run_command", "mcp_client-tools_weather"]);
     assert_eq!(sandbox.system_prompt(), system, "same prompt apart from the session id");
     let health = health_json(&app).await;
     assert_eq!((stat(&health, "fork_ok"), stat(&health, "fork_fallback")), (1, 0));
