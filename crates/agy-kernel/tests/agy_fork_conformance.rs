@@ -334,6 +334,7 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     // Same id: rewind to after SECOND, with a pending tool call as the abandoned tail.
     let pending = next_turn(&deleted, &sse3, "c4", "CALL_TOOL DELETED-TOO");
     let sse4 = send(pending.clone(), vec![]).await;
+    assert!(sse4.contains("\"finishReason\":\"STOP\""), "{sse4}");
     assert!(sse4.contains("\"awaiting_tool_results\":true"), "{sse4}");
     let rewound = next_turn(&second, &sse2, "c5", "THIRD");
     let sse5 = send(rewound.clone(), vec![]).await;
@@ -350,6 +351,12 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     // The fork answers tool calls through its own bridge.
     let call = next_turn(&rewound, &sse5, "c6", "CALL_TOOL");
     let sse6 = send(call.clone(), vec![]).await;
+    assert!(sse6.contains("\"finishReason\":\"STOP\""), "{sse6}");
+    assert!(sse6.contains("\"awaiting_tool_results\":true"), "{sse6}");
+    assert!(
+        !sse6.contains("\"toolSummary\""),
+        "agy-injected toolSummary must be stripped for weather tool: {sse6}"
+    );
     let mut result = next_turn(&call, &sse6, "c7", "");
     let call_id = call_id_of(&sse6);
     *result["body"]["contents"].as_array_mut().unwrap().last_mut().unwrap() = json!({

@@ -69,17 +69,33 @@ pub struct ParkedContinuation {
     pub model: String,
     pub expires_at: Instant,
     parts: Option<ParkedContinuationParts>,
+    abandon_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ParkedContinuation {
     pub fn new(parts: ParkedContinuationParts, expires_at: Instant) -> Self {
+        let cancel = parts.cancel_handle.clone();
+        let (abandon_tx, abandon_rx) = oneshot::channel();
+        parts.bridge.set_abandon_notifier(Some(abandon_tx));
+        let abandon_task = tokio::spawn(async move {
+            if abandon_rx.await.is_ok() {
+                cancel.cancel_and_kill(Duration::from_millis(150)).await;
+            }
+        });
         Self {
             account_id: parts.account_id.clone(),
             scoped_conversation_id: parts.scoped_conversation_id.clone(),
             model: parts.model.clone(),
             expires_at,
             parts: Some(parts),
+            abandon_task: Some(abandon_task),
         }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.parts
+            .as_ref()
+            .is_none_or(|p| p.bridge.is_abandoned() || p.bridge.pending_len() == 0)
     }
 
     pub fn lineage_key(&self) -> Option<&str> {
@@ -97,10 +113,18 @@ impl ParkedContinuation {
     }
 
     pub fn into_parts(mut self) -> Option<ParkedContinuationParts> {
-        self.parts.take()
+        if let Some(task) = self.abandon_task.take() {
+            task.abort();
+        }
+        let parts = self.parts.take()?;
+        parts.bridge.set_abandon_notifier(None);
+        Some(parts)
     }
 
     pub async fn abort(mut self) {
+        if let Some(task) = self.abandon_task.take() {
+            task.abort();
+        }
         if let Some(parts) = self.parts.take() {
             parts.bridge.abort();
             parts
@@ -113,6 +137,9 @@ impl ParkedContinuation {
 
 impl Drop for ParkedContinuation {
     fn drop(&mut self) {
+        if let Some(task) = self.abandon_task.take() {
+            task.abort();
+        }
         if let Some(parts) = self.parts.take() {
             parts.bridge.abort();
             parts.cancel_handle.kill_sync();
@@ -758,7 +785,7 @@ impl AccountPool {
         scoped_conversation_id: &str,
     ) -> Option<ParkedContinuation> {
         let cont = self.parked.lock().await.remove(scoped_conversation_id)?;
-        if Instant::now() >= cont.expires_at {
+        if Instant::now() >= cont.expires_at || cont.is_dead() {
             cont.abort().await;
             return None;
         }
@@ -808,7 +835,7 @@ impl AccountPool {
             let mut map = self.parked.lock().await;
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, p)| now >= p.expires_at)
+                .filter(|(_, p)| now >= p.expires_at || p.is_dead())
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()

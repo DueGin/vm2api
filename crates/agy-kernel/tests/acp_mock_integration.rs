@@ -251,6 +251,10 @@ async fn scenario_4_http_mcp_tool_continuation_antireplay_and_isolation() {
     .await;
     assert_eq!(s1, StatusCode::OK, "turn 1 failed: {sse1}");
     assert!(
+        sse1.contains("\"finishReason\":\"STOP\""),
+        "tool-call turn 1 must emit terminal finishReason: {sse1}"
+    );
+    assert!(
         sse1.contains("\"awaiting_tool_results\":true"),
         "sse1: {sse1}"
     );
@@ -2007,5 +2011,58 @@ async fn antiban_queue_drain_on_account_lock_and_timed_circuit_breaker() {
     .await;
     assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
     assert!(text_of(&ok_body).contains("back online"), "{ok_body}");
+    state.accounts.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn phase2_tool_call_after_visible_text_emits_finish_reason_and_resumes() {
+    let fx = TestFixture::new(&["acct1"]);
+    let state = ServerState::new(fx.config.clone());
+    let app = server::router(state.clone());
+
+    let mut req1 = turn_request("req-p2-tool-1", "conv-p2-tool", "MODE:TEXT_THEN_TOOL");
+    req1["body"]["tools"] = client_tools();
+    let (s1, sse1) = post_json(&app, ACCT1, req1, &[]).await;
+    assert_eq!(s1, StatusCode::OK, "phase2 turn 1 failed: {sse1}");
+    assert!(sse1.contains("phase2-before-tool"), "sse1: {sse1}");
+    assert!(sse1.contains("\"functionCall\""), "sse1: {sse1}");
+    assert!(
+        sse1.contains("\"finishReason\":\"STOP\""),
+        "phase2 tool-call turn must emit terminal finishReason: {sse1}"
+    );
+    assert!(
+        sse1.contains("\"awaiting_tool_results\":true"),
+        "sse1: {sse1}"
+    );
+    let finish_pos = sse1.find("\"finishReason\":\"STOP\"").unwrap();
+    let fc_pos = sse1.find("\"functionCall\"").unwrap();
+    let meta_pos = sse1.find("event: kin_provider_result").unwrap();
+    assert!(
+        fc_pos < finish_pos && finish_pos < meta_pos,
+        "finishReason must follow functionCall and precede kin_provider_result: {sse1}"
+    );
+
+    let call_id = sse_data(&sse1)
+        .find_map(|v| {
+            v["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("call_id in phase2 functionCall SSE");
+    let (s2, sse2) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-p2-tool-2", "conv-p2-tool", &call_id),
+        &[],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "phase2 turn 2 failed: {sse2}");
+    assert!(sse2.contains("TOOL_ANSWER:"), "sse2: {sse2}");
+    assert!(sse2.contains("\"finishReason\":\"STOP\""), "sse2: {sse2}");
+    assert!(
+        sse2.contains("\"awaiting_tool_results\":false"),
+        "sse2: {sse2}"
+    );
+
     state.accounts.shutdown_all().await;
 }

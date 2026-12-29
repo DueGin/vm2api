@@ -1652,6 +1652,10 @@ async fn infer(
                     call.arguments.clone(),
                 ));
             }
+            // Emit terminal finishReason so gateway's GeminiUpstreamEventDecoder completes
+            // the tool-call turn cleanly (`FlatStopReason::ToolUse`) instead of failing closed
+            // as a truncated stream.
+            frames.push(gemini_finish_event("STOP", None));
             let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
             frames.push(encode_provider_result(&ProviderResult {
                 conversation_id: stream_ctx.public_conversation_id.clone(),
@@ -1673,8 +1677,8 @@ async fn infer(
                 cleanup_failed_ctx(stream_ctx, Some(&err)).await;
                 return error_response(err);
             }
+            let conv_hdr = stream_ctx.public_conversation_id.clone();
             park_tool_ctx(stream_ctx).await;
-            let conv_hdr = raw_conversation_id.clone();
             return Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
@@ -1788,7 +1792,11 @@ async fn infer(
                             call.arguments.clone(),
                         )
                     });
-                    for frame in leading_chunks.into_iter().chain(call_frames) {
+                    for frame in leading_chunks
+                        .into_iter()
+                        .chain(call_frames)
+                        .chain(std::iter::once(gemini_finish_event("STOP", None)))
+                    {
                         if frame.len() > ctx.max_event_bytes
                             || ctx.emitted_bytes.saturating_add(frame.len())
                                 > ctx.max_response_bytes

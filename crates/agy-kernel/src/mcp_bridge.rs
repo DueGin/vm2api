@@ -9,7 +9,10 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
@@ -61,17 +64,32 @@ struct ParkedCall {
     reply: oneshot::Sender<ToolReply>,
 }
 
+#[derive(Debug, Clone)]
+struct BridgedToolMeta {
+    original_name: String,
+    strip_injected_tool_summary: bool,
+}
+
+fn schema_declares_tool_summary(schema: &Value) -> bool {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| props.contains_key("toolSummary"))
+}
+
 struct StateData {
     token: String,
     account_id: String,
     conversation_id: String,
     tools: Mutex<Vec<ClientTool>>,
-    by_bridge: Mutex<HashMap<String, String>>,
+    by_bridge: Mutex<HashMap<String, BridgedToolMeta>>,
     pending: Mutex<HashMap<String, ParkedCall>>,
     consumed: Mutex<HashSet<String>>,
     calls_tx: Mutex<Option<mpsc::UnboundedSender<FunctionCall>>>,
     tool_choice_none: Mutex<bool>,
     tool_timeout: Duration,
+    abandoned: AtomicBool,
+    on_abandon: Mutex<Option<oneshot::Sender<()>>>,
 }
 
 #[derive(Clone)]
@@ -97,7 +115,10 @@ impl McpBridge {
         for tool in &tools {
             by_bridge.insert(
                 bridge_tool_name(&tool.original_name),
-                tool.original_name.clone(),
+                BridgedToolMeta {
+                    original_name: tool.original_name.clone(),
+                    strip_injected_tool_summary: !schema_declares_tool_summary(&tool.schema),
+                },
             );
         }
         let (calls_tx, calls_rx) = mpsc::unbounded_channel();
@@ -112,6 +133,8 @@ impl McpBridge {
             calls_tx: Mutex::new(Some(calls_tx)),
             tool_choice_none: Mutex::new(tool_choice_none),
             tool_timeout,
+            abandoned: AtomicBool::new(false),
+            on_abandon: Mutex::new(None),
         });
         let app = Router::new()
             .route("/mcp/{token}", post(handle_post).delete(handle_delete))
@@ -148,7 +171,10 @@ impl McpBridge {
         for tool in &tools {
             by_bridge.insert(
                 bridge_tool_name(&tool.original_name),
-                tool.original_name.clone(),
+                BridgedToolMeta {
+                    original_name: tool.original_name.clone(),
+                    strip_injected_tool_summary: !schema_declares_tool_summary(&tool.schema),
+                },
             );
         }
         *self
@@ -178,7 +204,8 @@ impl McpBridge {
             == tools
     }
 
-    /// True when a tool result (by id, or by name when it carries no id) is still awaited.
+    /// True when a tool result (by id, or by name when it carries no id) is still awaited
+    /// by a live MCP `tools/call` HTTP request.
     pub fn awaits_result(&self, call_id: Option<&str>, tool_name: &str) -> bool {
         let pending = self
             .state
@@ -186,10 +213,32 @@ impl McpBridge {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match call_id {
-            Some(id) => pending.contains_key(id),
+            Some(id) => pending.get(id).is_some_and(|entry| !entry.reply.is_closed()),
             None => pending
                 .values()
-                .any(|entry| entry.original_tool_name == tool_name),
+                .any(|entry| entry.original_tool_name == tool_name && !entry.reply.is_closed()),
+        }
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.state.abandoned.load(Ordering::Acquire)
+    }
+
+    pub fn set_abandon_notifier(&self, tx: Option<oneshot::Sender<()>>) {
+        let mut slot = self
+            .state
+            .on_abandon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sender) = tx {
+            if self.state.abandoned.load(Ordering::Acquire) {
+                let _ = sender.send(());
+                *slot = None;
+            } else {
+                *slot = Some(sender);
+            }
+        } else {
+            *slot = None;
         }
     }
 
@@ -285,6 +334,7 @@ impl McpBridge {
     }
 
     pub fn abort(&self) {
+        self.set_abandon_notifier(None);
         self.task.abort();
         self.cancel_all();
     }
@@ -339,10 +389,45 @@ async fn handle_post(
     if request.get("id").is_none_or(Value::is_null) || request.get("method").is_none() {
         return StatusCode::ACCEPTED.into_response();
     }
-    handle_request(&state, &request).await.into_response()
+    handle_request(state, &request).await.into_response()
 }
 
-async fn handle_request(state: &StateData, request: &Value) -> (StatusCode, Json<Value>) {
+struct PendingCallGuard {
+    state: Arc<StateData>,
+    call_id: String,
+    armed: bool,
+}
+
+impl PendingCallGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.call_id);
+        self.state.abandoned.store(true, Ordering::Release);
+        if let Some(tx) = self
+            .state
+            .on_abandon
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn handle_request(state: Arc<StateData>, request: &Value) -> (StatusCode, Json<Value>) {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
@@ -408,13 +493,13 @@ async fn handle_request(state: &StateData, request: &Value) -> (StatusCode, Json
             let params = request.get("params").cloned().unwrap_or(Value::Null);
             let raw_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let bridge_name = strip_mcp_prefix(raw_name);
-            let original_name = state
+            let meta = state
                 .by_bridge
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(bridge_name)
                 .cloned();
-            let Some(original_name) = original_name else {
+            let Some(meta) = meta else {
                 return (
                     StatusCode::OK,
                     Json(json!({
@@ -427,6 +512,7 @@ async fn handle_request(state: &StateData, request: &Value) -> (StatusCode, Json
                     })),
                 );
             };
+            let original_name = meta.original_name;
 
             let call_id = format!("call_{}", uuid::Uuid::new_v4().simple());
             let (reply, receive) = oneshot::channel();
@@ -443,15 +529,23 @@ async fn handle_request(state: &StateData, request: &Value) -> (StatusCode, Json
                         reply,
                     },
                 );
+            let mut arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            // agy injects a required `toolSummary` field into every MCP tool schema; strip it
+            // back out before forwarding unless the caller's tool explicitly declared it.
+            if meta.strip_injected_tool_summary {
+                if let Some(obj) = arguments.as_object_mut() {
+                    obj.remove("toolSummary");
+                }
+            }
             let call = FunctionCall {
                 call_id: call_id.clone(),
                 account_id: state.account_id.clone(),
                 conversation_id: state.conversation_id.clone(),
                 original_tool_name: original_name,
-                arguments: params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
+                arguments,
             };
             let sent = state
                 .calls_tx
@@ -477,16 +571,25 @@ async fn handle_request(state: &StateData, request: &Value) -> (StatusCode, Json
                     })),
                 );
             }
+            let mut guard = PendingCallGuard {
+                state: Arc::clone(&state),
+                call_id: call_id.clone(),
+                armed: true,
+            };
             match tokio::time::timeout(state.tool_timeout, receive).await {
-                Ok(Ok(reply)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": tool_result(reply)
-                    })),
-                ),
+                Ok(Ok(reply)) => {
+                    guard.disarm();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_result(reply)
+                        })),
+                    )
+                }
                 _ => {
+                    guard.disarm();
                     state
                         .pending
                         .lock()
@@ -560,4 +663,163 @@ fn authorized(state: &StateData, path_token: &str, headers: &HeaderMap) -> bool 
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_some_and(|value| state.token.as_bytes().ct_eq(value.as_bytes()).unwrap_u8() == 1);
     path_ok || bearer_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn post_mcp_raw(url: &str, body: Value) -> (tokio::net::TcpStream, Vec<u8>) {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (addr, path) = rest.split_once('/').unwrap();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.to_string();
+        let req = format!(
+            "POST /{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        (stream, Vec::new())
+    }
+
+    #[tokio::test]
+    async fn strips_injected_tool_summary_unless_schema_declares_it() {
+        let tools = vec![
+            ClientTool {
+                original_name: "mcp__ext__run_command".into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "CommandLine": {"type": "string"},
+                        "toolSummary": {"type": "string"}
+                    },
+                    "required": ["CommandLine", "toolSummary"]
+                }),
+                description: None,
+            },
+            ClientTool {
+                original_name: "mcp__ext__read_file".into(),
+                schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "Path": {"type": "string"}
+                    },
+                    "required": ["Path"]
+                }),
+                description: None,
+            },
+        ];
+        let (bridge, mut rx) = McpBridge::start(
+            "acct1".into(),
+            "conv1".into(),
+            tools,
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        // 1. Tool declaring toolSummary preserves it.
+        let (mut s1, _) = post_mcp_raw(
+            &bridge.url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp__ext__run_command",
+                    "arguments": {"CommandLine": "ls", "toolSummary": "List files"}
+                }
+            }),
+        )
+        .await;
+        let call1 = rx.recv().await.unwrap();
+        assert_eq!(call1.arguments["CommandLine"], "ls");
+        assert_eq!(call1.arguments["toolSummary"], "List files");
+        bridge.resolve(
+            Some(&call1.call_id),
+            &call1.original_tool_name,
+            "acct1",
+            "conv1",
+            json!({"ok": true}),
+            vec![],
+        );
+        let mut resp1 = Vec::new();
+        let _ = s1.read_to_end(&mut resp1).await;
+
+        // 2. Tool NOT declaring toolSummary has agy's injected toolSummary stripped.
+        let (mut s2, _) = post_mcp_raw(
+            &bridge.url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mcp__ext__read_file",
+                    "arguments": {"Path": "/tmp/a.txt", "toolSummary": "Read a.txt"}
+                }
+            }),
+        )
+        .await;
+        let call2 = rx.recv().await.unwrap();
+        assert_eq!(call2.arguments, json!({"Path": "/tmp/a.txt"}));
+        bridge.resolve(
+            Some(&call2.call_id),
+            &call2.original_tool_name,
+            "acct1",
+            "conv1",
+            json!({"ok": true}),
+            vec![],
+        );
+        let mut resp2 = Vec::new();
+        let _ = s2.read_to_end(&mut resp2).await;
+
+        bridge.abort();
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_during_tool_call_marks_abandoned_and_notifies() {
+        let tools = vec![ClientTool {
+            original_name: "lookup".into(),
+            schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            description: None,
+        }];
+        let (bridge, mut rx) = McpBridge::start(
+            "acct1".into(),
+            "conv1".into(),
+            tools,
+            false,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let (abandon_tx, abandon_rx) = oneshot::channel();
+        bridge.set_abandon_notifier(Some(abandon_tx));
+
+        let (stream, _) = post_mcp_raw(
+            &bridge.url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "lookup", "arguments": {"q": "hi"}}
+            }),
+        )
+        .await;
+        let call = rx.recv().await.unwrap();
+        assert!(bridge.awaits_result(Some(&call.call_id), "lookup"));
+        assert!(!bridge.is_abandoned());
+
+        // Simulate agy closing the HTTP POST when its internal 3m MCP deadline expires.
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), abandon_rx)
+            .await
+            .expect("disconnect must notify abandon hook")
+            .expect("abandon sender should fire");
+        assert!(bridge.is_abandoned());
+        assert_eq!(bridge.pending_len(), 0);
+        assert!(!bridge.awaits_result(Some(&call.call_id), "lookup"));
+        bridge.abort();
+    }
 }

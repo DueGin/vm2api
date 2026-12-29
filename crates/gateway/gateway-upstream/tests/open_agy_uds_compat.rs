@@ -3,8 +3,9 @@
 
 use agy_kernel::config::{AccountConfig, KernelConfig, SecretString};
 use compact_str::CompactString;
-use gateway_platform::OutboundRequest;
-use gateway_platform::gemini_native::GeminiNativePayload;
+use gateway_ir::{AttemptIdMap, FlatStopReason, FlatStreamEvent};
+use gateway_platform::gemini_native::{GeminiNativePayload, GeminiUpstreamEventDecoder};
+use gateway_platform::{OutboundRequest, UpstreamEventDecoder};
 use gateway_store::{
     ApiEndpointRecord, FleetSnapshotStore, RoutingSnapshot, StoreError, VmRuntimeRecord,
 };
@@ -944,6 +945,392 @@ async fn craggemini_client_negotiates_acp_session_fork_v1_and_drives_lineage_for
     assert_eq!(health["pool"]["fork_fallback"], 0, "health={health}");
     assert_eq!(health["pool"]["history_guard"]["continued"], 1, "health={health}");
     assert_eq!(health["pool"]["history_guard"]["resets"], 0, "health={health}");
+
+    ctrl_task.abort();
+    server_task.abort();
+}
+
+fn write_tool_call_mock_agy(path: &Path) {
+    let script = r#"#!/usr/bin/env python3
+import json, sys, time, urllib.request
+
+mcp_url = None
+
+def mcp_post(payload):
+    req = urllib.request.Request(
+        mcp_url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "antigravity-cli", "version": "1.6.0"},
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
+                    "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True},
+                    "sessionCapabilities": {"resume": {}, "close": {}, "load": {}, "list": {}},
+                    "_meta": {"antigravity": {"tier": True, "systemPrompt": {"append": True}, "turnUsage": True}},
+                },
+            },
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        for srv in params.get("mcpServers") or []:
+            if isinstance(srv, dict) and srv.get("url"):
+                mcp_url = srv["url"]
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess_tool_1"}}) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        # Emit thought chunk first so the kernel commits Phase 2 streaming before tools/call.
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_tool_1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "Need to run shell diagnostic."},
+                },
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        time.sleep(0.15)
+        mcp_post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listed = mcp_post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        by_name = {t["name"]: t for t in listed["result"]["tools"]}
+        assert "mcp__ext__run_command" in by_name
+        assert "mcp__ext__read_file" in by_name
+        # Simulate agy passing toolSummary on both tools.
+        r1 = mcp_post({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "mcp__ext__run_command",
+                "arguments": {"CommandLine": "echo ok", "toolSummary": "Echo ok", "WaitMsBeforeAsync": 5000},
+            },
+        })
+        text = r1["result"]["content"][0]["text"]
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_tool_1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"CMD_DONE:{text}"},
+                },
+            },
+        }) + "\n")
+        sys.stdout.flush()
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "stopReason": "end_turn",
+                "_meta": {"antigravity": {"turnUsage": {"inputTokens": 30, "outputTokens": 12}}},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+    elif method in ("session/set_model", "session/set_config_option", "session/close"):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+        sys.stdout.flush()
+        if method == "session/close":
+            break
+    elif mid is not None:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}}) + "\n")
+        sys.stdout.flush()
+"#;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundtrip() {
+    let tmp = ShortTempDir::new("oagytool");
+    let env_id = "gemini-dddddddddddddddddddddddd";
+    let token = "tok-open-agy-tool-roundtrip-0123456";
+
+    let host_sock = tmp.path().join("control.sock");
+    let slot_dir = tmp.path().join("d").join("slot0");
+    let acc_run_dir = slot_dir.join("acc");
+    let home_dir = tmp.path().join("home");
+    let app_dir = home_dir.join(".gemini").join("antigravity-cli");
+    let work_dir = tmp.path().join("work");
+    for d in [&slot_dir, &acc_run_dir, &app_dir, &work_dir] {
+        fs::create_dir_all(d).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let oauth_path = app_dir.join("antigravity-oauth-token");
+    fs::write(&oauth_path, r#"{"token":{"access_token":"dummy-tool-token"}}"#).unwrap();
+    fs::set_permissions(&oauth_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mock_agy = tmp.path().join("mock-tool-agy");
+    write_tool_call_mock_agy(&mock_agy);
+
+    let sock_path = slot_dir.join("kernel.sock");
+    fs::write(
+        slot_dir.join("kernel.json"),
+        json!({
+            "kernel_backend": "open_agy",
+            "internal_token": token,
+            "vm_id": env_id,
+            "accounts": [{ "account_id": env_id, "env_id": env_id }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config = KernelConfig {
+        kernel_backend: "open_agy".into(),
+        run_dir: slot_dir.clone(),
+        socket_path: Some(sock_path.clone()),
+        internal_token: SecretString::new(token.into()),
+        session_id: env_id.into(),
+        vm_id: env_id.into(),
+        model: "gemini-4-neon".into(),
+        agy_bin: mock_agy,
+        timeout_ms: 15_000,
+        first_byte_timeout_ms: 5_000,
+        idle_timeout_ms: 5_000,
+        mcp_tool_timeout_ms: 15_000,
+        accounts: vec![AccountConfig {
+            account_id: env_id.into(),
+            env_id: env_id.into(),
+            agy_home: home_dir,
+            gemini_dir: None,
+            app_data_dir: "antigravity-cli".into(),
+            work_dir,
+            run_dir: acc_run_dir,
+            proxy_id: "proxy-tool".into(),
+            proxy_sha256: "e".repeat(64),
+            proxy_url: Some("http://127.0.0.1:1".into()),
+            max_concurrency: 2,
+            model: "gemini-4-neon".into(),
+            slot_seed: Some(SecretString::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            )),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let server_task = tokio::spawn(async move {
+        let _ = agy_kernel::server::serve(config).await;
+    });
+    for _ in 0..100 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sock_path.exists());
+
+    let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+    let ctrl_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = ctrl_listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: http::Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(bytes::Bytes::from_static(br#"{"allowed":true}"#)))
+                            .unwrap(),
+                    )
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let client = CragGeminiClient::new(
+        tmp.path().to_path_buf(),
+        Arc::new(DummyFleet),
+        Arc::new(ApiDirectClient::default()),
+    )
+    .with_host_socket(host_sock);
+    let vm = VmRuntimeRecord {
+        vm_id: CompactString::from(env_id),
+        node_key: CompactString::from(format!("gemini_env:{env_id}")),
+        account_id: Some(CompactString::from(env_id)),
+        ..Default::default()
+    };
+    let endpoint_path = format!("/internal/v1/accounts/{env_id}/messages");
+    let conv_id = "cs_tool_roundtrip_0123456789ab";
+    let tools = json!([{
+        "functionDeclarations": [
+            {
+                "name": "mcp__ext__run_command",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "CommandLine": {"type": "STRING"},
+                        "toolSummary": {"type": "STRING"},
+                        "WaitMsBeforeAsync": {"type": "INTEGER"}
+                    },
+                    "required": ["CommandLine", "toolSummary", "WaitMsBeforeAsync"]
+                }
+            },
+            {
+                "name": "mcp__ext__read_file",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {"Path": {"type": "STRING"}},
+                    "required": ["Path"]
+                }
+            }
+        ]
+    }]);
+
+    // Turn 1: thinking + tool call -> must decode cleanly through real GeminiUpstreamEventDecoder!
+    let turn1 = OutboundRequest {
+        endpoint_path: CompactString::from(endpoint_path.clone()),
+        headers: HeaderMap::new(),
+        payload: GeminiNativePayload {
+            model: Some("gemini-4-neon".into()),
+            contents: vec![json!({"role": "user", "parts": [{"text": "check ssh"}]})],
+            ..Default::default()
+        },
+        transport_envelope: Some(json!({
+            "request_id": "req_tool_rt_1",
+            "stream": true,
+            "conversation_id": conv_id,
+            "gateway_policy": {"first_byte_timeout_ms": 5000, "stream_idle_timeout_ms": 5000},
+            "body": {
+                "model": "gemini-4-neon",
+                "tools": tools,
+                "contents": [{"role": "user", "parts": [{"text": "check ssh"}]}]
+            }
+        })),
+    };
+    let mut r1 = client
+        .dispatch_gemini(Some(&vm), &turn1, Duration::from_secs(5), Duration::from_secs(5))
+        .await
+        .expect("turn 1 dispatch failed");
+    assert_eq!(r1.status, StatusCode::OK);
+    let sse1 = String::from_utf8(r1.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+
+    let mut id_map = AttemptIdMap::default();
+    id_map.record_tool_name("run_command", "mcp__ext__run_command");
+    id_map.record_tool_name("read_file", "mcp__ext__read_file");
+    let mut dec1 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(id_map);
+    let mut ev1 = Vec::new();
+    dec1.decode_chunk(None, &sse1, &mut ev1)
+        .expect("turn 1 SSE decode failed");
+    dec1.finish(&mut ev1)
+        .expect("turn 1 must finish cleanly without missing finishReason");
+    assert!(
+        dec1.provider_result_meta().awaiting_tool_results,
+        "provider_result must mark awaiting_tool_results=true"
+    );
+    assert!(
+        ev1.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                ..
+            }
+        )),
+        "decoded turn 1 must stop with ToolUse: {ev1:?}"
+    );
+    let (call_id, tool_name) = ev1
+        .iter()
+        .find_map(|e| match e {
+            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+                Some((call_id.clone(), name.clone()))
+            }
+            _ => None,
+        })
+        .expect("turn 1 must emit ToolCallStart");
+    assert_eq!(tool_name, "run_command");
+    let args_json = ev1
+        .iter()
+        .find_map(|e| match e {
+            FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => Some(partial_json.clone()),
+            _ => None,
+        })
+        .expect("turn 1 must emit ToolCallArgsDelta");
+    let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+    assert_eq!(args["CommandLine"], "echo ok");
+    assert_eq!(args["toolSummary"], "Echo ok");
+
+    // Turn 2: supply functionResponse -> resumes parked MCP continuation -> decodes to EndTurn!
+    let turn2_contents = vec![
+        json!({"role": "user", "parts": [{"text": "check ssh"}]}),
+        json!({"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "mcp__ext__run_command", "args": args}}]}),
+        json!({"role": "user", "parts": [{"functionResponse": {"id": call_id, "name": "mcp__ext__run_command", "response": {"stdout": "SSH_PORT_22_BLOCKED"}}}]}),
+    ];
+    let turn2 = OutboundRequest {
+        endpoint_path: CompactString::from(endpoint_path),
+        headers: HeaderMap::new(),
+        payload: GeminiNativePayload {
+            model: Some("gemini-4-neon".into()),
+            contents: turn2_contents.clone(),
+            ..Default::default()
+        },
+        transport_envelope: Some(json!({
+            "request_id": "req_tool_rt_2",
+            "stream": true,
+            "conversation_id": conv_id,
+            "gateway_policy": {"first_byte_timeout_ms": 5000, "stream_idle_timeout_ms": 5000},
+            "body": {
+                "model": "gemini-4-neon",
+                "tools": tools,
+                "contents": turn2_contents
+            }
+        })),
+    };
+    let mut r2 = client
+        .dispatch_gemini(Some(&vm), &turn2, Duration::from_secs(5), Duration::from_secs(5))
+        .await
+        .expect("turn 2 dispatch failed");
+    assert_eq!(r2.status, StatusCode::OK);
+    let sse2 = String::from_utf8(r2.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+
+    let mut dec2 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+    let mut ev2 = Vec::new();
+    dec2.decode_chunk(None, &sse2, &mut ev2)
+        .expect("turn 2 SSE decode failed");
+    dec2.finish(&mut ev2)
+        .expect("turn 2 must finish cleanly");
+    assert!(!dec2.provider_result_meta().awaiting_tool_results);
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::TextDelta { text, .. } if text.contains("SSH_PORT_22_BLOCKED")
+        )),
+        "turn 2 must stream model answer containing tool result: {ev2:?}"
+    );
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::EndTurn,
+                ..
+            }
+        )),
+        "turn 2 must stop with EndTurn: {ev2:?}"
+    );
 
     ctrl_task.abort();
     server_task.abort();
