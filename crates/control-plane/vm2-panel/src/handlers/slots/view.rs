@@ -1298,6 +1298,20 @@ pub fn public_physical_features(vm: &Value) -> Value {
         Some(x @ Value::Object(_)) => x.clone(),
         _ => mp_hw.clone(),
     };
+    let runtime_type_str = or(&[vm.get("runtime_type")])
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| super::summary::runtime_kind(vm).to_owned());
+    // Docker slots (including Open AGY Gemini slots without `machine_profile`) mount the
+    // workstation persona stored under `fingerprint.linux_persona` into `/sys/devices/virtual/dmi`,
+    // `/proc/cpuinfo`, `/proc/meminfo`, and `/etc/os-release`; prefer it ahead of KVM-only
+    // `machine.*` fallbacks while preserving `hw`/`mp_hw` for slots that already collect them.
+    let lp = if runtime_type_str != "kvm" {
+        obj(fp.get("linux_persona"))
+    } else {
+        json!({})
+    };
     let machine = obj(vm.get("machine"));
     let runtime = obj(vm.get("runtime"));
     let spec_mib = if truthy(machine.get("memory")) {
@@ -1308,14 +1322,16 @@ pub fn public_physical_features(vm: &Value) -> Value {
     let dmi = {
         let nested = obj(hw.get("dmi"));
         let smb = obj(or(&[mp_hw.get("dmi"), machine.get("smbios")]));
-        let pick = |k: &str, flat: &str| first_text(&[nested.get(k), hw.get(flat), smb.get(k)]);
+        let pick = |k: &str, flat: &str, lp_key: &str| {
+            first_text(&[nested.get(k), hw.get(flat), lp.get(lp_key), smb.get(k)])
+        };
         let out = json!({
-            "manufacturer": pick("manufacturer", "dmi_manufacturer"),
-            "product": pick("product", "dmi_product"),
-            "version": pick("version", "dmi_version"),
-            "family": pick("family", "dmi_family"),
-            "serial": pick("serial", "dmi_serial"),
-            "uuid": pick("uuid", "dmi_uuid"),
+            "manufacturer": pick("manufacturer", "dmi_manufacturer", "manufacturer"),
+            "product": pick("product", "dmi_product", "model_id"),
+            "version": pick("version", "dmi_version", "model_name"),
+            "family": pick("family", "dmi_family", "family"),
+            "serial": pick("serial", "dmi_serial", "serial"),
+            "uuid": pick("uuid", "dmi_uuid", "hardware_uuid"),
         });
         if out
             .as_object()
@@ -1329,10 +1345,16 @@ pub fn public_physical_features(vm: &Value) -> Value {
     let mem = {
         let a = present_int(hw.get("memory_bytes"));
         let b = present_int(mp_hw.get("memory_bytes"));
+        let lp_ram_gb = lp
+            .get("ram_gb")
+            .and_then(Value::as_f64)
+            .filter(|gb| gb.is_finite() && *gb > 0.0);
         if !a.is_null() {
             a
         } else if !b.is_null() {
             b
+        } else if let Some(gb) = lp_ram_gb {
+            num(gb * 1024.0 * 1024.0 * 1024.0)
         } else if spec_mib > 0.0 {
             num(spec_mib * 1024.0 * 1024.0)
         } else {
@@ -1349,13 +1371,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
             runtime.get("identity_collected_at"),
         ]),
     )
-    .set(
-        "runtime_type",
-        or(&[vm.get("runtime_type")])
-            .filter(|v| truthy(Some(v)))
-            .cloned()
-            .unwrap_or_else(|| json!(super::summary::runtime_kind(vm))),
-    )
+    .set("runtime_type", json!(runtime_type_str))
     .set(
         "hostname",
         first_text(&[
@@ -1363,12 +1379,20 @@ pub fn public_physical_features(vm: &Value) -> Value {
             fp.get("hostname"),
             mp.get("display_hostname"),
             mp.get("hostname"),
+            lp.get("computer_hostname"),
         ]),
     )
-    .set("os_id", first_text(&[fp.get("os_id"), mp.get("os_id")]))
+    .set(
+        "os_id",
+        first_text(&[fp.get("os_id"), mp.get("os_id"), lp.get("os_id")]),
+    )
     .set(
         "os_pretty",
-        first_text(&[fp.get("os_pretty"), mp.get("os_pretty")]),
+        first_text(&[
+            fp.get("os_pretty"),
+            mp.get("os_pretty"),
+            lp.get("os_pretty"),
+        ]),
     )
     .set(
         "kernel_release",
@@ -1376,6 +1400,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
             fp.get("guest_kernel_release"),
             fp.get("kernel_release"),
             mp.get("kernel_release"),
+            lp.get("kernel_release"),
         ]),
     )
     .set(
@@ -1385,6 +1410,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
             fp.get("arch"),
             mp.get("stainless_arch"),
             mp.get("arch"),
+            lp.get("arch"),
         ]),
     )
     .set(
@@ -1395,6 +1421,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
             hw.get("machine_id"),
             mp.get("device_id"),
             mp.get("machine_id"),
+            lp.get("guest_machine_id"),
         ])
         .is_null(),
     )
@@ -1411,6 +1438,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
         first_text(&[
             hw.get("cpu_model"),
             mp_hw.get("cpu_model"),
+            lp.get("cpu_model"),
             machine.get("cpu_model"),
         ]),
     )
@@ -1419,6 +1447,7 @@ pub fn public_physical_features(vm: &Value) -> Value {
         first_int(&[
             hw.get("cpu_cores"),
             mp_hw.get("cpu_cores"),
+            lp.get("cpu_cores"),
             machine.get("vcpus"),
         ]),
     )
@@ -1428,12 +1457,18 @@ pub fn public_physical_features(vm: &Value) -> Value {
         first_text(&[
             hw.get("root_disk"),
             mp_hw.get("root_disk"),
+            lp.get("root_disk"),
             machine.get("disk_serial"),
         ]),
     )
     .set(
         "mac",
-        first_text(&[hw.get("mac"), mp_hw.get("mac"), machine.get("mac")]),
+        first_text(&[
+            hw.get("mac"),
+            mp_hw.get("mac"),
+            lp.get("mac"),
+            machine.get("mac"),
+        ]),
     )
     .set("dmi", dmi)
     .set(
@@ -3853,5 +3888,78 @@ mod codex_computer_profile_tests {
         );
         assert!(i.proxy_index.get().is_some());
         assert_eq!(out["proxy"]["host"], "2.2.2.2");
+    }
+
+    #[test]
+    fn public_physical_features_prefers_linux_persona_for_docker_slots_without_breaking_kvm_or_hw() {
+        let docker_gemini = json!({
+            "id": "vm-01",
+            "platform": "google",
+            "runtime": { "type": "docker" },
+            "machine": {
+                "vcpus": 2,
+                "memory": "2g",
+                "disk_serial": "KIN00001",
+                "mac": "a4:bb:6d:11:22:33",
+                "smbios": {
+                    "manufacturer": "HP",
+                    "product": "HP EliteDesk 800 G6",
+                    "uuid": "00000000-0000-4000-8000-000000000001"
+                }
+            },
+            "fingerprint": {
+                "hostname": "precision-3660-73010f",
+                "linux_persona": {
+                    "computer_hostname": "precision-3660-73010f",
+                    "os_id": "ubuntu",
+                    "os_pretty": "Ubuntu 22.04.5 LTS",
+                    "kernel_release": "6.8.0-52-generic",
+                    "arch": "x64",
+                    "manufacturer": "Dell Inc.",
+                    "model_id": "Precision 3660",
+                    "model_name": "Precision 3660 Workstation",
+                    "family": "Precision",
+                    "serial": "ABC123456789",
+                    "hardware_uuid": "7f787ddc-1111-4222-8333-444455556666",
+                    "cpu_model": "13th Gen Intel(R) Core(TM) i7-13700K",
+                    "cpu_cores": 24,
+                    "ram_gb": 64,
+                    "root_disk": "Samsung SSD 980 PRO 1TB",
+                    "mac": "02:11:22:33:44:55"
+                }
+            }
+        });
+        let pf = public_physical_features(&docker_gemini);
+        assert_eq!(pf["dmi"]["manufacturer"], "Dell Inc.");
+        assert_eq!(pf["dmi"]["product"], "Precision 3660");
+        assert_eq!(pf["dmi"]["version"], "Precision 3660 Workstation");
+        assert_eq!(pf["dmi"]["uuid"], "7f787ddc-1111-4222-8333-444455556666");
+        assert_eq!(pf["cpu_model"], "13th Gen Intel(R) Core(TM) i7-13700K");
+        assert_eq!(pf["cpu_cores"], 24);
+        assert_eq!(pf["memory_bytes"], 64_u64 * 1024 * 1024 * 1024);
+        assert_eq!(pf["root_disk"], "Samsung SSD 980 PRO 1TB");
+        assert_eq!(pf["mac"], "02:11:22:33:44:55");
+        assert_eq!(pf["os_pretty"], "Ubuntu 22.04.5 LTS");
+
+        // KVM slots must keep reading machine.smbios / machine.* instead of linux_persona.
+        let mut kvm_slot = docker_gemini.clone();
+        kvm_slot["runtime"] = json!({ "type": "kvm" });
+        let pf_kvm = public_physical_features(&kvm_slot);
+        assert_eq!(pf_kvm["dmi"]["manufacturer"], "HP");
+        assert_eq!(pf_kvm["dmi"]["product"], "HP EliteDesk 800 G6");
+        assert_eq!(pf_kvm["cpu_cores"], 2);
+        assert_eq!(pf_kvm["mac"], "a4:bb:6d:11:22:33");
+
+        // Existing hw/mp_hw (e.g. Claude/Codex with machine_profile) must still win over linux_persona.
+        let mut claude_slot = docker_gemini;
+        claude_slot["fingerprint"]["hardware"] = json!({
+            "cpu_model": "Collected CPU",
+            "cpu_cores": 16,
+            "dmi": { "manufacturer": "Collected Mfg", "product": "Collected Model" }
+        });
+        let pf_claude = public_physical_features(&claude_slot);
+        assert_eq!(pf_claude["cpu_model"], "Collected CPU");
+        assert_eq!(pf_claude["cpu_cores"], 16);
+        assert_eq!(pf_claude["dmi"]["manufacturer"], "Collected Mfg");
     }
 }

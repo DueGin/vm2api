@@ -15,11 +15,15 @@ use std::collections::HashMap;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const CONVERSATIONS: &str = "conversations";
 const BRAIN: &str = "brain";
 const ANNOTATIONS: &str = "annotations";
+const LOG_DIR: &str = "log";
+const CLI_LOG_MAX_FILES: usize = 20;
+const CLI_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const CLI_LOG_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
 /// `.pb` is the pre-SQLite transcript format.
 const TRANSCRIPT_SUFFIXES: &[&str] = &[".db-wal", ".db-shm", ".db-journal", ".db", ".pb"];
 
@@ -82,6 +86,65 @@ pub fn remove(app_dir: &Path, session_id: &str) -> bool {
         ok &= meta.is_dir() && fs::remove_dir_all(path).is_ok();
     }
     ok
+}
+
+/// Prunes rotated `log/cli-*.log` files left by `agy` CLI invocations.
+///
+/// Only touches regular, non-symlink, euid-owned files matching `cli-*.log` inside a validated
+/// private `<app_dir>/log` directory. Never touches `cli.log` or other files, and is accounted
+/// separately from session disk budgets.
+pub fn prune_cli_logs(app_dir: &Path) -> usize {
+    prune_cli_logs_with_limits(
+        app_dir,
+        CLI_LOG_MAX_FILES,
+        CLI_LOG_MAX_BYTES,
+        CLI_LOG_MAX_AGE,
+    )
+}
+
+fn prune_cli_logs_with_limits(
+    app_dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+    max_age: Duration,
+) -> usize {
+    if validate_private_dir(app_dir).is_err() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let mut logs: Vec<(SystemTime, u64, PathBuf)> = entries(app_dir, LOG_DIR)
+        .into_iter()
+        .filter(|(name, meta, _)| meta.is_file() && is_cli_log_file(name))
+        .map(|(_, meta, path)| (modified(&meta), meta.len(), path))
+        .collect();
+    if logs.is_empty() {
+        return 0;
+    }
+    // Newest first so the newest files within age/count/byte budgets survive.
+    logs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut kept_files = 0usize;
+    let mut kept_bytes = 0u64;
+    let mut deleted = 0usize;
+    for (mtime, len, path) in logs {
+        let too_old = now.duration_since(mtime).is_ok_and(|age| age > max_age);
+        let over_count = kept_files >= max_files;
+        let over_bytes = kept_bytes.saturating_add(len) > max_bytes;
+        if too_old || over_count || over_bytes {
+            if fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        } else {
+            kept_files += 1;
+            kept_bytes = kept_bytes.saturating_add(len);
+        }
+    }
+    deleted
+}
+
+fn is_cli_log_file(name: &str) -> bool {
+    name.strip_prefix("cli-")
+        .and_then(|rest| rest.strip_suffix(".log"))
+        .is_some_and(|stem| !stem.is_empty())
 }
 
 /// `dir/name` if both are ours and neither is a symlink.
@@ -221,6 +284,40 @@ mod tests {
         assert!(scan(&app).is_empty());
         remove(&app, id);
         assert!(app.join("moved").join(format!("{id}.db")).exists());
+        fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn prunes_only_rotated_cli_logs_respecting_count_bytes_and_symlinks() {
+        let app = std::env::temp_dir().join(format!("agy-logs-{}", uuid::Uuid::new_v4().simple()));
+        let log_dir = app.join(LOG_DIR);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&log_dir)
+            .unwrap();
+        let outside = app.join("outside.log");
+        fs::write(&outside, b"keep").unwrap();
+        fs::write(log_dir.join("cli.log"), b"active-log").unwrap();
+        symlink(&outside, log_dir.join("cli-symlink.log")).unwrap();
+
+        let base = SystemTime::now() - Duration::from_secs(120);
+        for i in 0..5u64 {
+            let path = log_dir.join(format!("cli-20261230_00000{i}.log"));
+            fs::write(&path, vec![b'x'; 10]).unwrap();
+            let ts = base + Duration::from_secs(i * 10);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let _ = file.set_modified(ts);
+        }
+
+        // Keep at most 2 newest files (<= 25 bytes) and never touch cli.log or symlink target.
+        let deleted = prune_cli_logs_with_limits(&app, 2, 25, Duration::from_secs(3600));
+        assert_eq!(deleted, 3);
+        assert!(log_dir.join("cli.log").exists());
+        assert!(outside.exists());
+        assert!(log_dir.join("cli-20261230_000004.log").exists());
+        assert!(log_dir.join("cli-20261230_000003.log").exists());
+        assert!(!log_dir.join("cli-20261230_000002.log").exists());
         fs::remove_dir_all(&app).unwrap();
     }
 }

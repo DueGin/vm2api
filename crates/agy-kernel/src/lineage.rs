@@ -183,6 +183,8 @@ pub struct LineageStats {
     pub tool_history_mismatch: AtomicU64,
     pub fork_ok: AtomicU64,
     pub fork_fallback: AtomicU64,
+    pub resume_ok: AtomicU64,
+    pub resume_fallback: AtomicU64,
     pub disk_bytes: AtomicU64,
     pub disk_sessions_deleted: AtomicU64,
 }

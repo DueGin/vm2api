@@ -509,7 +509,9 @@ impl CragGeminiClient {
         endpoint_path: &str,
         model: &str,
     ) -> Option<WorkerAcpCapabilities> {
-        if std::env::var("KIN_GEMINI_MOCK_HTTP_URL").is_ok_and(|v| !v.trim().is_empty()) {
+        if std::env::var("KIN_GEMINI_MOCK_HTTP_URL").is_ok_and(|v| !v.trim().is_empty())
+            || vm.is_some_and(|v| v.dataplane.eq_ignore_ascii_case("http_mock"))
+        {
             return None;
         }
         let internal_token = vm

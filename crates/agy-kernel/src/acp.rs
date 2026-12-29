@@ -25,7 +25,7 @@ const ACP_CANCEL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Built-in side-effect tools are denied outright; everything else, including the loopback
 /// `client-tools` server, still asks through `session/request_permission` in strict mode.
 /// Mirrors `OPEN_AGY_CLI_SETTINGS` in `scripts/gemini-host.py`.
-const STRICT_SETTINGS_JSON: &str = r#"{"toolPermission":"strict","useG1Credits":false,"verbosity":"high","permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)"]}}"#;
+const STRICT_SETTINGS_JSON: &str = include_str!("../strict_settings.json");
 
 #[derive(Debug, Clone)]
 pub struct AcpCapabilities {

@@ -3409,24 +3409,6 @@ pub(super) fn evaluate_gemini_tool_continuation(
                 .filter(|s| is_valid_gemini_conversation_id(s))
         });
 
-    let effective_binding: Option<GeminiToolContinuationEntry> =
-        attempt_continuation_binding.cloned().or_else(|| {
-            if has_trailing_tool_results {
-                reported_conv_id
-                    .and_then(|cid| store.resolve_by_conv_id(cid))
-                    .filter(|b| {
-                        b.account_id.as_str() == account_id
-                            && continuation_binding_matches_inbound(
-                                b,
-                                continuation_call_ids,
-                                trailing_tool_result_count,
-                            )
-                    })
-            } else {
-                None
-            }
-        });
-
     let cache_creation = usage.cache_creation_input_tokens.unwrap_or(
         usage.cache_creation_5m_tokens.unwrap_or(0) + usage.cache_creation_1h_tokens.unwrap_or(0),
     );
@@ -3441,6 +3423,35 @@ pub(super) fn evaluate_gemini_tool_continuation(
     let has_provider_model_version = provider_meta
         .and_then(|m| m.provider_model_version.as_deref())
         .is_some_and(|s| !s.trim().is_empty());
+
+    let effective_binding: Option<GeminiToolContinuationEntry> =
+        attempt_continuation_binding.cloned().or_else(|| {
+            if !has_trailing_tool_results {
+                return None;
+            }
+            let by_conv = reported_conv_id
+                .and_then(|cid| store.resolve_by_conv_id(cid))
+                .filter(|b| b.account_id.as_str() == account_id)?;
+            if continuation_binding_matches_inbound(
+                &by_conv,
+                continuation_call_ids,
+                trailing_tool_result_count,
+            ) {
+                return Some(by_conv);
+            }
+            // When the upstream kernel explicitly attests a zero-token `local_tool_drain` on the
+            // same account and conversation (e.g. long history with idless/mismatched client tool
+            // IDs where kernel matched the parked continuation by tool name), accept the stored
+            // same-account/same-conversation binding so the drain still folds into its parent.
+            if explicit_local_tool_drain
+                && awaiting_tool_results
+                && !observed_tool_calls.is_empty()
+                && total_used_tokens == 0
+            {
+                return Some(by_conv);
+            }
+            None
+        });
 
     // Exact SSOT parity with `src/lib/gemini/scheduler.mjs:6562-6575` (#2435 included).
     let is_local_tool_drain = effective_binding
@@ -4023,5 +4034,116 @@ mod prev_response_store_memory_tests {
         assert!(r4.branched);
         assert!(r4.verified);
         drop(r4.inflight_guard);
+    }
+
+    #[test]
+    fn explicit_local_tool_drain_relaxes_call_id_match_on_same_account_and_chains_parent() {
+        let store = GeminiToolContinuationStore::new();
+        let conv = "cs_0123456789abcdef01234567";
+        store.record(
+            "acct-1",
+            conv,
+            Some("sess-1"),
+            "req-root",
+            &[GeminiObservedToolCall {
+                call_id: "call_upstream_1".into(),
+                raw_call_id: Some("call_upstream_1".into()),
+                name: "read_file".into(),
+            }],
+            &[],
+        );
+
+        let drain_meta = GeminiProviderResultMeta {
+            conversation_id: Some(conv.into()),
+            provider_model_version: Some("gemini-4-neon".into()),
+            awaiting_tool_results: true,
+            local_tool_drain: true,
+            ..Default::default()
+        };
+        let zero_usage = FlatUsage::default();
+        let next_call = |id: &str, name: &str| {
+            vec![GeminiObservedToolCall {
+                call_id: id.into(),
+                raw_call_id: Some(id.into()),
+                name: name.into(),
+            }]
+        };
+
+        // 3 consecutive drains with mismatched inbound call_id (e.g. idless/rewritten history)
+        // must all fold into `req-root` and preserve `req-root` as parent for the next drain.
+        for (req_id, inbound_id, next_id) in [
+            ("req-d1", "call_client_rebuilt_1", "call_upstream_2"),
+            ("req-d2", "call_client_rebuilt_2", "call_upstream_3"),
+            ("req-d3", "call_client_rebuilt_3", "call_upstream_4"),
+        ] {
+            let action = finalize_gemini_tool_continuation(
+                &store,
+                TargetChannel::GeminiCrag,
+                false,
+                "acct-1",
+                req_id,
+                Some("sess-1"),
+                Some(conv),
+                None,
+                &[inbound_id.into()],
+                1,
+                true,
+                Some(&drain_meta),
+                &next_call(next_id, "read_file"),
+                &zero_usage,
+            );
+            assert_eq!(
+                action,
+                GeminiTurnLogAction::MergeIntoParent {
+                    parent_request_id: "req-root".into(),
+                    conversation_id: Some(conv.into()),
+                    tools: vec!["read_file".into()],
+                },
+                "drain {req_id} must fold into req-root"
+            );
+        }
+
+        // Cross-account must NEVER fold even with explicit_local_tool_drain + 0 tokens.
+        let wrong_acct = evaluate_gemini_tool_continuation(
+            &store,
+            TargetChannel::GeminiCrag,
+            false,
+            "acct-2",
+            "req-wrong-acct",
+            Some("sess-1"),
+            Some(conv),
+            None,
+            &["call_client_rebuilt_4".into()],
+            1,
+            true,
+            Some(&drain_meta),
+            &next_call("call_upstream_5", "read_file"),
+            &zero_usage,
+        );
+        assert_eq!(wrong_acct.action, GeminiTurnLogAction::Normal);
+
+        // Non-zero usage must NEVER fold even with explicit_local_tool_drain.
+        let billed_usage = FlatUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(10),
+            ..Default::default()
+        };
+        let billed = evaluate_gemini_tool_continuation(
+            &store,
+            TargetChannel::GeminiCrag,
+            false,
+            "acct-1",
+            "req-billed",
+            Some("sess-1"),
+            Some(conv),
+            None,
+            &["call_client_rebuilt_5".into()],
+            1,
+            true,
+            Some(&drain_meta),
+            &next_call("call_upstream_6", "read_file"),
+            &billed_usage,
+        );
+        assert_eq!(billed.action, GeminiTurnLogAction::Normal);
     }
 }

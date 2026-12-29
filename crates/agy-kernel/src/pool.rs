@@ -711,11 +711,15 @@ impl AccountPool {
         mut session: WarmSession,
         max_live: usize,
     ) {
-        if max_live == 0
+        let parked_len = self.parked.lock().await.len();
+        let warm_budget = max_live.saturating_sub(parked_len);
+        if warm_budget == 0
             || session.generation != self.generation()
             || !session.process.is_alive().await
         {
-            session.shutdown().await;
+            tokio::spawn(async move {
+                session.shutdown().await;
+            });
             return;
         }
         session.last_used = Instant::now();
@@ -725,7 +729,7 @@ impl AccountPool {
             if let Some(old) = map.remove(&scoped_conversation_id) {
                 evicted.push(old);
             }
-            while map.len() >= max_live {
+            while map.len() >= warm_budget {
                 let oldest_key = map
                     .iter()
                     .min_by_key(|(_, s)| s.last_used)
@@ -740,8 +744,12 @@ impl AccountPool {
             }
             map.insert(scoped_conversation_id, session);
         }
+        // Evicted sessions shut down asynchronously so response EOF never waits on `session/close`
+        // or process-group teardown (~200ms–3s).
         for old in evicted {
-            old.shutdown().await;
+            tokio::spawn(async move {
+                old.shutdown().await;
+            });
         }
     }
 
@@ -757,13 +765,13 @@ impl AccountPool {
         }
     }
 
-    pub async fn park_continuation(&self, cont: ParkedContinuation) {
-        let max_parked = (self.max_concurrency() * 2).clamp(2, 32);
-        let mut evicted = Vec::new();
-        {
+    pub async fn park_continuation(&self, cont: ParkedContinuation, max_live: usize) {
+        let max_parked = (self.max_concurrency() * 2).clamp(2, 16);
+        let mut evicted_parked = Vec::new();
+        let parked_len = {
             let mut map = self.parked.lock().await;
             if let Some(prev) = map.remove(&cont.scoped_conversation_id) {
-                evicted.push(prev);
+                evicted_parked.push(prev);
             }
             while map.len() >= max_parked {
                 let oldest_key = map
@@ -772,16 +780,44 @@ impl AccountPool {
                     .map(|(k, _)| k.clone());
                 if let Some(key) = oldest_key {
                     if let Some(old) = map.remove(&key) {
-                        evicted.push(old);
+                        evicted_parked.push(old);
                     }
                 } else {
                     break;
                 }
             }
             map.insert(cont.scoped_conversation_id.clone(), cont);
+            map.len()
+        };
+        // Share the live process budget across parked continuations and idle warm sessions by
+        // trimming oldest warm sessions in the background when parked slots grow.
+        let warm_budget = max_live.saturating_sub(parked_len);
+        let mut evicted_warm = Vec::new();
+        {
+            let mut warm = self.warm_sessions.lock().await;
+            while warm.len() > warm_budget {
+                let oldest_key = warm
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest_key {
+                    if let Some(old) = warm.remove(&key) {
+                        evicted_warm.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
         }
-        for old in evicted {
-            old.abort().await;
+        for old in evicted_parked {
+            tokio::spawn(async move {
+                old.abort().await;
+            });
+        }
+        for old in evicted_warm {
+            tokio::spawn(async move {
+                old.shutdown().await;
+            });
         }
     }
 
@@ -863,7 +899,7 @@ impl AccountPool {
         due
     }
 
-    /// Deletes expired and over-budget agy session files of this account.
+    /// Deletes expired and over-budget agy session files and rotated CLI logs of this account.
     pub async fn clean_session_files(&self) -> DiskReport {
         let app_dir = {
             let config = self.config.read();
@@ -871,9 +907,12 @@ impl AccountPool {
         };
         let lineages = Arc::clone(&self.lineages);
         let policy = self.lineage_policy.clone();
-        tokio::task::spawn_blocking(move || lineages.collect_garbage(&app_dir, &policy))
-            .await
-            .unwrap_or_default()
+        tokio::task::spawn_blocking(move || {
+            let _ = crate::session_disk::prune_cli_logs(&app_dir);
+            lineages.collect_garbage(&app_dir, &policy)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn idle_session_count(&self) -> usize {

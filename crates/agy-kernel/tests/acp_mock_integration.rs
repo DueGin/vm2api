@@ -2067,36 +2067,37 @@ async fn phase2_tool_call_after_visible_text_emits_finish_reason_and_resumes() {
     state.accounts.shutdown_all().await;
 }
 
+fn extract_call_id(sse: &str) -> String {
+    sse_data(sse)
+        .find_map(|v| {
+            v["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("call_id in functionCall SSE")
+}
+
+fn extract_usage_meta(sse: &str) -> Option<Value> {
+    sse_data(sse).find_map(|v| v.get("usageMetadata").cloned())
+}
+
+fn extract_provider_result(sse: &str) -> Value {
+    let block = sse
+        .split("\n\n")
+        .find(|b| b.contains("event: kin_provider_result"))
+        .expect("kin_provider_result block");
+    let data = block
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("data line");
+    serde_json::from_str(data).unwrap()
+}
+
 #[tokio::test]
 async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
     let fx = TestFixture::new(&["acct1"]);
     let state = ServerState::new(fx.config.clone());
     let app = server::router(state.clone());
-
-    let extract_call_id = |sse: &str| {
-        sse_data(sse)
-            .find_map(|v| {
-                v["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .expect("call_id in functionCall SSE")
-    };
-    let extract_usage_meta = |sse: &str| {
-        sse_data(sse)
-            .find_map(|v| v.get("usageMetadata").cloned())
-    };
-    let extract_provider_result = |sse: &str| -> Value {
-        let block = sse
-            .split("\n\n")
-            .find(|b| b.contains("event: kin_provider_result"))
-            .expect("kin_provider_result block");
-        let data = block
-            .lines()
-            .find_map(|l| l.strip_prefix("data: "))
-            .expect("data line");
-        serde_json::from_str(data).unwrap()
-    };
 
     // Turn 1 (Phase 1 tool_use): exact Step 1 tokens (in=1000, cache=200, out=80, think=30).
     let mut req1 = turn_request("req-delta-1", "conv-delta", "MODE:TOOL_USAGE_DELTA");
@@ -2237,6 +2238,133 @@ async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
     assert_eq!(sum("output_tokens"), 270);
     assert_eq!(sum("cache_read_input_tokens"), 2700);
     assert_eq!(sum("thinking_tokens"), 90);
+
+    state.accounts.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn post_tool_failure_notice_with_unchanged_cumulative_usage_fails_closed() {
+    let fx = TestFixture::new(&["acct1"]);
+    let state = ServerState::new(fx.config.clone());
+    let app = server::router(state.clone());
+
+    let mut req1 = turn_request("req-ptn-1", "conv-ptn", "MODE:POST_TOOL_NOTICE_ZERO_DELTA");
+    req1["body"]["tools"] = client_tools();
+    let (s1, sse1) = post_json(&app, ACCT1, req1, &[]).await;
+    assert_eq!(s1, StatusCode::OK, "{sse1}");
+    let pr1 = extract_provider_result(&sse1);
+    assert_eq!(pr1["awaiting_tool_results"], true);
+    assert_eq!(pr1["usage"]["input_tokens"], 1000);
+
+    let c1 = extract_call_id(&sse1);
+    let (s2, body2) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-ptn-2", "conv-ptn", &c1),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        s2,
+        StatusCode::BAD_GATEWAY,
+        "post-tool warning notice with 0 incremental usage must fail closed, not return 200 STOP: {body2}"
+    );
+    assert!(body2.contains("acp_turn_failed"), "{body2}");
+
+    state.accounts.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn final_turn_usage_cannot_regress_intermediate_usage_update() {
+    let fx = TestFixture::new(&["acct1"]);
+    let state = ServerState::new(fx.config.clone());
+    let app = server::router(state.clone());
+
+    let (status, sse) = post_json(
+        &app,
+        ACCT1,
+        turn_request("req-reg-1", "conv-reg", "MODE:FINAL_USAGE_REGRESSES"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sse}");
+    assert!(sse.contains("regressed-usage-answer"), "{sse}");
+    let pr = extract_provider_result(&sse);
+    assert_eq!(pr["usage_complete"], true);
+    assert_eq!(
+        pr["usage"],
+        json!({"input_tokens": 500, "output_tokens": 80, "cache_read_input_tokens": 200, "thinking_tokens": 10})
+    );
+
+    state.accounts.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn phase2_local_tool_drain_and_unobserved_usage_guard() {
+    let fx = TestFixture::new(&["acct1"]);
+    let state = ServerState::new(fx.config.clone());
+    let app = server::router(state.clone());
+
+    // 1. Phase 2 drain: thought chunk arrives before queued tool call #2 with zero usage delta
+    // after usage was already observed on step 1 -> must mark `local_tool_drain: true`.
+    let mut req1 = turn_request("req-p2-1", "conv-p2", "MODE:PHASE2_TOOL_DRAIN");
+    req1["body"]["tools"] = client_tools();
+    let (s1, sse1) = post_json(&app, ACCT1, req1, &[]).await;
+    assert_eq!(s1, StatusCode::OK, "{sse1}");
+    let c1 = extract_call_id(&sse1);
+
+    let (s2, sse2) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-p2-2", "conv-p2", &c1),
+        &[],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{sse2}");
+    assert!(sse2.contains("phase2-drain-thought"), "{sse2}");
+    let pr2 = extract_provider_result(&sse2);
+    assert_eq!(pr2["awaiting_tool_results"], true);
+    assert_eq!(
+        pr2["local_tool_drain"], true,
+        "Phase 2 resumed tool call with zero delta after observed usage must set local_tool_drain=true: {pr2}"
+    );
+    assert_eq!(pr2["usage_complete"], false);
+
+    let c2 = extract_call_id(&sse2);
+    let (s3, sse3) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-p2-3", "conv-p2", &c2),
+        &[],
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{sse3}");
+    assert!(sse3.contains("PHASE2_DRAIN_DONE"), "{sse3}");
+    let pr3 = extract_provider_result(&sse3);
+    assert_eq!(pr3["usage"]["input_tokens"], 300);
+    assert_eq!(pr3["usage"]["output_tokens"], 40);
+
+    // 2. Unobserved usage guard: if agy never emitted any `turnUsage` on this turn, never claim
+    // `local_tool_drain: true` on resumed tool calls.
+    let mut no_u1 = turn_request("req-nou-1", "conv-nou", "MODE:UNOBSERVED_USAGE_TOOL_CHAIN");
+    no_u1["body"]["tools"] = client_tools();
+    let (sn1, ssen1) = post_json(&app, ACCT1, no_u1, &[]).await;
+    assert_eq!(sn1, StatusCode::OK, "{ssen1}");
+    let cn1 = extract_call_id(&ssen1);
+    let (sn2, ssen2) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-nou-2", "conv-nou", &cn1),
+        &[],
+    )
+    .await;
+    assert_eq!(sn2, StatusCode::OK, "{ssen2}");
+    let prn2 = extract_provider_result(&ssen2);
+    assert_eq!(prn2["awaiting_tool_results"], true);
+    assert!(
+        prn2.get("local_tool_drain").is_none(),
+        "must not mark local_tool_drain=true when no turnUsage has ever been seen: {prn2}"
+    );
 
     state.accounts.shutdown_all().await;
 }

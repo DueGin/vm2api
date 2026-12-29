@@ -166,15 +166,19 @@ impl DockerGuest {
         let home = vm2_slot::kind::slot_home(&js, &Default::default(), &self.env);
         let mut env = vm2_slot::spec::open_agy_guest_env(&home);
         env.push(format!("HOME={home}"));
-        // `timeout` ends the process inside the container too.
+        // `timeout` ends the process inside the container too. Give `-k 3` and a +5s outer limit
+        // so the outer exec timeout never races with `-k`, and pass `--log-file /dev/null` BEFORE
+        // the subcommand so periodic `agy usage`/`models` probes do not spam `log/cli-*.log`.
         let secs = timeout.as_secs().max(1).to_string();
-        let mut argv: Vec<String> = ["timeout", "-k", "1", &secs]
+        let mut argv: Vec<String> = ["timeout", "-k", "3", &secs]
             .map(str::to_owned)
             .into_iter()
             .collect();
         argv.push(vm2_slot::spec::OPEN_AGY_GUEST_CLI.into());
+        argv.push("--log-file".into());
+        argv.push("/dev/null".into());
         argv.extend(args.iter().map(|a| (*a).to_owned()));
-        let limit = timeout + Duration::from_secs(1);
+        let limit = timeout + Duration::from_secs(5);
         let run = SlotRun {
             argv,
             opts: SlotExecOpts {
@@ -2096,11 +2100,9 @@ impl DockerGemini {
         }
         let health = self.guest.health(&vm).await;
         let up = vm2_hostports::kernel::runtime_ready(&health, false);
-        // New settings can wait for the next start; a turn in progress cannot be resumed.
-        let busy = health
-            .pointer("/pool/active_slots")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0);
+        // New settings can wait for the next start; neither active turns nor parked tool
+        // continuations can survive a kernel restart.
+        let busy = kernel_pool_busy(&health);
         let vm = if !up || (changed && !busy) {
             self.start_kernel(id, vm).await?
         } else {
@@ -2366,6 +2368,17 @@ fn set_checked(agy: &mut JsObject, now: i64, error: Option<&str>) {
         .map(|e| clean_probe_message(e, 600))
         .filter(|e| !e.is_empty());
     agy.set("last_error", error.map_or(JsValue::Null, JsValue::from));
+}
+
+fn kernel_pool_busy(health: &Value) -> bool {
+    ["/pool/active_slots", "/pool/parked_continuations"]
+        .into_iter()
+        .any(|ptr| {
+            health
+                .pointer(ptr)
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+        })
 }
 
 fn account(vm: Value, swapped: bool) -> Account {
@@ -3013,6 +3026,14 @@ mod tests {
         }
         assert_eq!(doc["usage_probe_error"]["code"], "gemini_usage_probe_failed");
         assert_eq!(clear_quota_profile_keys_include_all(), 12);
+    }
+
+    #[test]
+    fn kernel_pool_busy_checks_both_active_slots_and_parked_continuations() {
+        assert!(!kernel_pool_busy(&json!({"pool": {"active_slots": 0, "parked_continuations": 0}})));
+        assert!(kernel_pool_busy(&json!({"pool": {"active_slots": 1, "parked_continuations": 0}})));
+        assert!(kernel_pool_busy(&json!({"pool": {"active_slots": 0, "parked_continuations": 2}})));
+        assert!(!kernel_pool_busy(&json!({})));
     }
 
     fn clear_quota_profile_keys_include_all() -> usize {

@@ -764,6 +764,59 @@ pub(crate) fn read_open_agy_file(
     Ok(Some(body))
 }
 
+/// Write a private file inside an already-opened directory fd only when missing, malformed,
+/// wrong mode/owner, or different bytes. Refuses symlinks (`ELOOP`). Returns `true` when written.
+pub(crate) fn write_open_agy_child_file_if_changed(
+    dir: &fs::File,
+    name: &std::ffi::CStr,
+    body: &str,
+    mode: u32,
+    ids: Option<(u32, u32)>,
+) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir_fd = dir.as_raw_fd();
+    // SAFETY: dir_fd stays open for this call and name is NUL terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        let mut existing = unsafe { fs::File::from_raw_fd(fd) };
+        if let Ok(meta) = existing.metadata() {
+            let owner_ok = ids.is_none_or(|(uid, gid)| meta.uid() == uid && meta.gid() == gid);
+            if meta.is_file()
+                && (meta.mode() & 0o777) == mode
+                && owner_ok
+                && meta.len() == body.len() as u64
+            {
+                let mut buf = Vec::with_capacity(body.len());
+                if existing.read_to_end(&mut buf).is_ok() && buf == body.as_bytes() {
+                    return Ok(false);
+                }
+            }
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing symlink in Open AGY app directory",
+            ));
+        }
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    write_open_agy_child_file(dir, name, body, mode, ids)?;
+    Ok(true)
+}
+
 /// Write a private file inside an already-opened directory fd, immune to guest symlink swaps.
 pub(crate) fn write_open_agy_child_file(
     dir: &fs::File,

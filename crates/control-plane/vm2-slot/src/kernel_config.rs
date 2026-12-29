@@ -1986,6 +1986,12 @@ pub fn open_agy_installation_id(vm: &JsValue) -> Option<&str> {
     .find(|id| crate::identity::computer::is_rfc4122_uuid(id))
 }
 
+/// Shared strict `settings.json` policy pre-seeded into Docker Open AGY slots so `agy usage`
+/// and `agy acp` both start under strict non-side-effect permissions. Exact byte parity with
+/// `crates/agy-kernel/src/acp.rs::STRICT_SETTINGS_JSON` avoids hot-path rewrites.
+const OPEN_AGY_STRICT_SETTINGS_JSON: &str =
+    include_str!("../../../agy-kernel/strict_settings.json");
+
 /// Write the standalone Open AGY worker configuration for a Docker slot.
 pub fn write_open_agy_kernel_config(
     project_root: &str,
@@ -2114,15 +2120,23 @@ fn write_open_agy_files(
         .unwrap_or(2.0)
         .clamp(1.0, 8.0) as u8;
     let installation_id = open_agy_installation_id(vm).unwrap_or(&generated_installation);
-    // Pre-seed installation_id at 0600 (slot-owned) before `agy models` or any first turn runs,
-    // so login, model discovery, and inference all share the exact same device installation_id.
-    crate::runfiles::write_open_agy_child_file(
+    // Pre-seed installation_id and strict settings.json at 0600 (slot-owned) before `agy models`,
+    // `agy usage`, or any first turn runs, skipping rewrites when content/mode/owner already match.
+    crate::runfiles::write_open_agy_child_file_if_changed(
         &app_dir,
         c"installation_id",
         installation_id,
         0o600,
         ids,
     )?;
+    crate::runfiles::write_open_agy_child_file_if_changed(
+        &app_dir,
+        c"settings.json",
+        OPEN_AGY_STRICT_SETTINGS_JSON,
+        0o600,
+        ids,
+    )?;
+    let max_live_acp_sessions = ((max_concurrency as usize) + 1).clamp(2, 4);
     let account = json!({
         "account_id": id,
         "env_id": id,
@@ -2137,7 +2151,7 @@ fn write_open_agy_files(
         "oauth_proxy_required": true,
         "max_concurrency": max_concurrency,
         "min_warm_slots": 0,
-        "session_idle_ttl_secs": 1800,
+        "session_idle_ttl_secs": 600,
         "expected_email": get(vm.get("open_agy"), "email").and_then(JsValue::as_str).filter(|s| !s.trim().is_empty()),
         "slot_seed": slot_seed,
         "session_salt": session_salt,
@@ -2166,6 +2180,9 @@ fn write_open_agy_files(
         "queue_timeout_ms": 10000,
         "mcp_tool_timeout_ms": 1800000,
         "max_queue": 32,
+        "max_live_acp_sessions_per_account": max_live_acp_sessions,
+        "disk_retention_secs": 43200,
+        "max_disk_bytes_per_account": 268435456u64,
         "sticky_enabled": true,
         "sticky_ttl_secs": 1800,
         "circuit_failure_threshold": 0,
@@ -2518,9 +2535,25 @@ mod tests {
             "12345678-1234-4234-8234-123456789abc"
         );
         assert_eq!(fs::metadata(&seeded_install).unwrap().mode() & 0o777, 0o600);
+        let seeded_settings = root.join("vms/vm-81/cli-home/.gemini/antigravity-cli/settings.json");
+        assert_eq!(
+            fs::read_to_string(&seeded_settings).unwrap(),
+            OPEN_AGY_STRICT_SETTINGS_JSON
+        );
+        assert_eq!(fs::metadata(&seeded_settings).unwrap().mode() & 0o777, 0o600);
+        let settings_ino_before = fs::metadata(&seeded_settings).unwrap().ino();
+        assert_eq!(config["max_live_acp_sessions_per_account"], 4);
+        assert_eq!(config["disk_retention_secs"], 43200);
+        assert_eq!(config["max_disk_bytes_per_account"], 268435456);
+        assert_eq!(account["session_idle_ttl_secs"], 600);
         fs::create_dir(&bins).unwrap();
         fs::write(bins.join("agy"), b"first").unwrap();
         write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
+        assert_eq!(
+            fs::metadata(&seeded_settings).unwrap().ino(),
+            settings_ino_before,
+            "unchanged settings.json must not be rewritten"
+        );
         let with_binary = read();
         assert_eq!(with_binary["verify_agy_sha256"], true);
         assert_eq!(

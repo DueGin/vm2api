@@ -1343,6 +1343,10 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
                 a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(p.into())));
             }
         }
+    } else if gemini {
+        // Docker Gemini slots spawn short-lived `agy` probes and `agy acp` children; tini as
+        // PID 1 reaps reparented orphans so they cannot accumulate toward `pids_limit`.
+        a.push(RunArg::Init);
     }
     a.push(RunArg::CapDrop("ALL".into()));
     a.extend(label_args(&id, &kernel, false));
@@ -2231,6 +2235,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(spec.cmd, ["sleep", "infinity"]);
+        assert!(spec.args.contains(&RunArg::Init));
         assert_eq!(spec.memory(), Some("1g"));
         assert!(spec.labels().contains(&("kin.vm.role", "gemini")));
         assert_eq!(

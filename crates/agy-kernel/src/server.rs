@@ -7,7 +7,7 @@ use crate::{
     },
     config::{AccountConfig, HistoryGuardMode, KernelConfig, validate_proxy_url},
     error::KernelError,
-    fifo_diag::FifoDiagnostics,
+    fifo_diag::{FifoDiagnostics, sweep_stale_run_artifacts},
     fingerprint::scoped_conversation_key,
     history::{HistoryHash, SegmentBuilder, compute_predicted_prefix_hash, short_hash},
     isolation::{inspect_account_credential, validate_private_dir},
@@ -214,6 +214,20 @@ pub async fn serve_with_listen_fd(
         (tokio_listener, true)
     };
 
+    // Clean up orphaned turn-*.fifo and .acp-probe-* artifacts left by a prior killed kernel
+    // instance. Safe ONLY here at startup before any probe or turn starts.
+    {
+        let mut swept_dirs = std::collections::HashSet::new();
+        if swept_dirs.insert(config.run_dir.clone()) {
+            let _ = sweep_stale_run_artifacts(&config.run_dir);
+        }
+        for acc in &config.accounts {
+            if swept_dirs.insert(acc.run_dir.clone()) {
+                let _ = sweep_stale_run_artifacts(&acc.run_dir);
+            }
+        }
+    }
+
     let state = ServerState::new(config);
     state.probe_agy_capabilities().await;
 
@@ -351,8 +365,8 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
     let mut total_queued = 0u64;
     let mut lineage_count = 0usize;
     let mut checkpoint_count = 0usize;
-    // continued, resets, shadow, tool history, fork ok, fork fallback, disk bytes, disk deleted
-    let mut rewind = [0u64; 8];
+    // continued, resets, shadow, tool history, fork ok, fork fallback, resume ok, resume fallback, disk bytes, disk deleted
+    let mut rewind = [0u64; 10];
 
     for pool in pools {
         let lineages = pool.lineages();
@@ -366,6 +380,8 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
             &stats.tool_history_mismatch,
             &stats.fork_ok,
             &stats.fork_fallback,
+            &stats.resume_ok,
+            &stats.resume_fallback,
             &stats.disk_bytes,
             &stats.disk_sessions_deleted,
         ]) {
@@ -448,10 +464,12 @@ async fn health(State(state): State<ServerState>, headers: HeaderMap) -> Respons
             },
             "fork_ok": rewind[4],
             "fork_fallback": rewind[5],
+            "resume_ok": rewind[6],
+            "resume_fallback": rewind[7],
             "lineage_count": lineage_count,
             "checkpoint_count": checkpoint_count,
-            "session_disk_bytes": rewind[6],
-            "session_disk_deleted": rewind[7],
+            "session_disk_bytes": rewind[8],
+            "session_disk_deleted": rewind[9],
         },
         "capabilities": cap_list,
         "protocol_capabilities": {
@@ -686,12 +704,20 @@ impl TurnOutput {
 
     /// Computes and commits the incremental usage delta for the current HTTP response.
     ///
-    /// When `final_total` is `Some` (`session/prompt` completed), it takes precedence over
-    /// intermediate `usage_update` snapshots. Returns `None` when no usage has been observed or
-    /// when the cumulative total did not advance since the previous emitted step (e.g. a second
-    /// split response from a parallel tool-call batch within the same planner step).
+    /// When `final_total` is `Some` (`session/prompt` completed), it monotonically advances
+    /// `latest_turn_usage` rather than overwriting it (preventing a smaller/reset final total
+    /// from zeroing out real token usage already seen in `usage_update`). Returns `None` when no
+    /// usage has been observed or when the cumulative total did not advance since the previous
+    /// emitted step (e.g. a local drain of a queued parallel tool call, or a post-tool failure
+    /// notice with no new billed model step).
     fn take_step_usage(&mut self, final_total: Option<Usage>) -> Option<Usage> {
-        let total = final_total.or_else(|| self.latest_turn_usage.clone())?;
+        if let Some(total) = final_total {
+            match self.latest_turn_usage.as_mut() {
+                Some(cur) => cur.advance_from(&total),
+                None => self.latest_turn_usage = Some(total),
+            }
+        }
+        let total = self.latest_turn_usage.clone()?;
         let delta = total.delta_since(&self.reported_turn_usage);
         self.reported_turn_usage.advance_from(&total);
         (!delta.is_zero()).then_some(delta)
@@ -943,14 +969,16 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
                         ctx.clean_end = raw_stop == Some("end_turn");
                         let stop_reason = map_acp_stop_reason(raw_stop);
                         let raw_usage = parse_usage_from_acp(&result);
+                        let usage = ctx.output.take_step_usage(raw_usage);
                         if let Some(text) = ctx.output.held_notice.as_deref() {
-                            // agy reports a dead turn as chat text plus `end_turn`. Real model
-                            // output always comes with usage; an executor error never is one.
-                            if raw_usage.is_none() || is_executor_error(text) {
+                            // agy reports a dead turn (including a failed model step after a tool
+                            // call where cumulative `raw_usage` is still `Some` from step 1) as
+                            // chat text plus `end_turn`. Real model output for this step always
+                            // advances incremental `usage`; an executor error never is one.
+                            if usage.is_none() || is_executor_error(text) {
                                 return TurnItem::Failed(failure_notice_error(text));
                             }
                         }
-                        let usage = ctx.output.take_step_usage(raw_usage);
                         trailing_chunks.extend(ctx.output.release_notice());
                         return TurnItem::Finished {
                             trailing_chunks,
@@ -1703,12 +1731,15 @@ async fn infer(
             calls,
             usage,
         } => {
-            // A resumed tool continuation that immediately drains another pending tool call
-            // from the same planner step without emitting model text/thought or advancing
-            // turn usage is a local tool drain; signal `local_tool_drain: true` so the gateway
-            // folds it into the parent request instead of logging a 0-token row.
-            let local_tool_drain =
-                stream_ctx.resumed_continuation && leading_chunks.is_empty() && usage.is_none();
+            // A resumed tool continuation that drains another pending tool call from the same
+            // planner step without advancing cumulative turn usage (once usage has been observed
+            // on this turn) is a local tool drain; signal `local_tool_drain: true` so the gateway
+            // folds it into the parent request instead of logging a 0-token row. Requiring
+            // `latest_turn_usage.is_some()` prevents hiding real model turns if an agy build
+            // omits `turnUsage` on `usage_update`.
+            let local_tool_drain = stream_ctx.resumed_continuation
+                && usage.is_none()
+                && stream_ctx.output.latest_turn_usage.is_some();
             let mut frames = leading_chunks;
             for call in &calls {
                 frames.push(gemini_function_call_event(
@@ -1898,6 +1929,9 @@ async fn infer(
                         cleanup_failed_ctx(ctx, None).await;
                         return;
                     }
+                    let local_tool_drain = ctx.resumed_continuation
+                        && usage.is_none()
+                        && ctx.output.latest_turn_usage.is_some();
                     let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
                     if sse_tx
                         .send(Ok(Bytes::from(encode_provider_result(&ProviderResult {
@@ -1905,7 +1939,7 @@ async fn infer(
                             response_id,
                             reported_model: ctx.reported_model.clone(),
                             awaiting_tool_results: true,
-                            local_tool_drain: false,
+                            local_tool_drain,
                             usage_complete: usage.is_some(),
                             usage,
                         }))))
@@ -2074,11 +2108,25 @@ async fn start_acp_session(
 
         let inherited = match std::mem::replace(&mut source, SessionSource::New) {
             SessionSource::New => None,
-            SessionSource::Resume(session_id) if process.capabilities.resume => process
-                .resume_session(&session_id, lease.cwd(), mcp_servers.clone())
-                .await
-                .ok(),
-            SessionSource::Resume(_) => None,
+            SessionSource::Resume(session_id) if process.capabilities.resume => {
+                match process
+                    .resume_session(&session_id, lease.cwd(), mcp_servers.clone())
+                    .await
+                {
+                    Ok(id) => {
+                        count(&lineages.stats.resume_ok);
+                        Some(id)
+                    }
+                    Err(_) => {
+                        count(&lineages.stats.resume_fallback);
+                        None
+                    }
+                }
+            }
+            SessionSource::Resume(_) => {
+                count(&lineages.stats.resume_fallback);
+                None
+            }
             SessionSource::Fork(checkpoint) => {
                 match fork(&request, &mut process, &lease, &checkpoint, mcp_servers.clone()).await {
                     Ok(session_id) => session_id,
@@ -2243,7 +2291,7 @@ async fn park_tool_ctx(mut ctx: ActiveStreamContext) {
             },
             Instant::now() + ctx.mcp_tool_timeout,
         );
-        ctx.pool.park_continuation(cont).await;
+        ctx.pool.park_continuation(cont, ctx.max_live_sessions).await;
     }
     // `_permit` drops here, releasing the conversation concurrency lock until the next HTTP turn arrives.
 }

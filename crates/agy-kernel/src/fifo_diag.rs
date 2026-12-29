@@ -1,7 +1,7 @@
 use crate::error::KernelError;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,9 +321,98 @@ fn find_google_url(message: &str) -> Option<String> {
     None
 }
 
+/// Removes orphaned `turn-<32hex>.fifo` FIFOs and `.acp-probe-*` temp directories left behind
+/// by a previously killed kernel instance inside a validated private `run_dir`.
+///
+/// MUST only be called at kernel startup before any turns or capability probes run — never
+/// during dynamic account registration while active turns may hold live FIFOs.
+pub fn sweep_stale_run_artifacts(run_dir: &Path) -> usize {
+    if crate::isolation::validate_private_dir(run_dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(run_dir) else {
+        return 0;
+    };
+    let euid = unsafe { libc::geteuid() };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || meta.uid() != euid {
+            continue;
+        }
+        if is_turn_fifo_name(&name) && meta.file_type().is_fifo() {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else if name.starts_with(".acp-probe-") && meta.is_dir() {
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn is_turn_fifo_name(name: &str) -> bool {
+    let Some(hex) = name
+        .strip_prefix("turn-")
+        .and_then(|rest| rest.strip_suffix(".fifo"))
+    else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweeps_only_owned_turn_fifos_and_probe_dirs() {
+        let dir = std::env::temp_dir().join(format!("agy-sweep-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fifo_name = format!("turn-{}", uuid::Uuid::new_v4().simple());
+        let fifo_path = dir.join(format!("{fifo_name}.fifo"));
+        let cpath = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+        // Regular file with turn-*.fifo name must not be touched (not a FIFO).
+        let fake_fifo = dir.join(format!("turn-{}.fifo", uuid::Uuid::new_v4().simple()));
+        fs::write(&fake_fifo, b"not a fifo").unwrap();
+        // Unrelated FIFO must not be touched.
+        let other_fifo = dir.join("other.fifo");
+        let cother = std::ffi::CString::new(other_fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cother.as_ptr(), 0o600) }, 0);
+        // Orphaned .acp-probe-* dir should be removed, while regular files and symlinks stay.
+        let probe_dir = dir.join(".acp-probe-1234-abcd");
+        fs::create_dir_all(probe_dir.join("run")).unwrap();
+        fs::write(probe_dir.join("run/probe.fifo"), b"x").unwrap();
+        let outside = std::env::temp_dir().join(format!("agy-sweep-out-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&outside).unwrap();
+        let linked_probe = dir.join(".acp-probe-symlink");
+        std::os::unix::fs::symlink(&outside, &linked_probe).unwrap();
+        let keep_sock = dir.join("kernel.json");
+        fs::write(&keep_sock, b"{}").unwrap();
+
+        assert_eq!(sweep_stale_run_artifacts(&dir), 2);
+        assert!(!fifo_path.exists());
+        assert!(!probe_dir.exists());
+        assert!(fake_fifo.exists());
+        assert!(other_fifo.exists());
+        assert!(outside.exists());
+        assert!(keep_sock.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
     #[test]
     fn extracts_the_error_agy_is_silently_retrying() {
         // Captured from agy 1.6.4.

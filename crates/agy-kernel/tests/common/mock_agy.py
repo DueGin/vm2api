@@ -438,6 +438,93 @@ for raw in sys.stdin:
                     "usage": {"inputTokens": 1800, "outputTokens": 270, "cachedReadTokens": 2700, "thoughtTokens": 90},
                 },
             })
+        elif "MODE:POST_TOOL_NOTICE_ZERO_DELTA" in all_text:
+            def emit_u(inp, outp):
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": Session.sid,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "_meta": {"antigravity": {"turnUsage": {"inputTokens": inp, "outputTokens": outp}}},
+                        },
+                    },
+                })
+            name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]
+            emit_u(1000, 80)
+            mcp_call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {"step": 1}}})
+            tool_step()
+            # Simulate second model step failing inside agy after a tool call: agy emits a
+            # non-executor warning notice and end_turn carrying step 1's unchanged cumulative usage.
+            emit(text_chunk("\n\u26a0 Agent execution terminated due to error.\n"))
+            emit({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "_meta": {"antigravity": {"turnUsage": {"inputTokens": 1000, "outputTokens": 80}}},
+                },
+            })
+        elif "MODE:FINAL_USAGE_REGRESSES" in all_text:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": Session.sid,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "_meta": {"antigravity": {"turnUsage": {"inputTokens": 500, "outputTokens": 80, "cachedReadTokens": 200, "thinkingTokens": 10}}},
+                    },
+                },
+            })
+            emit(text_chunk("regressed-usage-answer"))
+            emit({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "_meta": {"antigravity": {"turnUsage": {"inputTokens": 10, "outputTokens": 2, "cachedReadTokens": 0, "thinkingTokens": 0}}},
+                },
+            })
+        elif "MODE:PHASE2_TOOL_DRAIN" in all_text:
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": Session.sid,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "_meta": {"antigravity": {"turnUsage": {"inputTokens": 900, "outputTokens": 70}}},
+                    },
+                },
+            })
+            name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]
+            mcp_call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {"step": 1}}})
+            tool_step()
+            # Emit a thought chunk first so the continuation commits Phase 2 live SSE, then drain
+            # the second tool call from the same planner step without any new usage_update.
+            emit(chunk("agent_thought_chunk", "phase2-drain-thought"))
+            time.sleep(0.06)
+            mcp_call({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": {"step": 2}}})
+            tool_step()
+            emit(text_chunk("PHASE2_DRAIN_DONE"))
+            emit({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "_meta": {"antigravity": {"turnUsage": {"inputTokens": 1200, "outputTokens": 110}}},
+                },
+            })
+        elif "MODE:UNOBSERVED_USAGE_TOOL_CHAIN" in all_text:
+            name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]
+            mcp_call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {"step": 1}}})
+            tool_step()
+            mcp_call({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": {"step": 2}}})
+            tool_step()
+            emit(text_chunk("NO_USAGE_DONE"))
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         elif "MODE:TOOL_LOOP" in all_text:
             # One ACP turn that calls the client three times before answering.
             name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]
