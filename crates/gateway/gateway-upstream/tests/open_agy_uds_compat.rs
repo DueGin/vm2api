@@ -1056,6 +1056,16 @@ for raw in sys.stdin:
             },
         })
         text = r1["result"]["content"][0]["text"]
+        r2 = mcp_post({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "mcp__ext__read_file",
+                "arguments": {"Path": "/tmp/a.txt"},
+            },
+        })
+        text2 = r2["result"]["content"][0]["text"]
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -1063,7 +1073,7 @@ for raw in sys.stdin:
                 "sessionId": "sess_tool_1",
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": f"CMD_DONE:{text}"},
+                    "content": {"type": "text", "text": f"CMD_DONE:{text}:{text2}"},
                 },
             },
         }) + "\n")
@@ -1262,7 +1272,8 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
     let mut id_map = AttemptIdMap::default();
     id_map.record_tool_name("run_command", "mcp__ext__run_command");
     id_map.record_tool_name("read_file", "mcp__ext__read_file");
-    let mut dec1 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(id_map);
+    let mut dec1 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(id_map.clone());
+    dec1.observe_response_headers(&r1.headers);
     let mut ev1 = Vec::new();
     dec1.decode_chunk(None, &sse1, &mut ev1)
         .expect("turn 1 SSE decode failed");
@@ -1271,6 +1282,10 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
     assert!(
         dec1.provider_result_meta().awaiting_tool_results,
         "provider_result must mark awaiting_tool_results=true"
+    );
+    assert!(
+        !dec1.provider_result_meta().local_tool_drain,
+        "initial LLM tool_use turn must not be marked local_tool_drain"
     );
     assert!(
         ev1.iter().any(|e| matches!(
@@ -1315,12 +1330,71 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
     assert_eq!(usage1.cache_read_input_tokens, Some(5));
     assert_eq!(usage1.reasoning_tokens, Some(3));
 
-    // Turn 2: supply functionResponse -> resumes parked MCP continuation -> decodes to EndTurn!
-    let turn2_contents = vec![
+    // Turn 1b: supply functionResponse for tool #1 -> agy drains tool #2 locally (same planner step)
+    // with 0 usage delta and MUST signal local_tool_drain=true in header + SSE so gateway merges into parent!
+    let turn1b_contents = vec![
         json!({"role": "user", "parts": [{"text": "check ssh"}]}),
         json!({"role": "model", "parts": [{"functionCall": {"id": call_id, "name": "mcp__ext__run_command", "args": args}}]}),
         json!({"role": "user", "parts": [{"functionResponse": {"id": call_id, "name": "mcp__ext__run_command", "response": {"stdout": "SSH_PORT_22_BLOCKED"}}}]}),
     ];
+    let turn1b = OutboundRequest {
+        endpoint_path: CompactString::from(endpoint_path.clone()),
+        headers: HeaderMap::new(),
+        payload: GeminiNativePayload {
+            model: Some("gemini-4-neon".into()),
+            contents: turn1b_contents.clone(),
+            ..Default::default()
+        },
+        transport_envelope: Some(json!({
+            "request_id": "req_tool_rt_1b",
+            "stream": true,
+            "conversation_id": conv_id,
+            "gateway_policy": {"first_byte_timeout_ms": 5000, "stream_idle_timeout_ms": 5000},
+            "body": {
+                "model": "gemini-4-neon",
+                "tools": tools,
+                "contents": turn1b_contents
+            }
+        })),
+    };
+    let mut r1b = client
+        .dispatch_gemini(Some(&vm), &turn1b, Duration::from_secs(5), Duration::from_secs(5))
+        .await
+        .expect("turn 1b dispatch failed");
+    assert_eq!(r1b.status, StatusCode::OK);
+    let mut dec1b = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon").with_id_map(id_map);
+    dec1b.observe_response_headers(&r1b.headers);
+    assert!(
+        dec1b.provider_result_meta().local_tool_drain,
+        "x-kin-provider-result header must signal local_tool_drain=true before SSE decode"
+    );
+    let sse1b = String::from_utf8(r1b.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
+    let mut ev1b = Vec::new();
+    dec1b
+        .decode_chunk(None, &sse1b, &mut ev1b)
+        .expect("turn 1b SSE decode failed");
+    dec1b.finish(&mut ev1b).expect("turn 1b must finish cleanly");
+    assert!(dec1b.provider_result_meta().awaiting_tool_results);
+    assert!(dec1b.provider_result_meta().local_tool_drain);
+    assert!(
+        !ev1b.iter().any(|e| matches!(e, FlatStreamEvent::Usage(_))),
+        "local_tool_drain must emit zero usage: {ev1b:?}"
+    );
+    let (call_id2, tool_name2) = ev1b
+        .iter()
+        .find_map(|e| match e {
+            FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+                Some((call_id.clone(), name.clone()))
+            }
+            _ => None,
+        })
+        .expect("turn 1b must emit ToolCallStart");
+    assert_eq!(tool_name2, "read_file");
+
+    // Turn 2: supply functionResponse for tool #2 -> resumes parked MCP continuation -> decodes to EndTurn!
+    let mut turn2_contents = turn1b_contents;
+    turn2_contents.push(json!({"role": "model", "parts": [{"functionCall": {"id": call_id2, "name": "mcp__ext__read_file", "args": {"Path": "/tmp/a.txt"}}}]}));
+    turn2_contents.push(json!({"role": "user", "parts": [{"functionResponse": {"id": call_id2, "name": "mcp__ext__read_file", "response": {"content": "FILE_CONTENT_OK"}}}]}));
     let turn2 = OutboundRequest {
         endpoint_path: CompactString::from(endpoint_path),
         headers: HeaderMap::new(),
@@ -1349,18 +1423,20 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
     let sse2 = String::from_utf8(r2.body.collect_bounded(64 * 1024).await.unwrap().to_vec()).unwrap();
 
     let mut dec2 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+    dec2.observe_response_headers(&r2.headers);
     let mut ev2 = Vec::new();
     dec2.decode_chunk(None, &sse2, &mut ev2)
         .expect("turn 2 SSE decode failed");
     dec2.finish(&mut ev2)
         .expect("turn 2 must finish cleanly");
     assert!(!dec2.provider_result_meta().awaiting_tool_results);
+    assert!(!dec2.provider_result_meta().local_tool_drain);
     assert!(
         ev2.iter().any(|e| matches!(
             e,
-            FlatStreamEvent::TextDelta { text, .. } if text.contains("SSH_PORT_22_BLOCKED")
+            FlatStreamEvent::TextDelta { text, .. } if text.contains("SSH_PORT_22_BLOCKED") && text.contains("FILE_CONTENT_OK")
         )),
-        "turn 2 must stream model answer containing tool result: {ev2:?}"
+        "turn 2 must stream model answer containing both tool results: {ev2:?}"
     );
     assert!(
         ev2.iter().any(|e| matches!(

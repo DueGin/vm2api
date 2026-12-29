@@ -2114,6 +2114,7 @@ async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
     );
     let pr1 = extract_provider_result(&sse1);
     assert_eq!(pr1["awaiting_tool_results"], true);
+    assert!(pr1.get("local_tool_drain").is_none(), "initial step must not be local_tool_drain: {pr1}");
     assert_eq!(pr1["usage_complete"], true);
     assert_eq!(
         pr1["usage"],
@@ -2141,25 +2142,58 @@ async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
     );
     let pr2 = extract_provider_result(&sse2);
     assert_eq!(pr2["awaiting_tool_results"], true);
+    assert!(pr2.get("local_tool_drain").is_none(), "new LLM step must not be local_tool_drain: {pr2}");
     assert_eq!(pr2["usage_complete"], true);
     assert_eq!(
         pr2["usage"],
         json!({"input_tokens": 400, "output_tokens": 100, "cache_read_input_tokens": 1100, "thinking_tokens": 40})
     );
 
-    // Turn 2b (split parallel tool call within same planner step): zero delta -> no duplicate billing!
+    // Turn 2b (split parallel tool call within same planner step): zero delta -> marked local_tool_drain=true
+    // in BOTH x-kin-provider-result header and kin_provider_result SSE so gateway merges into parent!
     let c2 = extract_call_id(&sse2);
-    let (s2b, sse2b) = post_json(
-        &app,
-        ACCT1,
-        continuation_request("req-delta-2b", "conv-delta", &c2),
-        &[],
+    let resp2b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(ACCT1)
+                .header("content-type", "application/json")
+                .header("x-kin-internal-token", TOKEN)
+                .body(Body::from(
+                    serde_json::to_vec(&continuation_request("req-delta-2b", "conv-delta", &c2))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2b.status(), StatusCode::OK);
+    let hdr_pr2b: Value = serde_json::from_str(
+        resp2b
+            .headers()
+            .get("x-kin-provider-result")
+            .expect("x-kin-provider-result header on Phase 1 tool call")
+            .to_str()
+            .unwrap(),
     )
-    .await;
-    assert_eq!(s2b, StatusCode::OK, "{sse2b}");
+    .unwrap();
+    assert_eq!(hdr_pr2b["awaiting_tool_results"], true);
+    assert_eq!(hdr_pr2b["local_tool_drain"], true);
+    let sse2b = String::from_utf8(
+        resp2b
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     assert_eq!(extract_usage_meta(&sse2b), None, "same-step split must not double-bill: {sse2b}");
     let pr2b = extract_provider_result(&sse2b);
     assert_eq!(pr2b["awaiting_tool_results"], true);
+    assert_eq!(pr2b["local_tool_drain"], true);
     assert_eq!(pr2b["usage_complete"], false);
     assert!(pr2b.get("usage").is_none());
 
@@ -2185,6 +2219,7 @@ async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
     );
     let pr3 = extract_provider_result(&sse3);
     assert_eq!(pr3["awaiting_tool_results"], false);
+    assert!(pr3.get("local_tool_drain").is_none(), "end_turn must not be local_tool_drain: {pr3}");
     assert_eq!(pr3["usage_complete"], true);
     assert_eq!(
         pr3["usage"],

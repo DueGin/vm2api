@@ -238,6 +238,8 @@ pub struct ProviderResult {
     pub response_id: String,
     pub reported_model: String,
     pub awaiting_tool_results: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_tool_drain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     pub usage_complete: bool,

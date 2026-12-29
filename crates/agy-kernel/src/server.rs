@@ -775,6 +775,8 @@ struct ActiveStreamContext {
     fork_capable: bool,
     /// agy ended the turn with a plain `end_turn`.
     clean_end: bool,
+    /// True when this HTTP request resumed a parked tool continuation (Branch A).
+    resumed_continuation: bool,
     call_rx: Option<mpsc::UnboundedReceiver<FunctionCall>>,
     done_rx: oneshot::Receiver<(Result<Value, KernelError>, Option<AcpProcess>)>,
     cancel_rx: watch::Receiver<bool>,
@@ -1404,6 +1406,7 @@ async fn infer(
             diverged: parts.head.diverged || !history_matches,
             fork_capable: parts.fork_capable,
             clean_end: false,
+            resumed_continuation: true,
             call_rx: Some(parts.call_rx),
             done_rx: parts.done_rx,
             cancel_rx,
@@ -1662,6 +1665,7 @@ async fn infer(
             diverged,
             fork_capable,
             clean_end: false,
+            resumed_continuation: false,
             call_rx,
             done_rx,
             cancel_rx,
@@ -1699,6 +1703,12 @@ async fn infer(
             calls,
             usage,
         } => {
+            // A resumed tool continuation that immediately drains another pending tool call
+            // from the same planner step without emitting model text/thought or advancing
+            // turn usage is a local tool drain; signal `local_tool_drain: true` so the gateway
+            // folds it into the parent request instead of logging a 0-token row.
+            let local_tool_drain =
+                stream_ctx.resumed_continuation && leading_chunks.is_empty() && usage.is_none();
             let mut frames = leading_chunks;
             for call in &calls {
                 frames.push(gemini_function_call_event(
@@ -1712,14 +1722,19 @@ async fn infer(
             // (`FlatStopReason::ToolUse`) and bills/logs this step immediately.
             frames.push(gemini_finish_event("STOP", usage.as_ref()));
             let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
-            frames.push(encode_provider_result(&ProviderResult {
+            let provider_result = ProviderResult {
                 conversation_id: stream_ctx.public_conversation_id.clone(),
                 response_id,
                 reported_model: stream_ctx.reported_model.clone(),
                 awaiting_tool_results: true,
+                local_tool_drain,
                 usage_complete: usage.is_some(),
                 usage,
-            }));
+            };
+            let provider_result_header = serde_json::to_string(&provider_result)
+                .ok()
+                .and_then(|raw| HeaderValue::from_str(&raw).ok());
+            frames.push(encode_provider_result(&provider_result));
             let total_bytes: usize = frames.iter().map(String::len).sum();
             if frames.iter().any(|f| f.len() > stream_ctx.max_event_bytes)
                 || total_bytes > stream_ctx.max_response_bytes
@@ -1734,11 +1749,15 @@ async fn infer(
             }
             let conv_hdr = stream_ctx.public_conversation_id.clone();
             park_tool_ctx(stream_ctx).await;
-            return Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
-                .header("x-craggemini-conversation-id", conv_hdr)
+                .header("x-craggemini-conversation-id", conv_hdr);
+            if let Some(hv) = provider_result_header {
+                builder = builder.header("x-kin-provider-result", hv);
+            }
+            return builder
                 .body(Body::from(frames.concat()))
                 .expect("valid SSE response");
         }
@@ -1767,6 +1786,7 @@ async fn infer(
                 response_id,
                 reported_model: stream_ctx.reported_model.clone(),
                 awaiting_tool_results: false,
+                local_tool_drain: false,
                 usage_complete: usage.is_some(),
                 usage,
             }));
@@ -1885,6 +1905,7 @@ async fn infer(
                             response_id,
                             reported_model: ctx.reported_model.clone(),
                             awaiting_tool_results: true,
+                            local_tool_drain: false,
                             usage_complete: usage.is_some(),
                             usage,
                         }))))
@@ -1938,6 +1959,7 @@ async fn infer(
                             response_id,
                             reported_model: ctx.reported_model.clone(),
                             awaiting_tool_results: false,
+                            local_tool_drain: false,
                             usage_complete: usage.is_some(),
                             usage,
                         }))))
