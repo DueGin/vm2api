@@ -89,9 +89,9 @@ with side effects belongs to the next packages. What they must supply or build a
 
 ## Wiring the JEV client (R4) — what vm2d must provide
 
-- **Builtins file**: export once per Node version with
-  `node tests/golden/gen/export_jev_builtins.mjs <path outside the repo>` (mode 0600, never
-  printed, never committed), load with `JevBuiltins::from_value(..).with_process_env()`.
+- **Builtins**: the question bank is compiled in (`jev/question_bank.rs`,
+  `JevBuiltins::fallback_graceful()`). A `config/jev-builtins.json` read with
+  `JevBuiltins::from_value(..).with_process_env()` may replace it; none is needed.
 - **One `JevClient` per process**: `JevClient::new(builtins, Arc::new(ReqwestTransport::new()?),
   usage_sink, FailureWatch::new(), Arc::new(SystemClock), ClientOptions::default())`. Call
   `configure(&JevConfig, api_keys_changed)` at start and after every panel save

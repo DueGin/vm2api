@@ -5,13 +5,13 @@
 //!
 //! The config is kept as a JS value ([`Value::Object`]) in Node's key order, so the panel JSON and
 //! the settings row stay byte-identical; [`JevConfig`] is the typed view of a normalized object.
-//! Builtin texts come from [`JevBuiltins`] (loaded at runtime, never embedded).
+//! Builtin texts come from [`JevBuiltins`] (compiled in, a deployment file may replace them).
 
 use vm2_jscompat::json::{Object, Value, to_js_string};
 use vm2_jscompat::regexp::{Re, Regex};
 use vm2_jscompat::string::{JsString, eq_str, lossy, slice_head, to_lower, trim, w};
 
-use super::builtins::JevBuiltins;
+use super::builtins::{JevBuiltins, is_placeholder_question};
 use super::scope::{pairs_from_legacy_plans, scope_list, scope_pairs};
 use crate::hard::HardRule;
 use crate::js::{is_integer, is_true, not_false, number, string_or_empty};
@@ -218,10 +218,39 @@ fn refresh_builtin_question(b: &JevBuiltins, item: Question) -> Question {
     }
 }
 
+/// Put the bank where a build without one saved its placeholder question. Every other saved
+/// question stays, and the bank keeps the placeholder's on/off state.
+fn replace_placeholder(b: &JevBuiltins, mut stored: Vec<Question>) -> Vec<Question> {
+    let Some(at) = stored
+        .iter()
+        .position(|q| is_placeholder_question(&q.id, &q.instructions))
+    else {
+        return stored;
+    };
+    let enabled = stored.remove(at).enabled;
+    let room = QUESTION_MAX.saturating_sub(stored.len());
+    let missing: Vec<Question> = b
+        .questions
+        .iter()
+        .filter(|q| stored.iter().all(|s| s.id != q.id))
+        .take(room)
+        .map(|q| Question {
+            id: q.id.clone(),
+            label: q.label.clone(),
+            summary: q.summary.clone(),
+            instructions: q.instructions.clone(),
+            enabled,
+            builtin: true,
+        })
+        .collect();
+    stored.splice(at..at, missing);
+    stored
+}
+
 /// `normalizeQuestions(raw)`.
 fn normalize_questions(b: &JevBuiltins, raw: &Value) -> Vec<Question> {
     if let Some(stored) = clean_questions(b, raw.get("questions")) {
-        return stored
+        return replace_placeholder(b, stored)
             .into_iter()
             .map(|q| refresh_builtin_question(b, q))
             .collect();

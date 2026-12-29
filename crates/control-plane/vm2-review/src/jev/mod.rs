@@ -11,6 +11,7 @@ pub mod config;
 pub mod errors;
 pub mod health;
 pub mod http;
+pub mod question_bank;
 pub mod scope;
 pub mod strike;
 pub mod usage;

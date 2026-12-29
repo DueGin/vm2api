@@ -7,8 +7,8 @@
 //! - CPU-heavy V8 regex, MinHash, and policy-document assembly run on a dedicated `rayon` pool
 //!   inside `vm2_jscompat::regexp::with_step_limit(RULE_STEP_LIMIT, ...)` (step budget trips map
 //!   to HTTP 529 `policy_judge_busy`).
-//! - Missing or invalid external `jev-builtins.json` degrades gracefully via
-//!   `JevBuiltins::fallback_graceful()` — never blocks `kin-gateway` startup.
+//! - The JEV question bank is compiled in (`JevBuiltins::fallback_graceful()`); an external
+//!   `jev-builtins.json` is an optional override and never blocks `kin-gateway` startup.
 //! - Multi-protocol bridge via `gateway-ir::NormalizedFlatRequest` translates OpenAI Chat and
 //!   OpenAI Responses prompts into Anthropic-shaped review bodies for `vm2-review` while keeping
 //!   Gemini native (`gemini-*`) exempt from JEV review (`anti-*` / `ag-*` still reviewed).
@@ -377,8 +377,7 @@ fn headers_map_to_js(headers: &BTreeMap<String, String>, include_device_headers:
     JsValue::Object(obj)
 }
 
-/// Resolve `jev-builtins.json` if present, gracefully falling back to `JevBuiltins::fallback_graceful`
-/// so local/test environments without external builtins never block `kin-gateway` startup.
+/// Load the optional `jev-builtins.json` override; without a usable one the compiled-in bank applies.
 pub fn load_jev_builtins_graceful(project_root: &Path, data_dir: &Path) -> Arc<JevBuiltins> {
     let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
     if let Ok(env_path) = std::env::var("VM2D_JEV_BUILTINS") {
@@ -428,10 +427,13 @@ pub fn load_jev_builtins_graceful(project_root: &Path, data_dir: &Path) -> Arc<J
         }
     }
 
-    tracing::warn!(
-        "jev-builtins.json not found; using graceful built-in fallback (startup unblocked)"
+    let b = JevBuiltins::fallback_graceful();
+    tracing::info!(
+        questions = b.questions.len(),
+        hard_rules = b.hard_rules.len(),
+        "using the compiled-in JEV question bank"
     );
-    Arc::new(JevBuiltins::fallback_graceful())
+    Arc::new(b)
 }
 
 fn load_distill_rules_raw(project_root: &Path) -> Option<JsValue> {

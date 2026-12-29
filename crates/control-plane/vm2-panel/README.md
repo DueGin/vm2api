@@ -139,9 +139,8 @@ TZ=UTC node $G/gen/p10_dash.mjs "$PWD" "$TMP" $G/p10_dash.json
    traits reset call `teardown(vm, destroy)` with `teardown_confirmed` only on an Engine 404 (H2).
 
 
-P5 integration (vm2d): build `P5Deps` with the shared `RiskWriter`, `JevBuiltins` loaded from the
-exported builtins file (`vm2-review/tests/golden/gen/export_jev_builtins.mjs`, deploy it next to
-routing.json as `config/jev-builtins.json`, mode 0600), the `JevClient` (`JevRuntime`), the
+P5 integration (vm2d): build `P5Deps` with the shared `RiskWriter`, `JevBuiltins` (compiled
+in, optionally replaced by `config/jev-builtins.json` next to routing.json), the `JevClient` (`JevRuntime`), the
 `RoutingRuntime` (+ `RoutingHooks` over scheduler / kernels / monitors, `usage` = P4 `UsageDeps`),
 `NotifyService` (+ `NotifyBackend`) and `BackupService` (share `restoring` with `app.restoring`,
 register a `RestoreHook` that reloads routing, risk index, stores and reconciles slots). Wire the JEV
