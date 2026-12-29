@@ -5,6 +5,7 @@ use crate::{
     fifo_diag::FifoDiagnostics,
     lineage::{DiskReport, Head, LineageLease, LineagePolicy, LineageStore},
     mcp_bridge::{FunctionCall, McpBridge},
+    protocol::Usage,
 };
 use dashmap::DashMap;
 use http::StatusCode;
@@ -58,6 +59,10 @@ pub struct ParkedContinuationParts {
     pub head: Head,
     /// Last step id seen in the still unfinished ACP turn.
     pub last_message_id: Option<ForkMessageId>,
+    /// Latest cumulative ACP `turnUsage` observed so far in this unfinished ACP turn.
+    pub latest_turn_usage: Option<Usage>,
+    /// Cumulative ACP `turnUsage` already emitted across earlier tool-call HTTP responses.
+    pub reported_turn_usage: Usage,
     pub fork_capable: bool,
     pub lease: LineageLease,
     pub fifo: FifoDiagnostics,

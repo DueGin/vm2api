@@ -367,6 +367,77 @@ for raw in sys.stdin:
         elif "SHOW" in all_text.rsplit("\n", 1)[-1]:
             emit(text_chunk("SEEN:" + json.dumps(what_the_model_sees())))
             emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif "MODE:TOOL_USAGE_DELTA" in all_text:
+            # Emits exact real agy usage_update frames before each tool step + a split parallel
+            # second call in step 2 (no new LLM inference) + final cumulative turnUsage.
+            def emit_usage(in_tok, out_tok, cache_tok, thought_tok, used_tok):
+                emit({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": Session.sid,
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": used_tok,
+                            "size": 1048576,
+                            "_meta": {
+                                "antigravity": {
+                                    "turnUsage": {
+                                        "inputTokens": in_tok,
+                                        "outputTokens": out_tok,
+                                        "cachedReadTokens": cache_tok,
+                                        "cachedWriteTokens": 0,
+                                        "thoughtTokens": thought_tok,
+                                        "totalTokens": in_tok + out_tok + cache_tok,
+                                    }
+                                }
+                            },
+                        },
+                    },
+                })
+            # Initial placeholder without _meta (must be ignored).
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": Session.sid, "update": {"sessionUpdate": "usage_update", "used": 0, "size": 1048576}},
+            })
+            # Foreign session usage_update must also be ignored!
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "foreign-session-id",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 99999,
+                        "_meta": {"antigravity": {"turnUsage": {"inputTokens": 99999, "outputTokens": 99999}}},
+                    },
+                },
+            })
+            name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]
+            # Step 1: in=1000, cache=200, out=80 (thought=30)
+            emit_usage(1000, 80, 200, 30, 1280)
+            r1 = mcp_call({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": {"step": 1}}})
+            tool_step()
+            # Step 2: cumulative in=1400, cache=1300, out=180 (thought=70) -> delta (400, 1100, 100, 40)
+            emit(chunk("agent_thought_chunk", "step-2-thinking"))
+            emit_usage(1400, 180, 1300, 70, 1600)
+            r2 = mcp_call({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": {"step": 2}}})
+            tool_step()
+            # Step 2b: split call within same planner step (no new usage_update!) -> must emit 0/None delta
+            r2b = mcp_call({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name, "arguments": {"step": 22}}})
+            tool_step()
+            # Step 3: final cumulative in=1800, cache=2700, out=270 (thought=90) -> delta (400, 1400, 90, 20)
+            emit_usage(1800, 270, 2700, 90, 1890)
+            emit(text_chunk("DELTA_DONE:" + r1["result"]["content"][0]["text"] + ":" + r2["result"]["content"][0]["text"] + ":" + r2b["result"]["content"][0]["text"]))
+            emit({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 1800, "outputTokens": 270, "cachedReadTokens": 2700, "thoughtTokens": 90},
+                },
+            })
         elif "MODE:TOOL_LOOP" in all_text:
             # One ACP turn that calls the client three times before answering.
             name = mcp_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"][0]["name"]

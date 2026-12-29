@@ -336,6 +336,10 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     let sse4 = send(pending.clone(), vec![]).await;
     assert!(sse4.contains("\"finishReason\":\"STOP\""), "{sse4}");
     assert!(sse4.contains("\"awaiting_tool_results\":true"), "{sse4}");
+    assert!(
+        sse4.contains("\"promptTokenCount\":10") && sse4.contains("\"usage_complete\":true"),
+        "abandoned tool_use turn must still report its step usage immediately: {sse4}"
+    );
     let rewound = next_turn(&second, &sse2, "c5", "THIRD");
     let sse5 = send(rewound.clone(), vec![]).await;
     assert_eq!(sandbox.model_saw(), ["FIRST", "SECOND", "THIRD"]);
@@ -354,6 +358,10 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     assert!(sse6.contains("\"finishReason\":\"STOP\""), "{sse6}");
     assert!(sse6.contains("\"awaiting_tool_results\":true"), "{sse6}");
     assert!(
+        sse6.contains("\"promptTokenCount\":10") && sse6.contains("\"candidatesTokenCount\":2"),
+        "tool_use turn must report step-1 usageMetadata: {sse6}"
+    );
+    assert!(
         !sse6.contains("\"toolSummary\""),
         "agy-injected toolSummary must be stripped for weather tool: {sse6}"
     );
@@ -364,6 +372,10 @@ async fn real_agy_rewinds_end_to_end_through_the_kernel() {
     });
     let sse7 = send(result.clone(), vec![]).await;
     assert!(text_of(&sse7).contains("ANSWER-"), "{sse7}");
+    assert!(
+        sse7.contains("\"promptTokenCount\":10") && sse7.contains("\"candidatesTokenCount\":2"),
+        "end_turn after tool_use must emit only step-2 delta (10/2, not cumulative 20/4): {sse7}"
+    );
     assert!(sandbox.last_request()["contents"].to_string().contains("BLUE-SKY"));
 
     // New id chosen by the gateway: fork of the fork, after the whole tool turn.

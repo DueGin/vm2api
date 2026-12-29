@@ -1022,6 +1022,30 @@ for raw in sys.stdin:
         assert "toolSummary" not in run_schema.get("properties", {})
         assert "tool_summary" in run_schema.get("properties", {})
         assert "tool_summary" in run_schema.get("required", [])
+        # Emit usage_update right before tools/call (exact real agy ordering).
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_tool_1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 28,
+                    "size": 1048576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 20,
+                                "outputTokens": 8,
+                                "cachedReadTokens": 5,
+                                "thoughtTokens": 3,
+                            }
+                        }
+                    },
+                },
+            },
+        }) + "\n")
+        sys.stdout.flush()
         r1 = mcp_post({
             "jsonrpc": "2.0",
             "id": 3,
@@ -1049,7 +1073,7 @@ for raw in sys.stdin:
             "id": mid,
             "result": {
                 "stopReason": "end_turn",
-                "_meta": {"antigravity": {"turnUsage": {"inputTokens": 30, "outputTokens": 12}}},
+                "_meta": {"antigravity": {"turnUsage": {"inputTokens": 30, "outputTokens": 15, "cachedReadTokens": 25, "thoughtTokens": 5}}},
             },
         }) + "\n")
         sys.stdout.flush()
@@ -1278,6 +1302,18 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
     let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
     assert_eq!(args["CommandLine"], "echo ok");
     assert_eq!(args["toolSummary"], "Echo ok");
+    let usage1 = ev1
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            FlatStreamEvent::Usage(u) => Some(u.clone()),
+            _ => None,
+        })
+        .expect("turn 1 tool_use must emit per-step Usage");
+    assert_eq!(usage1.input_tokens, Some(20));
+    assert_eq!(usage1.output_tokens, Some(8));
+    assert_eq!(usage1.cache_read_input_tokens, Some(5));
+    assert_eq!(usage1.reasoning_tokens, Some(3));
 
     // Turn 2: supply functionResponse -> resumes parked MCP continuation -> decodes to EndTurn!
     let turn2_contents = vec![
@@ -1336,6 +1372,18 @@ async fn craggemini_client_and_gemini_decoder_complete_open_agy_tool_call_roundt
         )),
         "turn 2 must stop with EndTurn: {ev2:?}"
     );
+    let usage2 = ev2
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            FlatStreamEvent::Usage(u) => Some(u.clone()),
+            _ => None,
+        })
+        .expect("turn 2 end_turn must emit incremental Usage delta");
+    assert_eq!(usage2.input_tokens, Some(10));
+    assert_eq!(usage2.output_tokens, Some(7));
+    assert_eq!(usage2.cache_read_input_tokens, Some(20));
+    assert_eq!(usage2.reasoning_tokens, Some(2));
 
     ctrl_task.abort();
     server_task.abort();

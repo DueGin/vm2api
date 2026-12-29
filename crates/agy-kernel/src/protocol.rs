@@ -201,6 +201,37 @@ pub struct Usage {
     pub thinking_tokens: u64,
 }
 
+impl Usage {
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_read_input_tokens == 0
+            && self.thinking_tokens == 0
+    }
+
+    /// Incremental usage since `prior` within a cumulative ACP `session/prompt` turn.
+    pub fn delta_since(&self, prior: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(prior.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(prior.output_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .saturating_sub(prior.cache_read_input_tokens),
+            thinking_tokens: self.thinking_tokens.saturating_sub(prior.thinking_tokens),
+        }
+    }
+
+    /// Monotonically advances a cumulative watermark from a newer snapshot.
+    pub fn advance_from(&mut self, cumulative: &Self) {
+        self.input_tokens = self.input_tokens.max(cumulative.input_tokens);
+        self.output_tokens = self.output_tokens.max(cumulative.output_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .max(cumulative.cache_read_input_tokens);
+        self.thinking_tokens = self.thinking_tokens.max(cumulative.thinking_tokens);
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderResult {
     pub conversation_id: String,
@@ -1453,6 +1484,62 @@ mod tests {
                 output_tokens: 7,
                 cache_read_input_tokens: 4,
                 thinking_tokens: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn usage_delta_and_usage_update_parsing_match_real_agy_wire() {
+        // Initial zero placeholder emitted by agy at turn start has no _meta.antigravity.turnUsage.
+        assert!(parse_usage_from_acp(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 0,
+            "size": 1048576
+        }))
+        .is_none());
+
+        let step1 = parse_usage_from_acp(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 1280,
+            "size": 1048576,
+            "_meta": {"antigravity": {"turnUsage": {
+                "inputTokens": 1000, "outputTokens": 80, "cachedReadTokens": 200, "thoughtTokens": 30
+            }}}
+        }))
+        .unwrap();
+        let step2_cum = parse_usage_from_acp(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 1600,
+            "size": 1048576,
+            "_meta": {"antigravity": {"turnUsage": {
+                "inputTokens": 1400, "outputTokens": 180, "cachedReadTokens": 1300, "thoughtTokens": 70
+            }}}
+        }))
+        .unwrap();
+        let mut reported = Usage::default();
+        let d1 = step1.delta_since(&reported);
+        reported.advance_from(&step1);
+        assert_eq!(
+            d1,
+            Usage {
+                input_tokens: 1000,
+                output_tokens: 80,
+                cache_read_input_tokens: 200,
+                thinking_tokens: 30,
+            }
+        );
+        // Same-step repeated call yields zero delta.
+        assert!(step1.delta_since(&reported).is_zero());
+
+        let d2 = step2_cum.delta_since(&reported);
+        reported.advance_from(&step2_cum);
+        assert_eq!(
+            d2,
+            Usage {
+                input_tokens: 400,
+                output_tokens: 100,
+                cache_read_input_tokens: 1100,
+                thinking_tokens: 40,
             }
         );
     }

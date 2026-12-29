@@ -606,6 +606,26 @@ fn model_update(message: &Value) -> Option<&Value> {
     matches!(kind, "agent_message_chunk" | "agent_thought_chunk").then_some(update)
 }
 
+/// Extracts cumulative ACP `turnUsage` from `session/update` (`sessionUpdate == "usage_update"`).
+fn parse_usage_update(acp_session_id: &str, message: &Value) -> Option<Usage> {
+    if message.get("method").and_then(Value::as_str) != Some("session/update") {
+        return None;
+    }
+    let foreign = message
+        .pointer("/params/sessionId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != acp_session_id);
+    if foreign {
+        return None;
+    }
+    let params = message.get("params")?;
+    let update = params.get("update").unwrap_or(params);
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+        return None;
+    }
+    parse_usage_from_acp(update)
+}
+
 /// What the model has produced for the current HTTP request.
 #[derive(Default)]
 struct TurnOutput {
@@ -616,11 +636,17 @@ struct TurnOutput {
     emitted: SegmentBuilder,
     /// Last valid step id of the ACP turn, which may span several HTTP requests.
     last_message_id: Option<ForkMessageId>,
+    /// Latest cumulative ACP `turnUsage` observed via `usage_update` in the current prompt turn.
+    latest_turn_usage: Option<Usage>,
+    /// Cumulative ACP `turnUsage` already emitted across earlier `tool_use` responses in this
+    /// prompt turn so subsequent steps emit only their incremental delta.
+    reported_turn_usage: Usage,
 }
 
 impl TurnOutput {
     /// Encodes one ACP notification for the client, withholding a possible failure notice.
     fn absorb(&mut self, acp_session_id: &str, message: &Value) -> Option<String> {
+        self.record_usage_update(acp_session_id, message);
         let output = parse_acp_update(message);
         self.record_message_id(acp_session_id, message);
         let notice = match output {
@@ -647,6 +673,28 @@ impl TurnOutput {
             ModelOutput::Image { mime, data } => self.emitted.push_media(mime, data),
         }
         Some(released.unwrap_or_default() + &output.encode())
+    }
+
+    fn record_usage_update(&mut self, acp_session_id: &str, message: &Value) {
+        if let Some(usage) = parse_usage_update(acp_session_id, message) {
+            match self.latest_turn_usage.as_mut() {
+                Some(cur) => cur.advance_from(&usage),
+                None => self.latest_turn_usage = Some(usage),
+            }
+        }
+    }
+
+    /// Computes and commits the incremental usage delta for the current HTTP response.
+    ///
+    /// When `final_total` is `Some` (`session/prompt` completed), it takes precedence over
+    /// intermediate `usage_update` snapshots. Returns `None` when no usage has been observed or
+    /// when the cumulative total did not advance since the previous emitted step (e.g. a second
+    /// split response from a parallel tool-call batch within the same planner step).
+    fn take_step_usage(&mut self, final_total: Option<Usage>) -> Option<Usage> {
+        let total = final_total.or_else(|| self.latest_turn_usage.clone())?;
+        let delta = total.delta_since(&self.reported_turn_usage);
+        self.reported_turn_usage.advance_from(&total);
+        (!delta.is_zero()).then_some(delta)
     }
 
     fn release_notice(&mut self) -> Option<String> {
@@ -686,6 +734,7 @@ enum TurnItem {
         /// Model output emitted before the calls but not yet streamed to the client.
         leading_chunks: Vec<String>,
         calls: Vec<FunctionCall>,
+        usage: Option<Usage>,
     },
     Finished {
         trailing_chunks: Vec<String>,
@@ -840,14 +889,16 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
                             }
                         }
                     }
-                    // The call arrives over HTTP while its preceding text arrives over stdout.
-                    // Flush that text now, or it would only surface after the tool result.
+                    // The call arrives over HTTP while its preceding text and `usage_update` arrive
+                    // over stdout. Flush them now so this HTTP response carries the exact step delta.
                     let mut leading_chunks = drain_buffered_chunks(ctx);
                     leading_chunks.extend(ctx.output.release_notice());
                     ctx.output.record_calls(&batch);
+                    let usage = ctx.output.take_step_usage(None);
                     return TurnItem::ToolCalls {
                         leading_chunks,
                         calls: batch,
+                        usage,
                     };
                 } else {
                     ctx.call_rx = None;
@@ -889,14 +940,15 @@ async fn poll_next_item(ctx: &mut ActiveStreamContext, wait_budget: Duration) ->
                         }
                         ctx.clean_end = raw_stop == Some("end_turn");
                         let stop_reason = map_acp_stop_reason(raw_stop);
-                        let usage = parse_usage_from_acp(&result);
+                        let raw_usage = parse_usage_from_acp(&result);
                         if let Some(text) = ctx.output.held_notice.as_deref() {
                             // agy reports a dead turn as chat text plus `end_turn`. Real model
                             // output always comes with usage; an executor error never is one.
-                            if usage.is_none() || is_executor_error(text) {
+                            if raw_usage.is_none() || is_executor_error(text) {
                                 return TurnItem::Failed(failure_notice_error(text));
                             }
                         }
+                        let usage = ctx.output.take_step_usage(raw_usage);
                         trailing_chunks.extend(ctx.output.release_notice());
                         return TurnItem::Finished {
                             trailing_chunks,
@@ -1343,6 +1395,8 @@ async fn infer(
             event_rx: parts.event_rx,
             output: TurnOutput {
                 last_message_id: parts.last_message_id,
+                latest_turn_usage: parts.latest_turn_usage,
+                reported_turn_usage: parts.reported_turn_usage,
                 ..TurnOutput::default()
             },
             input_hash,
@@ -1643,6 +1697,7 @@ async fn infer(
         TurnItem::ToolCalls {
             leading_chunks,
             calls,
+            usage,
         } => {
             let mut frames = leading_chunks;
             for call in &calls {
@@ -1652,18 +1707,18 @@ async fn infer(
                     call.arguments.clone(),
                 ));
             }
-            // Emit terminal finishReason so gateway's GeminiUpstreamEventDecoder completes
-            // the tool-call turn cleanly (`FlatStopReason::ToolUse`) instead of failing closed
-            // as a truncated stream.
-            frames.push(gemini_finish_event("STOP", None));
+            // Emit terminal finishReason (with incremental step usage when available) so
+            // gateway's GeminiUpstreamEventDecoder completes the tool-call turn cleanly
+            // (`FlatStopReason::ToolUse`) and bills/logs this step immediately.
+            frames.push(gemini_finish_event("STOP", usage.as_ref()));
             let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
             frames.push(encode_provider_result(&ProviderResult {
                 conversation_id: stream_ctx.public_conversation_id.clone(),
                 response_id,
                 reported_model: stream_ctx.reported_model.clone(),
                 awaiting_tool_results: true,
-                usage: None,
-                usage_complete: false,
+                usage_complete: usage.is_some(),
+                usage,
             }));
             let total_bytes: usize = frames.iter().map(String::len).sum();
             if frames.iter().any(|f| f.len() > stream_ctx.max_event_bytes)
@@ -1783,6 +1838,7 @@ async fn infer(
                 TurnItem::ToolCalls {
                     leading_chunks,
                     calls,
+                    usage,
                 } => {
                     let mut disconnected = false;
                     let call_frames = calls.iter().map(|call| {
@@ -1795,7 +1851,7 @@ async fn infer(
                     for frame in leading_chunks
                         .into_iter()
                         .chain(call_frames)
-                        .chain(std::iter::once(gemini_finish_event("STOP", None)))
+                        .chain(std::iter::once(gemini_finish_event("STOP", usage.as_ref())))
                     {
                         if frame.len() > ctx.max_event_bytes
                             || ctx.emitted_bytes.saturating_add(frame.len())
@@ -1829,8 +1885,8 @@ async fn infer(
                             response_id,
                             reported_model: ctx.reported_model.clone(),
                             awaiting_tool_results: true,
-                            usage: None,
-                            usage_complete: false,
+                            usage_complete: usage.is_some(),
+                            usage,
                         }))))
                         .await
                         .is_err()
@@ -2157,6 +2213,8 @@ async fn park_tool_ctx(mut ctx: ActiveStreamContext) {
                 done_rx: ctx.done_rx,
                 head,
                 last_message_id: ctx.output.last_message_id,
+                latest_turn_usage: ctx.output.latest_turn_usage,
+                reported_turn_usage: ctx.output.reported_turn_usage,
                 fork_capable: ctx.fork_capable,
                 lease: ctx.lease,
                 fifo: ctx.fifo,

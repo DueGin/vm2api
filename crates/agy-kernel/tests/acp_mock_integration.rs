@@ -2066,3 +2066,142 @@ async fn phase2_tool_call_after_visible_text_emits_finish_reason_and_resumes() {
 
     state.accounts.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn per_step_usage_update_emits_exact_deltas_without_double_counting() {
+    let fx = TestFixture::new(&["acct1"]);
+    let state = ServerState::new(fx.config.clone());
+    let app = server::router(state.clone());
+
+    let extract_call_id = |sse: &str| {
+        sse_data(sse)
+            .find_map(|v| {
+                v["candidates"][0]["content"]["parts"][0]["functionCall"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .expect("call_id in functionCall SSE")
+    };
+    let extract_usage_meta = |sse: &str| {
+        sse_data(sse)
+            .find_map(|v| v.get("usageMetadata").cloned())
+    };
+    let extract_provider_result = |sse: &str| -> Value {
+        let block = sse
+            .split("\n\n")
+            .find(|b| b.contains("event: kin_provider_result"))
+            .expect("kin_provider_result block");
+        let data = block
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("data line");
+        serde_json::from_str(data).unwrap()
+    };
+
+    // Turn 1 (Phase 1 tool_use): exact Step 1 tokens (in=1000, cache=200, out=80, think=30).
+    let mut req1 = turn_request("req-delta-1", "conv-delta", "MODE:TOOL_USAGE_DELTA");
+    req1["body"]["tools"] = client_tools();
+    let (s1, sse1) = post_json(&app, ACCT1, req1, &[]).await;
+    assert_eq!(s1, StatusCode::OK, "{sse1}");
+    assert_eq!(
+        extract_usage_meta(&sse1),
+        Some(json!({
+            "promptTokenCount": 1200,
+            "candidatesTokenCount": 50,
+            "cachedContentTokenCount": 200,
+            "thoughtsTokenCount": 30
+        }))
+    );
+    let pr1 = extract_provider_result(&sse1);
+    assert_eq!(pr1["awaiting_tool_results"], true);
+    assert_eq!(pr1["usage_complete"], true);
+    assert_eq!(
+        pr1["usage"],
+        json!({"input_tokens": 1000, "output_tokens": 80, "cache_read_input_tokens": 200, "thinking_tokens": 30})
+    );
+
+    // Turn 2 (Phase 2 thought + tool_use): exact Step 2 delta (in=400, cache=1100, out=100, think=40).
+    let c1 = extract_call_id(&sse1);
+    let (s2, sse2) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-delta-2", "conv-delta", &c1),
+        &[],
+    )
+    .await;
+    assert_eq!(s2, StatusCode::OK, "{sse2}");
+    assert_eq!(
+        extract_usage_meta(&sse2),
+        Some(json!({
+            "promptTokenCount": 1500,
+            "candidatesTokenCount": 60,
+            "cachedContentTokenCount": 1100,
+            "thoughtsTokenCount": 40
+        }))
+    );
+    let pr2 = extract_provider_result(&sse2);
+    assert_eq!(pr2["awaiting_tool_results"], true);
+    assert_eq!(pr2["usage_complete"], true);
+    assert_eq!(
+        pr2["usage"],
+        json!({"input_tokens": 400, "output_tokens": 100, "cache_read_input_tokens": 1100, "thinking_tokens": 40})
+    );
+
+    // Turn 2b (split parallel tool call within same planner step): zero delta -> no duplicate billing!
+    let c2 = extract_call_id(&sse2);
+    let (s2b, sse2b) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-delta-2b", "conv-delta", &c2),
+        &[],
+    )
+    .await;
+    assert_eq!(s2b, StatusCode::OK, "{sse2b}");
+    assert_eq!(extract_usage_meta(&sse2b), None, "same-step split must not double-bill: {sse2b}");
+    let pr2b = extract_provider_result(&sse2b);
+    assert_eq!(pr2b["awaiting_tool_results"], true);
+    assert_eq!(pr2b["usage_complete"], false);
+    assert!(pr2b.get("usage").is_none());
+
+    // Turn 3 (end_turn): exact Step 3 delta (in=400, cache=1400, out=90, think=20).
+    let c2b = extract_call_id(&sse2b);
+    let (s3, sse3) = post_json(
+        &app,
+        ACCT1,
+        continuation_request("req-delta-3", "conv-delta", &c2b),
+        &[],
+    )
+    .await;
+    assert_eq!(s3, StatusCode::OK, "{sse3}");
+    assert!(sse3.contains("DELTA_DONE:"), "{sse3}");
+    assert_eq!(
+        extract_usage_meta(&sse3),
+        Some(json!({
+            "promptTokenCount": 1800,
+            "candidatesTokenCount": 70,
+            "cachedContentTokenCount": 1400,
+            "thoughtsTokenCount": 20
+        }))
+    );
+    let pr3 = extract_provider_result(&sse3);
+    assert_eq!(pr3["awaiting_tool_results"], false);
+    assert_eq!(pr3["usage_complete"], true);
+    assert_eq!(
+        pr3["usage"],
+        json!({"input_tokens": 400, "output_tokens": 90, "cache_read_input_tokens": 1400, "thinking_tokens": 20})
+    );
+
+    // Exact sum across all 4 HTTP responses equals agy's authoritative turnUsage (1800, 270, 2700, 90).
+    let sum = |field: &str| -> u64 {
+        [&pr1, &pr2, &pr2b, &pr3]
+            .into_iter()
+            .filter_map(|p| p["usage"][field].as_u64())
+            .sum()
+    };
+    assert_eq!(sum("input_tokens"), 1800);
+    assert_eq!(sum("output_tokens"), 270);
+    assert_eq!(sum("cache_read_input_tokens"), 2700);
+    assert_eq!(sum("thinking_tokens"), 90);
+
+    state.accounts.shutdown_all().await;
+}
