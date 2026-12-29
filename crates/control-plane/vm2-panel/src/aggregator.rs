@@ -76,7 +76,8 @@ const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const FABLE_PRED_SQL: &str =
     "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'";
-const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
+const GEMINI_USAGE_VIA_LIST_SQL: &str =
+    "('craggemini', 'open-agy', 'gemini_api_key', 'gemini-images')";
 const LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))";
 const HAS_NEGATIVE_PRED: &str = "(COALESCE(u.input_tokens, 0) < 0 OR COALESCE(u.output_tokens, 0) < 0 OR COALESCE(u.cache_read_tokens, 0) < 0 OR COALESCE(u.cache_creation_tokens, 0) < 0 OR COALESCE(u.input_cost, 0) < 0 OR COALESCE(u.output_cost, 0) < 0 OR COALESCE(u.cache_read_cost, 0) < 0 OR COALESCE(u.cache_creation_cost, 0) < 0 OR COALESCE(u.total_cost, 0) < 0)";

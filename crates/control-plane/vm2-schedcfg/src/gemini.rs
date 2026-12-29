@@ -43,6 +43,19 @@ pub fn gemini_turn_binding(env: &Value) -> Value {
     if let Some(generation) = env.get("credential_generation") {
         binding["credential_generation"] = generation.clone();
     }
+    let backend = env
+        .get("kernel_backend")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            env.pointer("/inference_binding/mode")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim);
+    if backend.is_some_and(|b| {
+        b.eq_ignore_ascii_case("open_agy") || b.eq_ignore_ascii_case("open-agy")
+    }) {
+        binding["kernel_backend"] = Value::String("open_agy".to_owned());
+    }
     binding
 }
 

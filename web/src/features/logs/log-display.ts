@@ -853,6 +853,7 @@ const VIA_LABELS: Record<string, string> = {
   'api-direct': 'API 直连 (api-direct)',
   craggemini: 'CRAGGemini (craggemini)',
   'crag-gemini': 'CRAGGemini (crag-gemini)',
+  'open-agy': 'Open AGY (open-agy)',
   gemini_api_key: 'Gemini API Key (gemini_api_key)',
   'codex-search': 'Codex 搜索 (codex-search)',
   'codex-images': 'Codex 图像 (codex-images)',

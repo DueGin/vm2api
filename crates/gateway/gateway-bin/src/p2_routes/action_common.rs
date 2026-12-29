@@ -1382,6 +1382,7 @@ pub(super) async fn record_action_billing_and_log(
             .and_then(extract_upstream_error_type)
     };
     let is_gemini_via = via.eq_ignore_ascii_case("craggemini")
+        || via.eq_ignore_ascii_case("open-agy")
         || via.eq_ignore_ascii_case("gemini-images")
         || via.eq_ignore_ascii_case("gemini_api_key");
     let logged_vm_id = vm_id.and_then(|v| {

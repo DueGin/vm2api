@@ -3127,6 +3127,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         credential_generation: None,
         api_key: false,
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
+        ..Default::default()
     };
     let clock = Arc::new(ManualClock::new(100_000));
     let billing = Arc::new(super::billing_crag_and_audit::CaptureBillingAuthStore::new());
@@ -3898,6 +3899,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                 credential_generation: None,
                 api_key: false,
                 resources: vec![],
+                ..Default::default()
             },
         );
         bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));

@@ -26,8 +26,7 @@ use super::{
     enqueue_client_cancelled_usage_log, evaluate_gemini_tool_continuation, flush_stream_tail,
     is_valid_gemini_conversation_id, json, mpsc, observe_stream_events_for_log,
     prepare_stream_terminal_frame, quota_reads, record_session_last_message_id,
-    record_usage_and_billing_standalone, session_id_for_log, target_channel_via,
-    valid_utf8_prefix_len,
+    record_usage_and_billing_standalone, session_id_for_log, valid_utf8_prefix_len,
 };
 
 fn mark_gemini_stream_conv_conflicted(
@@ -64,6 +63,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) acct_id_str: String,
     pub(super) raw_logged_usage_account_id: String,
     pub(super) target_channel: TargetChannel,
+    pub(super) via_str: &'static str,
     pub(super) attempt_count_val: i32,
     pub(super) attempt_no_val: i32,
     pub(super) attempt_started_ms_val: u64,
@@ -131,6 +131,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         acct_id_str,
         raw_logged_usage_account_id,
         target_channel,
+        via_str,
         attempt_count_val,
         attempt_no_val,
         attempt_started_ms_val,
@@ -196,7 +197,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
                 Some(raw_logged_vm_id.as_str()),
                 Some(acct_id_str.as_str()),
                 Some(raw_logged_usage_account_id.as_str()),
-                Some(target_channel_via(target_channel)),
+                Some(via_str),
                 attempt_count_val,
                 Some(CommittedCancelAttempt {
                     attempt_no: attempt_no_val,
@@ -634,6 +635,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         total_ms,
         jev_state_clone.as_deref(),
         UnifiedUsageLogMeta {
+            via_override: Some(via_str),
             overload: None,
             client_session_id: client_session_clone,
             scheduler_session_id: scheduler_session_clone,
@@ -689,6 +691,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) acct_id_str: String,
     pub(super) conv_logged_usage_account_id: String,
     pub(super) target_channel: TargetChannel,
+    pub(super) via_str: &'static str,
     pub(super) attempt_count_val: i32,
     pub(super) attempt_no_val: i32,
     pub(super) attempt_started_ms_val: u64,
@@ -1077,6 +1080,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         acct_id_str,
         conv_logged_usage_account_id,
         target_channel,
+        via_str,
         attempt_count_val,
         attempt_no_val,
         attempt_started_ms_val,
@@ -1185,7 +1189,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             Some(conv_logged_vm_id.as_str()),
             Some(acct_id_str.as_str()),
             Some(conv_logged_usage_account_id.as_str()),
-            Some(target_channel_via(target_channel)),
+            Some(via_str),
             attempt_count_val,
             Some(CommittedCancelAttempt {
                 attempt_no: attempt_no_val,
@@ -2238,6 +2242,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                 total_ms,
                 jev_state_clone.as_deref(),
                 UnifiedUsageLogMeta {
+                    via_override: Some(via_str),
                     overload: codex_receipt
                         .and_then(|receipt| receipt.error(stream_error_code.as_deref()?)),
                     client_session_id: client_session_clone,

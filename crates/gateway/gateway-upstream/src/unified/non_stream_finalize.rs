@@ -435,6 +435,7 @@ impl FailoverRunner {
             deadline,
             inflight_token.clone(),
             UnifiedUsageLogMeta {
+                via_override: cancel_state.via_str,
                 overload: None,
                 client_session_id: effective_client_session_id.clone(),
                 scheduler_session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
@@ -726,6 +727,7 @@ impl FailoverRunner {
                     deadline,
                     inflight_token.clone(),
                     UnifiedUsageLogMeta {
+                        via_override: cancel_state.via_str,
                         overload: None,
                         client_session_id: facts.session_key.clone(),
                         scheduler_session_id: effective_pre_session_id

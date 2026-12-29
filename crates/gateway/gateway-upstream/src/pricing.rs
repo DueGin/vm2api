@@ -2958,12 +2958,13 @@ pub fn normalize_openai_service_tier(raw: Option<&str>) -> Option<&'static str> 
 }
 
 /// Channel-specific billing multiplier (`pricing.mjs:channelBillingMultiplier`).
-/// Gemini OAuth (`via == "craggemini" || via == "gemini-images" || auth_method == "oauth"`)
+/// Gemini OAuth (`via == "craggemini" || via == "open-agy" || via == "gemini-images" || auth_method == "oauth"`)
 /// bills `gemini-4-carbon` at `3×`.
 pub fn channel_billing_multiplier(pricing_key: &str, channel: &PricingChannelContext) -> f64 {
     let via = channel.via.as_deref().unwrap_or("").trim();
     let auth = channel.auth_method.as_deref().unwrap_or("").trim();
     let is_gemini_oauth = via.eq_ignore_ascii_case("craggemini")
+        || via.eq_ignore_ascii_case("open-agy")
         || via.eq_ignore_ascii_case("gemini-images")
         || auth.eq_ignore_ascii_case("oauth");
     if is_gemini_oauth && pricing_key == "gemini-4-carbon" {
@@ -4425,6 +4426,16 @@ mod tests {
                 "gemini-4-carbon",
                 &PricingChannelContext {
                     via: Some("gemini-images".to_owned()),
+                    auth_method: None,
+                },
+            ),
+            3.0
+        );
+        assert_eq!(
+            channel_billing_multiplier(
+                "gemini-4-carbon",
+                &PricingChannelContext {
+                    via: Some("open-agy".to_owned()),
                     auth_method: None,
                 },
             ),

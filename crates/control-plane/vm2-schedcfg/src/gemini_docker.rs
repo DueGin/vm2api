@@ -367,6 +367,17 @@ mod tests {
         assert_eq!(row["schedulable"], true);
         assert_eq!(row["crag_license_ok"], true);
         assert_eq!(row["model_allowlist"], json!([]));
+
+        let host_open_agy_binding = crate::gemini::gemini_turn_binding(&json!({
+            "id": "gemini-host-1",
+            "kernel_backend": "open_agy",
+        }));
+        assert_eq!(host_open_agy_binding["kernel_backend"], json!("open_agy"));
+        let host_crag_binding = crate::gemini::gemini_turn_binding(&json!({
+            "id": "gemini-host-2",
+            "inference_binding": { "mode": "crag_subscription" },
+        }));
+        assert!(host_crag_binding.get("kernel_backend").is_none());
     }
 
     #[test]

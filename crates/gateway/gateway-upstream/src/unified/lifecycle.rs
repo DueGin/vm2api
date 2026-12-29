@@ -824,7 +824,7 @@ pub(super) fn enqueue_client_cancelled_usage_log(
                 }
                 cloned
             });
-            let channel_via = target_channel_via(b.target_channel);
+            let channel_via = via_str.unwrap_or_else(|| target_channel_via(b.target_channel));
             let effective_service_tier =
                 super::billing_and_logging::resolve_effective_billing_service_tier(
                     b.target_channel,

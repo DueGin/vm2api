@@ -782,6 +782,7 @@ describe('in-flight log helpers and stable row key', () => {
     expect(viaLabel('codex-uds')).toBe('Codex 内核 (codex-uds)')
     expect(viaLabel('api-direct')).toBe('API 直连 (api-direct)')
     expect(viaLabel('craggemini')).toBe('CRAGGemini (craggemini)')
+    expect(viaLabel('open-agy')).toBe('Open AGY (open-agy)')
     expect(viaLabel('gemini_api_key')).toBe('Gemini API Key (gemini_api_key)')
     expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
     expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')

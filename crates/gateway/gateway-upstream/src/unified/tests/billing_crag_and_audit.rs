@@ -4630,6 +4630,7 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
                 credential_generation: None,
                 api_key: false,
                 resources: vec![crate::gemini_turn::digest("proxy:proxy-1")],
+                ..Default::default()
             },
         );
         engine.bootstrap(BootstrapRequest {
@@ -5548,4 +5549,125 @@ pub(super) async fn codex_billing_canonicalizes_openai_usage_account_and_fast_al
     );
     assert_eq!(cancel_rows[0].service_tier.as_deref(), Some("fast"));
     assert!((cancel_rows[0].total_cost.unwrap_or(0.0) - 2.025).abs() < 1e-6);
+}
+
+pub(super) async fn open_agy_via_selection_and_billing_override() {
+    let docker_vm = gateway_store::VmRuntimeRecord {
+        vm_id: CompactString::const_new("vm-01"),
+        node_key: CompactString::const_new("gemini_env:vm-01"),
+        dataplane: CompactString::const_new("open_agy"),
+        is_docker_gemini_slot: true,
+        ..Default::default()
+    };
+    let host_open_agy_vm = gateway_store::VmRuntimeRecord {
+        vm_id: CompactString::const_new("gemini-host-1"),
+        node_key: CompactString::const_new("gemini_env:gemini-host-1"),
+        dataplane: CompactString::const_new("open_agy"),
+        is_docker_gemini_slot: false,
+        ..Default::default()
+    };
+    let closed_crag_vm = gateway_store::VmRuntimeRecord {
+        vm_id: CompactString::const_new("gemini-crag-1"),
+        node_key: CompactString::const_new("gemini_env:gemini-crag-1"),
+        dataplane: CompactString::const_new("crag"),
+        is_docker_gemini_slot: false,
+        ..Default::default()
+    };
+    let open_agy_binding = scheduler_proto::GeminiTurnBinding {
+        kernel_backend: Some("open_agy".to_owned()),
+        ..Default::default()
+    };
+    let closed_binding = scheduler_proto::GeminiTurnBinding::default();
+
+    assert_eq!(
+        target_channel_via_for_slot(TargetChannel::GeminiCrag, Some(&docker_vm), None),
+        "open-agy"
+    );
+    assert_eq!(
+        target_channel_via_for_slot(TargetChannel::GeminiCrag, Some(&host_open_agy_vm), None),
+        "open-agy"
+    );
+    assert_eq!(
+        target_channel_via_for_slot(TargetChannel::GeminiCrag, None, Some(&open_agy_binding)),
+        "open-agy"
+    );
+    assert_eq!(
+        target_channel_via_for_slot(
+            TargetChannel::GeminiCrag,
+            Some(&closed_crag_vm),
+            Some(&closed_binding)
+        ),
+        "craggemini"
+    );
+    assert_eq!(
+        target_channel_via_for_slot(TargetChannel::GoogleAiPlan, Some(&docker_vm), None),
+        "google-ai-plan"
+    );
+
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+    let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+    let ctx = UnifiedRequestContext {
+        request_id: CompactString::const_new("req_open_agy_via_200"),
+        api_key: gateway_store::ApiKeyAuthRecord {
+            id: CompactString::const_new("key-open-agy"),
+            owner_id: Some(CompactString::const_new("user-1")),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        endpoint_kind: InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse"
+                .to_owned(),
+        },
+        method: "POST".to_owned(),
+        path: "/v1beta/models/gemini-4-carbon:streamGenerateContent".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(b"{}"),
+        client_ip: Some(CompactString::const_new("127.0.0.1")),
+        device_id: None,
+    };
+    let usage = gateway_ir::FlatUsage {
+        input_tokens: Some(1_000_000),
+        output_tokens: Some(0),
+        ..Default::default()
+    };
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store_dyn,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &ctx,
+        None,
+        "gemini-4-carbon",
+        "gemini-4-carbon",
+        "vm-01",
+        "acct-vm-01",
+        TargetChannel::GeminiCrag,
+        &usage,
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        false,
+        None,
+        120,
+        None,
+        UnifiedUsageLogMeta {
+            via_override: Some("open-agy"),
+            final_state: "verified",
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].via.as_deref(), Some("open-agy"));
+    assert_eq!(rows[0].vm_id.as_deref(), Some("gemini:vm-01"));
+    assert!(
+        (rows[0].total_cost.unwrap_or(0.0) - 12.0).abs() < 1e-6,
+        "expected 3x Gemini OAuth carbon cost ($12.0), got {:?}",
+        rows[0].total_cost
+    );
 }

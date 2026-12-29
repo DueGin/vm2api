@@ -621,6 +621,8 @@ pub struct GeminiTurnBinding {
     pub api_key: bool,
     #[serde(default)]
     pub resources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_backend: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

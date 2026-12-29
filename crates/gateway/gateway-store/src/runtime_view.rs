@@ -936,7 +936,21 @@ pub fn parse_vm_runtime_record(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown"),
     );
-    let dataplane = if is_docker_gemini_slot {
+    let is_open_agy_host_env = is_gemini_env
+        && obj
+            .get("kernel_backend")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("dataplane").and_then(|v| v.as_str()))
+            .or_else(|| {
+                obj.get("inference_binding")
+                    .and_then(|b| b.get("mode"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .is_some_and(|b| {
+                b.eq_ignore_ascii_case("open_agy") || b.eq_ignore_ascii_case("open-agy")
+            });
+    let dataplane = if is_docker_gemini_slot || is_open_agy_host_env {
         CompactString::const_new("open_agy")
     } else {
         resolve_vm_dataplane(obj.get("dataplane").and_then(|v| v.as_str()), routing)
@@ -2577,6 +2591,14 @@ mod tests {
             assert!(!rec.is_docker_gemini_slot);
             assert_eq!(rec.node_key, "gemini_env:env-1");
         }
+        let host_open_agy = parse(serde_json::json!({
+            "id": "env-open-agy",
+            "node_type": "gemini_env",
+            "kernel_backend": "open_agy"
+        }));
+        assert!(!host_open_agy.is_docker_gemini_slot);
+        assert_eq!(host_open_agy.node_key, "gemini_env:env-open-agy");
+        assert_eq!(host_open_agy.dataplane, "open_agy");
         let claude = parse(serde_json::json!({"id":"cc","platform":"anthropic","runtime":{"type":"docker"}}));
         assert!(!claude.is_docker_gemini_slot);
         assert_eq!(claude.node_key, "claude_vm:cc");

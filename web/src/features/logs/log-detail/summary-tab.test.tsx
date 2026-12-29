@@ -319,6 +319,23 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('{&quot;reason&quot;:&quot;timeout&quot;}')
     expect(html).toContain('正常结束 (end_turn)')
     expect(html).toContain('CRAGGemini (craggemini)')
+
+    const openAgyHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            finalState: 'verified',
+            stopReason: 'end_turn',
+            via: 'open-agy',
+            vmId: 'gemini:vm-01',
+            vmCode: 'g-01',
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(openAgyHtml).toContain('Open AGY (open-agy)')
   })
 
   it('treats historical local 200 short-circuit finalState values such as health-cache as OK instead of committed failure', () => {

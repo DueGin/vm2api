@@ -270,7 +270,7 @@ use billing_and_logging::{
     PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
     canonical_logged_vm_id, committed_stream_log_outcome, extract_image_tool_model_from_inbound,
     observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
-    target_channel_via,
+    target_channel_via, target_channel_via_for_slot,
 };
 use failure_and_retry::{
     ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
@@ -1850,6 +1850,11 @@ impl FailoverRunner {
             let mut hop_in_slot = 0usize;
             loop {
                 slot_ctx.channel = target_channel;
+                let attempt_via = target_channel_via_for_slot(
+                    target_channel,
+                    vm_rec.as_deref(),
+                    turn_binding,
+                );
                 total_hops += 1;
                 hop_in_slot += 1;
                 slot_ctx.same_slot_retry_count = (node_attempt_counts
@@ -1945,7 +1950,7 @@ impl FailoverRunner {
                         logged_vm_id: logged_vm_id.clone(),
                         account_id: slot_ctx.account_id.to_string(),
                         logged_usage_account_id: logged_usage_account_id.clone(),
-                        via_str: target_channel_via(target_channel),
+                        via_str: attempt_via,
                         upstream_type: None,
                         upstream_status,
                         attempt_count: attempt_idx as i32,
@@ -2412,7 +2417,7 @@ impl FailoverRunner {
                             }
                             if !log_cfg.is_off() {
                                 let now_ms = self.engine().now_ms();
-                                let via_str = target_channel_via(target_channel);
+                                let via_str = attempt_via;
                                 let user_agent = ctx
                                     .headers
                                     .get(http::header::USER_AGENT)
@@ -2742,7 +2747,7 @@ impl FailoverRunner {
                             facts: &facts,
                             log_cfg,
                             started_at,
-                            target_channel,
+                            via_str: attempt_via,
                             vm_id: node.node_id.as_str(),
                             logged_vm_id: logged_vm_id.as_str(),
                             account_id: slot_ctx.account_id.as_str(),
@@ -2773,7 +2778,7 @@ impl FailoverRunner {
                             logged_vm_id: logged_vm_id.clone(),
                             account_id: slot_ctx.account_id.to_string(),
                             logged_usage_account_id: logged_usage_account_id.clone(),
-                            via_str: target_channel_via(target_channel),
+                            via_str: attempt_via,
                             upstream_type,
                             upstream_status,
                             attempt_count: attempt_idx as i32,
@@ -2804,7 +2809,7 @@ impl FailoverRunner {
                 cancel_state.account_id = Some(slot_ctx.account_id.to_string());
                 cancel_state.logged_usage_account_id = Some(logged_usage_account_id.clone());
                 cancel_state.upstream_model = Some(upstream_model.clone());
-                cancel_state.via_str = Some(target_channel_via(target_channel));
+                cancel_state.via_str = Some(attempt_via);
                 cancel_state.target_channel = Some(target_channel);
                 cancel_state.attempt_count = attempt_idx as i32;
                 cancel_state.attempt_has_tools = attempt_has_tools;
@@ -4860,6 +4865,7 @@ impl FailoverRunner {
                                                         logged_usage_account_id:
                                                             &logged_usage_account_id,
                                                         target_channel,
+                                                        via_str: attempt_via,
                                                         attempt_idx,
                                                         effective_pre_session_id:
                                                             effective_pre_session_id.as_deref(),
@@ -4978,6 +4984,7 @@ impl FailoverRunner {
                                             account_id: &slot_ctx.account_id,
                                             logged_usage_account_id: &logged_usage_account_id,
                                             target_channel,
+                                            via_str: attempt_via,
                                             attempt_idx,
                                             effective_pre_session_id: effective_pre_session_id
                                                 .as_deref(),
@@ -5318,6 +5325,7 @@ impl FailoverRunner {
                                 acct_id_str,
                                 raw_logged_usage_account_id,
                                 target_channel,
+                                via_str: attempt_via,
                                 attempt_count_val,
                                 attempt_no_val,
                                 attempt_started_ms_val,
@@ -5922,6 +5930,7 @@ impl FailoverRunner {
                             acct_id_str,
                             conv_logged_usage_account_id,
                             target_channel,
+                            via_str: attempt_via,
                             attempt_count_val,
                             attempt_no_val,
                             attempt_started_ms_val,

@@ -63,7 +63,8 @@ const EXPORT_PAGE: i64 = 500;
 const EXPORT_LIMIT_DEFAULT: i64 = 2000;
 const EXPORT_LIMIT_MAX: i64 = 5000;
 const EXPORT_SCAN_CAP: i64 = 10_000;
-const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
+const GEMINI_USAGE_VIA_LIST_SQL: &str =
+    "('craggemini', 'open-agy', 'gemini_api_key', 'gemini-images')";
 
 type Params = Vec<Box<dyn ToSql + Sync + Send>>;
 

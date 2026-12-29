@@ -763,14 +763,17 @@ pub fn parse_tool_continuations(record_json: &str) -> Vec<Value> {
     normalize_tool_continuations_items(raw)
 }
 
-/// `loadToolContinuationsAsync(db, rows)`: only `craggemini` rows; query errors give an empty map.
+/// `loadToolContinuationsAsync(db, rows)`: `craggemini` and `open-agy` rows; query errors give an empty map.
 pub async fn load_tool_continuations(store: &Store, rows: &[Value]) -> HashMap<String, Vec<Value>> {
     let mut map = HashMap::new();
     let ids = uniq_ids(
         rows.iter()
             .filter(|r| {
                 r.get("request_id").is_some_and(truthy)
-                    && r.get("via").and_then(Value::as_str) == Some("craggemini")
+                    && matches!(
+                        r.get("via").and_then(Value::as_str),
+                        Some("craggemini" | "open-agy")
+                    )
             })
             .map(|r| r.get("request_id")),
     );

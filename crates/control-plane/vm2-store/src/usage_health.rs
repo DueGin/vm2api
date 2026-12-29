@@ -17,7 +17,8 @@ use tokio_postgres::types::ToSql;
 use vm2_core::errors::class as ec;
 
 /// `GEMINI_USAGE_VIA_LIST_SQL`.
-pub const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
+pub const GEMINI_USAGE_VIA_LIST_SQL: &str =
+    "('craggemini', 'open-agy', 'gemini_api_key', 'gemini-images')";
 
 /// `VALID_ISO_TS_SQL`.
 pub const VALID_ISO_TS_SQL: &str = "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')";

@@ -2210,7 +2210,7 @@ pub(super) struct Gemini429StopLossLogCtx<'a> {
     pub(super) facts: &'a gateway_ir::RoutingFacts,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) started_at: Instant,
-    pub(super) target_channel: TargetChannel,
+    pub(super) via_str: &'static str,
     pub(super) vm_id: &'a str,
     pub(super) logged_vm_id: &'a str,
     pub(super) account_id: &'a str,

@@ -533,6 +533,11 @@ async fn codex_billing_canonicalizes_openai_usage_account_and_fast_alias_priorit
         .await;
 }
 
+#[tokio::test]
+async fn open_agy_via_selection_and_billing_override() {
+    billing_crag_and_audit::open_agy_via_selection_and_billing_override().await;
+}
+
 #[test]
 fn bare_cwd_key_in_environment_is_the_caller_working_directory() {
     caller_paths_4806::bare_cwd_key_in_environment_is_the_caller_working_directory();

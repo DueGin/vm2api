@@ -3097,6 +3097,7 @@ mod tests {
             credential_generation: None,
             resources: vec![digest(name)],
             api_key: false,
+            ..Default::default()
         };
         let left = binding("proxy:left");
         let right = binding("proxy:left");

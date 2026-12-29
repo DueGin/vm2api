@@ -62,7 +62,7 @@ const PG_SLOT_SQL: &str = "substr(created_at, 1, 14) || lpad(((CAST(substr(creat
 const TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 
 fn canonical_vm_sql() -> &'static str {
-    "CASE WHEN LOWER(COALESCE(via, '')) IN ('craggemini', 'gemini_api_key', 'gemini-images') AND NULLIF(vm_id, '') IS NOT NULL AND vm_id NOT LIKE 'gemini:%' THEN 'gemini:' || vm_id ELSE NULLIF(vm_id, '') END"
+    "CASE WHEN LOWER(COALESCE(via, '')) IN ('craggemini', 'open-agy', 'gemini_api_key', 'gemini-images') AND NULLIF(vm_id, '') IS NOT NULL AND vm_id NOT LIKE 'gemini:%' THEN 'gemini:' || vm_id ELSE NULLIF(vm_id, '') END"
 }
 
 fn dimension_column(dim: &str) -> &'static str {

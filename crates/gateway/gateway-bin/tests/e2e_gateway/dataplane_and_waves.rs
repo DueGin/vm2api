@@ -1410,6 +1410,7 @@ pub(crate) async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_t
                     credential_generation: None,
                     api_key: false,
                     resources: vec!["a".repeat(64)],
+                    ..Default::default()
                 },
             )]
             .into(),

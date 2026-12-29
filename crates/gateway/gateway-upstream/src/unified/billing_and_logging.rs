@@ -161,6 +161,29 @@ pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
     }
 }
 
+pub(super) fn target_channel_via_for_slot(
+    ch: TargetChannel,
+    vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+    turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
+) -> &'static str {
+    if matches!(ch, TargetChannel::GeminiCrag) {
+        let is_open_agy_vm = vm_rec.is_some_and(|vm| {
+            vm.is_docker_gemini_slot
+                || vm.dataplane.eq_ignore_ascii_case("open_agy")
+                || vm.dataplane.eq_ignore_ascii_case("open-agy")
+        });
+        let is_open_agy_binding = turn_binding
+            .and_then(|b| b.kernel_backend.as_deref())
+            .is_some_and(|b| {
+                b.eq_ignore_ascii_case("open_agy") || b.eq_ignore_ascii_case("open-agy")
+            });
+        if is_open_agy_vm || is_open_agy_binding {
+            return "open-agy";
+        }
+    }
+    target_channel_via(ch)
+}
+
 pub(super) fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
     match ch {
         TargetChannel::GeminiCrag
@@ -232,6 +255,7 @@ pub(super) struct DispatchedAttemptMeta {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct UnifiedUsageLogMeta {
+    pub(super) via_override: Option<&'static str>,
     pub(super) overload: Option<CodexOverload>,
     pub(super) client_session_id: Option<String>,
     pub(super) scheduler_session_id: Option<String>,
@@ -448,7 +472,9 @@ pub(super) async fn record_usage_and_billing_impl(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let via_str = target_channel_via(target_channel);
+    let via_str = meta
+        .via_override
+        .unwrap_or_else(|| target_channel_via(target_channel));
     let resolved_image_model = extra_billing.image.as_ref().and_then(|img| {
         img.model
             .clone()
@@ -780,6 +806,7 @@ pub(super) struct PreCommitRawSseCancelCtx<'a> {
     pub(super) account_id: &'a str,
     pub(super) logged_usage_account_id: &'a str,
     pub(super) target_channel: TargetChannel,
+    pub(super) via_str: &'static str,
     pub(super) attempt_idx: usize,
     pub(super) effective_pre_session_id: Option<&'a str>,
     pub(super) attempt_outbound_session_id: Option<&'a str>,
@@ -818,7 +845,7 @@ impl FailoverRunner {
             Some(cancel.logged_vm_id),
             Some(cancel.account_id),
             Some(cancel.logged_usage_account_id),
-            Some(target_channel_via(cancel.target_channel)),
+            Some(cancel.via_str),
             cancel.attempt_idx as i32,
             None,
             None,
@@ -1857,7 +1884,7 @@ impl FailoverRunner {
                 usage_account_id: (!log_ctx.logged_usage_account_id.is_empty())
                     .then(|| log_ctx.logged_usage_account_id.to_owned()),
                 attempt_count: Some(log_ctx.attempt_idx as i32),
-                via: Some(target_channel_via(log_ctx.target_channel).to_owned()),
+                via: Some(log_ctx.via_str.to_owned()),
                 upstream_type: upstream_type.clone(),
                 final_state: Some(final_state.to_owned()),
                 stop_reason: Some("refusal".to_owned()),

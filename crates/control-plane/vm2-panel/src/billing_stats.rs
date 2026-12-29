@@ -61,7 +61,8 @@ const FABLE_PRED_SQL: &str =
     "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'";
 const LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
   NULLIF(NULLIF(COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, '')), COALESCE(vm_id, '')), '—'))";
-const GEMINI_USAGE_VIA_LIST_SQL: &str = "('craggemini', 'gemini_api_key', 'gemini-images')";
+const GEMINI_USAGE_VIA_LIST_SQL: &str =
+    "('craggemini', 'open-agy', 'gemini_api_key', 'gemini-images')";
 
 fn unpriced_pred() -> String {
     format!("pricing_model = 'unpriced' AND ({TOTAL_TOKENS_SQL}) > 0")
