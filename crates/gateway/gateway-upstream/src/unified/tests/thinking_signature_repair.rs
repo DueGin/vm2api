@@ -2747,3 +2747,253 @@ async fn live_anthropic_thinking_signature_schemes_against_configured_site() {
         "pool-replaced continuous tool loop must preserve thinking: {raw_cont_tool}"
     );
 }
+
+#[tokio::test]
+async fn strip_unknown_thinking_signatures_strips_external_and_hydrates_persisted_owners() {
+    use crate::AnthropicSignatureOwnerStore;
+    use gateway_proto::wire::anthropic::{
+        anthropic_signature_owner_key, lookup_anthropic_signature_owner,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockOwnerStore {
+        owners: BTreeMap<String, String>,
+        lookups: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AnthropicSignatureOwnerStore for MockOwnerStore {
+        async fn lookup_owners(&self, keys: &[String]) -> Result<BTreeMap<String, String>, String> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let mut out = BTreeMap::new();
+            for k in keys {
+                if let Some(acct) = self.owners.get(k) {
+                    out.insert(k.clone(), acct.clone());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let sig_ext = "sig_external_upstream_unknown_998877665544332211";
+    let redacted_ext = "redacted_external_upstream_unknown_998877665544332211";
+    let sig_persisted_own = "sig_persisted_before_restart_own_acct_112233445566";
+    let sig_persisted_other = "sig_persisted_before_restart_other_acct_665544332211";
+
+    assert!(lookup_anthropic_signature_owner(sig_ext).is_none());
+    assert!(lookup_anthropic_signature_owner(sig_persisted_own).is_none());
+    assert!(lookup_anthropic_signature_owner(sig_persisted_other).is_none());
+
+    let mut persisted = BTreeMap::new();
+    persisted.insert(
+        anthropic_signature_owner_key(sig_persisted_own).unwrap(),
+        "sig".to_owned(),
+    );
+    persisted.insert(
+        anthropic_signature_owner_key(sig_persisted_other).unwrap(),
+        "other-acct".to_owned(),
+    );
+    let mock_store = Arc::new(MockOwnerStore {
+        owners: persisted,
+        lookups: AtomicUsize::new(0),
+    });
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (base_url, srv) = spawn_qa_mock_server(move |req| {
+        let seen = Arc::clone(&seen_srv);
+        async move {
+            let body = http_body_util::BodyExt::collect(req.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let has_external = body.contains(sig_ext) || body.contains(redacted_ext);
+            seen.lock().unwrap().push(body);
+            let (status, reply) = if has_external {
+                (400, error_body(OFFICIAL))
+            } else {
+                let ok = json!({
+                    "id": "msg_hydrated", "type": "message", "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [{ "type": "text", "text": "ok" }],
+                    "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 1, "output_tokens": 1 }
+                });
+                (200, ok.to_string())
+            };
+            http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(http_body_util::Full::new(Bytes::from(reply)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let build_runner = |on_switch: bool, store: Arc<MockOwnerStore>| {
+        let engine = Arc::new(scheduler_core::SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        let node: scheduler_proto::BackendNodeConfig = serde_json::from_value(json!({
+            "node_key": "api_endpoint:sig", "node_type": "api_endpoint", "node_id": "sig",
+            "provider": "anthropic", "protocol": "anthropic", "enabled": true,
+            "weight_tier": 5, "sub_weight": 10, "capacity": { "max_concurrency": 4 }
+        }))
+        .unwrap();
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-sig-own"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![node],
+                pools: vec![scheduler_proto::PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![scheduler_proto::PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:sig"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("sig"),
+                        enabled: true,
+                        member_role: scheduler_proto::MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": { "signature_repair": false },
+                "compatibility": {
+                    "preserve_thinking_signatures": true,
+                    "preserve_thinking_signatures_on_switch": on_switch,
+                    "strip_unknown_thinking_signatures": true
+                },
+                "anthropic": { "official_cc_passthrough_enabled": false }
+            }),
+            endpoints: vec![make_qa_endpoint("sig", &base_url, "anthropic", true)],
+        });
+        FailoverRunner::new(
+            engine,
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(AllowLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        )
+        .with_anthropic_signature_owner_store(store)
+    };
+
+    let request = json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 2048,
+        "thinking": { "type": "enabled", "budget_tokens": 1024 },
+        "messages": [
+            { "role": "user", "content": "turn 1" },
+            { "role": "assistant", "content": [
+                { "type": "thinking", "thinking": "EXT-THINK", "signature": sig_ext },
+                { "type": "redacted_thinking", "data": redacted_ext },
+                { "type": "thinking", "thinking": "OTHER-THINK", "signature": sig_persisted_other },
+                { "type": "thinking", "thinking": "OWN-THINK", "signature": sig_persisted_own },
+                { "type": "text", "text": "ANSWER-1" }
+            ]},
+            { "role": "user", "content": "continue" }
+        ]
+    });
+
+    // 1. on_switch=false + strip_unknown=true (with signature_repair=false):
+    //    External unknown + foreign-account signatures are stripped pre-dispatch (0 400s!),
+    //    while `sig_persisted_own` is hydrated from the persistent store and preserved!
+    let runner_strict = build_runner(false, Arc::clone(&mock_store));
+    let outcome1 = runner_strict
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-strip-unknown-strict"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(request.to_string()),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-sig-own"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await;
+    let Ok(UnifiedExecutionOutcome::Immediate(resp1)) = outcome1 else {
+        panic!("expected immediate response");
+    };
+    assert_eq!(resp1.status.as_u16(), 200);
+    assert_eq!(mock_store.lookups.load(Ordering::SeqCst), 1);
+    {
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 1, "must succeed on first hop without 400");
+        assert!(!bodies[0].contains(sig_ext), "{}", bodies[0]);
+        assert!(!bodies[0].contains(redacted_ext), "{}", bodies[0]);
+        assert!(!bodies[0].contains(sig_persisted_other), "{}", bodies[0]);
+        assert!(bodies[0].contains(sig_persisted_own), "{}", bodies[0]);
+    }
+    // Hydrated owners are now seeded into the in-process cache.
+    assert_eq!(
+        lookup_anthropic_signature_owner(sig_persisted_own).as_deref(),
+        Some("sig")
+    );
+    assert_eq!(
+        lookup_anthropic_signature_owner(sig_persisted_other).as_deref(),
+        Some("other-acct")
+    );
+
+    // 2. on_switch=true + strip_unknown=true:
+    //    `PreserveKnownSystemOnly` keeps BOTH system-issued signatures (`own` + `other`),
+    //    while STILL stripping external unknown `sig_ext` and `redacted_ext`.
+    let runner_sys = build_runner(true, Arc::clone(&mock_store));
+    let outcome2 = runner_sys
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-strip-unknown-sys"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(request.to_string()),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-sig-own"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+        })
+        .await;
+    srv.abort();
+    let Ok(UnifiedExecutionOutcome::Immediate(resp2)) = outcome2 else {
+        panic!("expected immediate response");
+    };
+    assert_eq!(resp2.status.as_u16(), 200);
+    let bodies = seen.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert!(!bodies[1].contains(sig_ext), "{}", bodies[1]);
+    assert!(!bodies[1].contains(redacted_ext), "{}", bodies[1]);
+    assert!(bodies[1].contains(sig_persisted_other), "{}", bodies[1]);
+    assert!(bodies[1].contains(sig_persisted_own), "{}", bodies[1]);
+}

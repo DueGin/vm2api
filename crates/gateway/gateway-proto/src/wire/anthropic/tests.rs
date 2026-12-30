@@ -3227,3 +3227,61 @@ fn stop_safeguard_results_render_in_message_delta_and_nonstream_body() {
         "toolu_CLI2"
     );
 }
+
+#[test]
+fn anthropic_signature_owner_persist_hook_and_seed_semantics() {
+    use super::{
+        anthropic_signature_owner_key, clear_anthropic_signature_owner_persist_hook,
+        install_anthropic_signature_owner_persist_hook, lookup_anthropic_signature_owner,
+        lookup_anthropic_signature_owner_by_key, record_anthropic_signature_owner,
+        seed_anthropic_signature_owner_key,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let sig_recorded = "sig_persist_hook_unique_record_998877665544";
+    let sig_seeded = "sig_persist_hook_unique_seeded_112233445566";
+    let key_recorded = anthropic_signature_owner_key(sig_recorded).unwrap();
+    let key_seeded = anthropic_signature_owner_key(sig_seeded).unwrap();
+
+    let events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_ref = Arc::clone(&events);
+    install_anthropic_signature_owner_persist_hook(Arc::new(move |k, a| {
+        events_ref.lock().unwrap().push((k, a));
+    }));
+
+    // Recording a new signature populates in-memory cache and triggers persist hook once.
+    record_anthropic_signature_owner(sig_recorded, "acct-persist-1");
+    record_anthropic_signature_owner(sig_recorded, "acct-persist-1");
+    assert_eq!(
+        lookup_anthropic_signature_owner(sig_recorded).as_deref(),
+        Some("acct-persist-1")
+    );
+    assert_eq!(
+        lookup_anthropic_signature_owner_by_key(&key_recorded).as_deref(),
+        Some("acct-persist-1")
+    );
+
+    // Seeding from persistent store populates in-memory cache without re-emitting persist hook,
+    // and respects first-writer-wins.
+    seed_anthropic_signature_owner_key(&key_seeded, "acct-seeded-1");
+    seed_anthropic_signature_owner_key(&key_seeded, "acct-seeded-2");
+    assert_eq!(
+        lookup_anthropic_signature_owner(sig_seeded).as_deref(),
+        Some("acct-seeded-1")
+    );
+
+    clear_anthropic_signature_owner_persist_hook();
+
+    let captured: Vec<(String, String)> = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| k == &key_recorded || k == &key_seeded)
+        .cloned()
+        .collect();
+    assert_eq!(
+        captured,
+        vec![(key_recorded, "acct-persist-1".to_owned())],
+        "persist hook must fire once for recorded key and never for seeded key"
+    );
+}

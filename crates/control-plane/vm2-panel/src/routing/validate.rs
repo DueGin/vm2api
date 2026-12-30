@@ -2192,6 +2192,11 @@ pub fn persona(body: &Value) -> Vec<String> {
     {
         p.push("preserve_thinking_signatures_on_switch 必须是布尔".into());
     }
+    if c.contains_key("strip_unknown_thinking_signatures")
+        && !is_bool(c.get("strip_unknown_thinking_signatures"))
+    {
+        p.push("strip_unknown_thinking_signatures 必须是布尔".into());
+    }
     if c.contains_key("tool_result_prune_cache_mib")
         && !is_nullish(c.get("tool_result_prune_cache_mib"))
     {

@@ -28,11 +28,11 @@ use gateway_store::{
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
 use gateway_upstream::{
-    AgentSessionClient, AnthropicQuotaPersistEvent, AnthropicQuotaPersistHook, ApiDirectClient,
-    ClusterDirectDialer, ClusterDirectLinkConfig, CodexAccessRefreshOutcome,
-    CodexPerSlotRefreshHook, CodexRuntimePersistEvent, CodexRuntimePersistHook, CodexUdsClient,
-    CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient, GoogleAiPlanStore,
-    PriceCatalog,
+    AgentSessionClient, AnthropicQuotaPersistEvent, AnthropicQuotaPersistHook,
+    AnthropicSignatureOwnerStore, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
+    CodexAccessRefreshOutcome, CodexPerSlotRefreshHook, CodexRuntimePersistEvent,
+    CodexRuntimePersistHook, CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner,
+    GoogleAiPlanClient, GoogleAiPlanStore, PriceCatalog,
 };
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
@@ -2693,6 +2693,31 @@ pub type CodexRuntimeListCacheInvalidator = Arc<dyn Fn() + Send + Sync>;
 pub type AnthropicQuotaSink = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
 
 const ANTHROPIC_QUOTA_QUEUE_CAPACITY: usize = 4096;
+const ANTHROPIC_THINKING_OWNER_QUEUE_CAPACITY: usize = 4096;
+const ANTHROPIC_THINKING_OWNER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct Vm2ThinkingSignatureOwnerStore(vm2_store::Store);
+
+#[async_trait::async_trait]
+impl AnthropicSignatureOwnerStore for Vm2ThinkingSignatureOwnerStore {
+    async fn lookup_owners(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        match tokio::time::timeout(
+            ANTHROPIC_THINKING_OWNER_LOOKUP_TIMEOUT,
+            self.0.thinking_owners().owners_of(keys, None),
+        )
+        .await
+        {
+            Ok(res) => res.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "thinking_signature_owners lookup timed out after {}ms",
+                ANTHROPIC_THINKING_OWNER_LOOKUP_TIMEOUT.as_millis()
+            )),
+        }
+    }
+}
 
 /// The dataplane hook: never blocks the response path; a full queue drops the snapshot (the next
 /// response of the slot carries a fresher one).
@@ -3988,6 +4013,20 @@ impl WiredGatewayRuntime {
         >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
         let anthropic_quota_persist_hook = build_anthropic_quota_persist_hook(anthropic_quota_tx);
         let anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>> = Arc::new(OnceLock::new());
+        let (thinking_sig_owner_tx, mut thinking_sig_owner_rx) =
+            tokio::sync::mpsc::channel::<(String, String)>(ANTHROPIC_THINKING_OWNER_QUEUE_CAPACITY);
+        gateway_proto::wire::anthropic::install_anthropic_signature_owner_persist_hook(Arc::new(
+            move |key, acct| {
+                if let Err(err) = thinking_sig_owner_tx.try_send((key, acct)) {
+                    tracing::debug!(
+                        error = %err,
+                        "anthropic thinking signature owner queue full; dropping persist event"
+                    );
+                }
+            },
+        ));
+        let thinking_sig_owner_store: Arc<dyn AnthropicSignatureOwnerStore> =
+            Arc::new(Vm2ThinkingSignatureOwnerStore(codex_vm2_store.clone()));
         let (codex_degraded_tx, mut codex_degraded_rx) =
             tokio::sync::mpsc::channel::<gateway_upstream::CodexDegradedPassiveEvent>(1024);
         let codex_degraded_passive_hook: gateway_upstream::CodexDegradedPassiveHook = Arc::new(
@@ -4023,6 +4062,7 @@ impl WiredGatewayRuntime {
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
+        .with_anthropic_signature_owner_store(thinking_sig_owner_store)
         .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook())
         .with_codex_degraded_passive_hook(codex_degraded_passive_hook)
         .with_prompt_translator(Arc::new(
@@ -4230,6 +4270,65 @@ impl WiredGatewayRuntime {
             });
             bg_tasks.push(("anthropic_quota_write_behind", handle));
             task_names.push("anthropic_quota_write_behind");
+        }
+
+        // 1b'''. Write-behind persistence for Anthropic `thinking_signature_owners` (PG 30d TTL).
+        //        Batching per wake keeps response streaming completely non-blocking while
+        //        surviving gateway restarts.
+        {
+            let owner_store = codex_vm2_store.clone();
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                async fn flush_batches(
+                    store: &vm2_store::Store,
+                    batches: std::collections::BTreeMap<String, Vec<String>>,
+                ) {
+                    for (acct, keys) in batches {
+                        if let Err(err) = store.thinking_owners().record(&keys, &acct, None).await {
+                            tracing::warn!(
+                                error = %err,
+                                account_id = %acct,
+                                keys = keys.len(),
+                                "failed to persist anthropic thinking signature owners"
+                            );
+                        }
+                    }
+                }
+                loop {
+                    tokio::select! {
+                        res = rx.changed() => {
+                            if res.is_err() || *rx.borrow() {
+                                let mut drain: std::collections::BTreeMap<String, Vec<String>> =
+                                    std::collections::BTreeMap::new();
+                                while let Ok((key, acct)) = thinking_sig_owner_rx.try_recv() {
+                                    drain.entry(acct).or_default().push(key);
+                                }
+                                flush_batches(&owner_store, drain).await;
+                                break;
+                            }
+                        }
+                        maybe_pair = thinking_sig_owner_rx.recv() => {
+                            let Some((first_key, first_acct)) = maybe_pair else { break };
+                            let mut batches: std::collections::BTreeMap<String, Vec<String>> =
+                                std::collections::BTreeMap::new();
+                            batches.entry(first_acct).or_default().push(first_key);
+                            let mut count = 1usize;
+                            while count < 256 {
+                                match thinking_sig_owner_rx.try_recv() {
+                                    Ok((key, acct)) => {
+                                        batches.entry(acct).or_default().push(key);
+                                        count += 1;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            flush_batches(&owner_store, batches).await;
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("anthropic_thinking_owner_write_behind", handle));
+            task_names.push("anthropic_thinking_owner_write_behind");
         }
 
         // 1b''. Passive real-time OpenAI Codex degradation observer → `openai-degraded` plugin.

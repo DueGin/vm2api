@@ -757,6 +757,18 @@ function session(v: VendorId): SettingPage {
               },
             }
           ),
+          S(
+            '剥离非本系统签发的思考签名',
+            'compatibility.strip_unknown_thinking_signatures',
+            {
+              read: (raw) => raw === true,
+              needs: [
+                'compatibility.preserve_thinking_signatures',
+                'compatibility.preserve_thinking_signatures_on_switch',
+              ],
+              hint: '开启后，仅保留已登记由本系统账号签发的思考签名；外部上游带入或无法确认归属的历史思考签名与加密思考块会提前剥离。',
+            }
+          ),
           S('随机替换思考签名', 'anthropic.thinking_signature_pool.enabled', {
             read: (raw) => raw === true,
             hint: '开启后，每次入站 Anthropic 请求携带的思考签名都会从下方思考指纹库随机替换；未携带思考签名的请求不会主动添加。',

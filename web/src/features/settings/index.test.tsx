@@ -461,15 +461,19 @@ describe('SettingsPage', () => {
     const initial = render('anthropic-session')
     expect(initial).toContain('入站请求思考签名')
     expect(initial).toContain('切换槽位思考签名')
+    expect(initial).toContain('剥离非本系统签发的思考签名')
     expect(initial).toContain('正常请求保留历史思考签名。')
     expect(initial).toContain(
       '切换槽位或换号时剥离历史思考签名，避免跨账号报错。'
     )
     const lockHint =
       '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
+    const stripUnknownLockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
     expect(initial).not.toContain(lockHint)
+    expect(initial).not.toContain(stripUnknownLockHint)
 
-    // 把入站请求改为「剥离」后，两项均为剥离且随机替换关闭，签名报错自动修复被锁定。
+    // 把入站请求改为「剥离」后，两项均为剥离且随机替换关闭，签名报错自动修复与非本系统剥离开关均被锁定。
     const stripButtons = (ui.clicks as Click[]).filter(
       (item) => item.text === '剥离'
     )
@@ -477,6 +481,7 @@ describe('SettingsPage', () => {
     stripButtons[0].run()
     const bothStripped = render()
     expect(bothStripped).toContain(lockHint)
+    expect(bothStripped).toContain(stripUnknownLockHint)
 
     // 开启「随机替换思考签名」后，即使两项均为剥离，签名报错自动修复也会解锁。
     ui.switches.get('随机替换思考签名')?.(true)
@@ -485,7 +490,7 @@ describe('SettingsPage', () => {
     ui.switches.get('随机替换思考签名')?.(false)
     render()
 
-    // 再把切换槽位改为「不剥离」，签名报错自动修复重新解锁。
+    // 再把切换槽位改为「不剥离」，签名报错自动修复与非本系统剥离开关重新解锁，并同时打开非本系统剥离。
     const keepButtons = (ui.clicks as Click[]).filter(
       (item) => item.text === '不剥离'
     )
@@ -493,7 +498,10 @@ describe('SettingsPage', () => {
     keepButtons[1].run()
     const switchKept = render()
     expect(switchKept).not.toContain(lockHint)
-    expect(switchKept).toContain('Anthropic · 改了 2 项')
+    expect(switchKept).not.toContain(stripUnknownLockHint)
+    ui.switches.get('剥离非本系统签发的思考签名')?.(true)
+    const withStrictUnknown = render()
+    expect(withStrictUnknown).toContain('Anthropic · 改了 3 项')
 
     const saved = await press('保存 Anthropic')
     expect(bodies()).toEqual([
@@ -503,6 +511,7 @@ describe('SettingsPage', () => {
           compatibility: {
             preserve_thinking_signatures: false,
             preserve_thinking_signatures_on_switch: true,
+            strip_unknown_thinking_signatures: true,
           },
         },
       ],

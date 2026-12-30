@@ -583,6 +583,13 @@ impl FailoverRunner {
         } else {
             prefix_session_seed
         };
+        self.hydrate_anthropic_signature_owners(
+            target_channel,
+            &mut draft,
+            slot_ctx,
+            anthropic_sanitizer_cfg,
+        )
+        .await;
         let pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
             self.sanitizer_prefix_cache(),
             target_channel,
@@ -762,6 +769,185 @@ pub(super) enum Step2NormalizeAbort {
 }
 
 impl FailoverRunner {
+    /// Hydrates missing `origin_account_id` fields on inbound Anthropic thinking/redacted blocks
+    /// from the in-process cache and (on miss) the persistent `thinking_signature_owners` store.
+    /// Keeps COW zero-copy when every block is already resolved or no owners are found.
+    pub(super) async fn hydrate_anthropic_signature_owners(
+        &self,
+        target_channel: TargetChannel,
+        draft: &mut AttemptDraft,
+        slot_ctx: &SlotContext,
+        anthropic_cfg: &AnthropicSanitizerConfig,
+    ) {
+        if !matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        ) {
+            return;
+        }
+        let sig_policy = anthropic_cfg.thinking_signature_policy(slot_ctx);
+        let replace_thinking_sigs = anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
+        let needs_owner = match sig_policy {
+            gateway_sanitize::anthropic::ThinkingSignaturePolicy::StripAll => false,
+            gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
+                !anthropic_cfg.preserve_thinking_signatures_on_switch
+            }
+            gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveKnownSystemOnly
+            | gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                true
+            }
+        };
+        if !needs_owner {
+            return;
+        }
+
+        use gateway_ir::{FlatBlock, SealedBlob, VendorProto};
+        use gateway_proto::wire::anthropic::{
+            anthropic_signature_owner_key, lookup_anthropic_signature_owner_by_key,
+            seed_anthropic_signature_owner_key,
+        };
+        use std::collections::{HashMap, HashSet};
+
+        let mut resolved: HashMap<String, CompactString> = HashMap::new();
+        let mut missing_keys: Vec<String> = Vec::new();
+        let mut missing_seen: HashSet<String> = HashSet::new();
+
+        let mut inspect_raw = |raw: &str| {
+            if raw.is_empty() {
+                return;
+            }
+            let Some(key) = anthropic_signature_owner_key(raw) else {
+                return;
+            };
+            if resolved.contains_key(&key) || missing_seen.contains(&key) {
+                return;
+            }
+            if let Some(acct) = lookup_anthropic_signature_owner_by_key(&key) {
+                resolved.insert(key, acct);
+            } else {
+                missing_seen.insert(key.clone());
+                missing_keys.push(key);
+            }
+        };
+
+        for item in draft.items() {
+            match &item.block {
+                FlatBlock::Thinking {
+                    signature, sealed, ..
+                } => {
+                    if !replace_thinking_sigs
+                        && let Some(sig) = signature.as_ref()
+                        && sig.proto == VendorProto::Anthropic
+                        && sig.origin_account_id.is_none()
+                    {
+                        inspect_raw(&sig.raw_signature);
+                    }
+                    if let Some(SealedBlob::AnthropicRedactedThinking {
+                        data,
+                        origin_account_id,
+                    }) = sealed.as_ref()
+                    {
+                        if origin_account_id.is_none() {
+                            inspect_raw(data);
+                        }
+                    }
+                }
+                FlatBlock::Text {
+                    signature: Some(sig),
+                    ..
+                }
+                | FlatBlock::ToolCall {
+                    signature: Some(sig),
+                    ..
+                } => {
+                    if sig.proto == VendorProto::Anthropic && sig.origin_account_id.is_none() {
+                        inspect_raw(&sig.raw_signature);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !missing_keys.is_empty()
+            && let Some(store) = self.anthropic_signature_owner_store()
+        {
+            match store.lookup_owners(&missing_keys).await {
+                Ok(found) => {
+                    for (key, acct) in found {
+                        let trimmed = acct.trim();
+                        if !trimmed.is_empty() {
+                            seed_anthropic_signature_owner_key(&key, trimmed);
+                            resolved.insert(key, CompactString::from(trimmed));
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        keys = missing_keys.len(),
+                        "anthropic thinking signature owner store lookup failed; continuing with in-memory ownership"
+                    );
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return;
+        }
+
+        for item in draft.items_mut().iter_mut() {
+            match &mut item.block {
+                FlatBlock::Thinking {
+                    signature, sealed, ..
+                } => {
+                    if !replace_thinking_sigs
+                        && let Some(sig) = signature.as_mut()
+                        && sig.proto == VendorProto::Anthropic
+                        && sig.origin_account_id.is_none()
+                        && !sig.raw_signature.is_empty()
+                        && let Some(key) = anthropic_signature_owner_key(&sig.raw_signature)
+                        && let Some(acct) = resolved.get(&key)
+                    {
+                        sig.origin_account_id = Some(acct.clone());
+                    }
+                    if let Some(SealedBlob::AnthropicRedactedThinking {
+                        data,
+                        origin_account_id,
+                    }) = sealed.as_mut()
+                    {
+                        if origin_account_id.is_none()
+                            && !data.is_empty()
+                            && let Some(key) = anthropic_signature_owner_key(data)
+                            && let Some(acct) = resolved.get(&key)
+                        {
+                            *origin_account_id = Some(acct.clone());
+                        }
+                    }
+                }
+                FlatBlock::Text {
+                    signature: Some(sig),
+                    ..
+                }
+                | FlatBlock::ToolCall {
+                    signature: Some(sig),
+                    ..
+                } => {
+                    if sig.proto == VendorProto::Anthropic
+                        && sig.origin_account_id.is_none()
+                        && !sig.raw_signature.is_empty()
+                        && let Some(key) = anthropic_signature_owner_key(&sig.raw_signature)
+                        && let Some(acct) = resolved.get(&key)
+                    {
+                        sig.origin_account_id = Some(acct.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn assemble_attempt_slot_context(
         &self,
         input: SlotContextAssemblyInput<'_>,

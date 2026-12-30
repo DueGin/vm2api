@@ -448,6 +448,17 @@ impl AnthropicSanitizerConfigCache {
     }
 }
 
+/// Persistent lookup bridge for `thinking_signature_owners`, allowing the gateway to verify
+/// whether an inbound Anthropic thinking signature was issued by an account in this system
+/// even after a process restart or in-memory cache eviction.
+#[async_trait::async_trait]
+pub trait AnthropicSignatureOwnerStore: Send + Sync {
+    async fn lookup_owners(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeMap<String, String>, String>;
+}
+
 pub struct FailoverRunner {
     pub(crate) tool_history: Arc<parking_lot::Mutex<crate::tool_history::History>>,
     pub live_probe: std::sync::OnceLock<Arc<LiveProbe>>,
@@ -480,6 +491,7 @@ pub struct FailoverRunner {
     anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     codex_degraded_passive_hook: Option<crate::codex_degraded::CodexDegradedPassiveHook>,
+    anthropic_signature_owner_store: Option<Arc<dyn AnthropicSignatureOwnerStore>>,
     prompt_translator: Option<Arc<dyn crate::prompt_translation::PromptTranslator>>,
     config: FailoverConfig,
 }
@@ -574,6 +586,7 @@ impl FailoverRunner {
             anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             codex_degraded_passive_hook: None,
+            anthropic_signature_owner_store: None,
             prompt_translator: None,
             config,
         }
@@ -616,6 +629,20 @@ impl FailoverRunner {
     pub fn with_anthropic_quota_persist_hook(mut self, hook: AnthropicQuotaPersistHook) -> Self {
         self.anthropic_quota_persist_hook = Some(hook);
         self
+    }
+
+    pub fn with_anthropic_signature_owner_store(
+        mut self,
+        store: Arc<dyn AnthropicSignatureOwnerStore>,
+    ) -> Self {
+        self.anthropic_signature_owner_store = Some(store);
+        self
+    }
+
+    pub(crate) fn anthropic_signature_owner_store(
+        &self,
+    ) -> Option<&Arc<dyn AnthropicSignatureOwnerStore>> {
+        self.anthropic_signature_owner_store.as_ref()
     }
 
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {

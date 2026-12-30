@@ -121,6 +121,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     anthropic.thinking_signature_pool.signatures
     compatibility.preserve_thinking_signatures
     compatibility.preserve_thinking_signatures_on_switch
+    compatibility.strip_unknown_thinking_signatures
     compatibility.preserve_pruned_tool_results
     compatibility.tool_result_prune_cache_mib compatibility.min_max_tokens
     compatibility.min_max_tokens.value`),
@@ -757,29 +758,38 @@ describe('settings input', () => {
   it('defaults and saves Anthropic thinking signature controls independently', () => {
     const inbound = 'compatibility.preserve_thinking_signatures'
     const onSwitch = 'compatibility.preserve_thinking_signatures_on_switch'
+    const stripUnknown = 'compatibility.strip_unknown_thinking_signatures'
     const repair = findRow(
       'anthropic',
       'vendors.anthropic.scheduler.signature_repair'
     )!
     const inboundRow = findRow('anthropic', inbound)!
     const switchRow = findRow('anthropic', onSwitch)!
+    const stripUnknownRow = findRow('anthropic', stripUnknown)!
 
     // routing 未加载时不猜默认值。
     const unloaded: ServerDocs = { routing: undefined }
     expect(serverValue(unloaded, 'anthropic', inbound)).toBeUndefined()
     expect(serverValue(unloaded, 'anthropic', onSwitch)).toBeUndefined()
+    expect(serverValue(unloaded, 'anthropic', stripUnknown)).toBeUndefined()
     expect(closedParent(unloaded, {}, 'anthropic', repair)).toBeNull()
+    expect(closedParent(unloaded, {}, 'anthropic', stripUnknownRow)).toBeNull()
 
-    // routing.json 缺省时对齐后端默认值：入站不剥离(true)、切槽剥离(false)。
+    // routing.json 缺省时对齐后端默认值：入站不剥离(true)、切槽剥离(false)、非本系统剥离关(false)。
     const omitted = docsOf({ compatibility: {} })
     expect(serverValue(omitted, 'anthropic', inbound)).toBe(true)
     expect(serverValue(omitted, 'anthropic', onSwitch)).toBe(false)
+    expect(serverValue(omitted, 'anthropic', stripUnknown)).toBe(false)
     expect(displayValue(inboundRow, true)).toBe('不剥离')
     expect(displayValue(switchRow, false)).toBe('剥离')
     expect(closedParent(omitted, {}, 'anthropic', repair)).toBeNull()
+    expect(closedParent(omitted, {}, 'anthropic', stripUnknownRow)).toBeNull()
     // 改回缺省值不算改动；改到另一侧只提交该字段的布尔值。
     expect(
       withChange({}, omitted, 'anthropic', inbound, true).anthropic
+    ).toEqual({})
+    expect(
+      withChange({}, omitted, 'anthropic', stripUnknown, false).anthropic
     ).toEqual({})
     expect(
       buildRequests(
@@ -797,10 +807,22 @@ describe('settings input', () => {
     ).toEqual({
       compatibility: { preserve_thinking_signatures_on_switch: true },
     })
+    expect(
+      buildRequests(
+        omitted,
+        edit(omitted, 'anthropic', { [stripUnknown]: true }),
+        'anthropic'
+      ).routing
+    ).toEqual({
+      compatibility: { strip_unknown_thinking_signatures: true },
+    })
 
-    // 四种显式组合：仅两项都剥离且随机替换关闭时禁用签名报错自动修复；任一开启即解锁。
+    // 四种显式组合：仅两项都剥离且随机替换关闭时禁用签名报错自动修复；
+    // 两项都剥离时「剥离非本系统签发的思考签名」同样锁定。
     const lockHint =
       '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离，或打开「随机替换思考签名」。'
+    const stripUnknownLockHint =
+      '先将「入站请求思考签名」或「切换槽位思考签名」设为不剥离。'
     const matrix: readonly [boolean, boolean, boolean][] = [
       [true, false, false],
       [false, true, false],
@@ -817,10 +839,13 @@ describe('settings input', () => {
       expect(serverValue(docs, 'anthropic', inbound)).toBe(preserveInbound)
       expect(serverValue(docs, 'anthropic', onSwitch)).toBe(preserveOnSwitch)
       const locked = closedParent(docs, {}, 'anthropic', repair)
+      const lockedUnknown = closedParent(docs, {}, 'anthropic', stripUnknownRow)
       if (shouldLock) {
         expect(locked?.hint).toBe(lockHint)
+        expect(lockedUnknown?.hint).toBe(stripUnknownLockHint)
       } else {
         expect(locked).toBeNull()
+        expect(lockedUnknown).toBeNull()
       }
     }
 

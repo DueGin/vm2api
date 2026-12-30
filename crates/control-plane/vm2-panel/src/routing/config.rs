@@ -1079,6 +1079,8 @@ pub(super) fn fill_effective_settings(data: &mut Value, routing: &Value, ceiling
     compat["preserve_thinking_signatures"] = json!(ant_sig_cfg.preserve_thinking_signatures);
     compat["preserve_thinking_signatures_on_switch"] =
         json!(ant_sig_cfg.preserve_thinking_signatures_on_switch);
+    compat["strip_unknown_thinking_signatures"] =
+        json!(ant_sig_cfg.strip_unknown_thinking_signatures);
     compat["cc_entrypoint"] = json!(kernel_config::cc_entrypoint_from_routing(&kernel));
     let admission = vm2_admission::AdmissionRouting::from_routing(routing);
     compat["claude_client_policy"] = json!(admission.policy.as_str());

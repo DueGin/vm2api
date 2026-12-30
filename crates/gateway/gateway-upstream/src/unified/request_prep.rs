@@ -2385,6 +2385,9 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                                 ":keep-sig"
                             }
                         }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveKnownSystemOnly => {
+                            ":sys-sig"
+                        }
                         gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                             ":own-sig"
                         }

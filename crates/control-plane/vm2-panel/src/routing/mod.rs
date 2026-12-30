@@ -802,6 +802,10 @@ impl RoutingRuntime {
                     Value::Bool(v),
                 );
             }
+            if cpm.contains_key("strip_unknown_thinking_signatures") {
+                let v = is_true(nc.get("strip_unknown_thinking_signatures"));
+                set(&mut nc, "strip_unknown_thinking_signatures", Value::Bool(v));
+            }
             if cpm.contains_key("materialize_remote_images")
                 || is_nullish(nc.get("materialize_remote_images"))
             {
@@ -1412,6 +1416,12 @@ fn present_compatibility(compat: Js<'_>) -> Value {
         "preserve_thinking_signatures_on_switch",
         Value::Bool(preserve_sigs_on_switch),
     );
+    let strip_unknown_sigs = is_true(out.get("strip_unknown_thinking_signatures"));
+    set(
+        &mut out,
+        "strip_unknown_thinking_signatures",
+        Value::Bool(strip_unknown_sigs),
+    );
     let mib = config::normalize_prune_cache_mib(out.get("tool_result_prune_cache_mib"));
     let limits = config::min_max_tokens(out.get("min_max_tokens"));
     set(&mut out, "min_max_tokens", limits);
@@ -1888,7 +1898,8 @@ mod tests {
             present_compatibility(Some(&json!({})))["craggemini_custom_agent_profile"],
             json!("coding-agent")
         );
-        // Thinking signature defaults: inbound preserve = true, on-switch preserve = false.
+        // Thinking signature defaults: inbound preserve = true, on-switch preserve = false,
+        // strip unknown = false.
         let default_compat = present_compatibility(Some(&json!({})));
         assert_eq!(default_compat["preserve_thinking_signatures"], json!(true));
         assert_eq!(
@@ -1896,21 +1907,35 @@ mod tests {
             json!(false)
         );
         assert_eq!(
+            default_compat["strip_unknown_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
             present_compatibility(Some(&json!({
                 "preserve_thinking_signatures": false,
-                "preserve_thinking_signatures_on_switch": true
+                "preserve_thinking_signatures_on_switch": true,
+                "strip_unknown_thinking_signatures": true
             })))["preserve_thinking_signatures"],
             json!(false)
         );
         assert_eq!(
             present_compatibility(Some(&json!({
                 "preserve_thinking_signatures": false,
-                "preserve_thinking_signatures_on_switch": true
+                "preserve_thinking_signatures_on_switch": true,
+                "strip_unknown_thinking_signatures": true
             })))["preserve_thinking_signatures_on_switch"],
             json!(true)
         );
+        assert_eq!(
+            present_compatibility(Some(&json!({
+                "preserve_thinking_signatures": false,
+                "preserve_thinking_signatures_on_switch": true,
+                "strip_unknown_thinking_signatures": true
+            })))["strip_unknown_thinking_signatures"],
+            json!(true)
+        );
 
-        // GET view projects both effective booleans when omitted on disk.
+        // GET view projects all three effective booleans when omitted on disk.
         let initial_view = rt.view().await;
         assert_eq!(
             initial_view["data"]["compatibility"]["preserve_thinking_signatures"],
@@ -1920,11 +1945,16 @@ mod tests {
             initial_view["data"]["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
         );
+        assert_eq!(
+            initial_view["data"]["compatibility"]["strip_unknown_thinking_signatures"],
+            json!(false)
+        );
 
         // Partial PUT persists each toggle independently and rejects non-boolean values with 400.
         for bad_key in [
             "preserve_thinking_signatures",
             "preserve_thinking_signatures_on_switch",
+            "strip_unknown_thinking_signatures",
         ] {
             for bad_val in [json!("true"), json!(1), Value::Null] {
                 let rej = rt
@@ -1946,6 +1976,10 @@ mod tests {
             rec1["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(false)
         );
+        assert_eq!(
+            rec1["compatibility"]["strip_unknown_thinking_signatures"],
+            json!(false)
+        );
         let rec2 = rt
             .put(json!({ "compatibility": { "preserve_thinking_signatures_on_switch": true } }))
             .await
@@ -1958,12 +1992,32 @@ mod tests {
             rec2["compatibility"]["preserve_thinking_signatures_on_switch"],
             json!(true)
         );
+        let rec3 = rt
+            .put(json!({ "compatibility": { "strip_unknown_thinking_signatures": true } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rec3["compatibility"]["preserve_thinking_signatures"],
+            json!(false)
+        );
+        assert_eq!(
+            rec3["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(true)
+        );
+        assert_eq!(
+            rec3["compatibility"]["strip_unknown_thinking_signatures"],
+            json!(true)
+        );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures"],
             json!(false)
         );
         assert_eq!(
             rt.current()["compatibility"]["preserve_thinking_signatures_on_switch"],
+            json!(true)
+        );
+        assert_eq!(
+            rt.current()["compatibility"]["strip_unknown_thinking_signatures"],
             json!(true)
         );
 

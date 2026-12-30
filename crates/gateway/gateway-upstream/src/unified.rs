@@ -1926,6 +1926,7 @@ impl FailoverRunner {
                         let mut stripped = cfg.clone();
                         stripped.preserve_thinking_signatures = false;
                         stripped.preserve_thinking_signatures_on_switch = false;
+                        stripped.strip_unknown_thinking_signatures = false;
                         stripped.thinking_signature_pool =
                             gateway_sanitize::anthropic::AnthropicThinkingSignaturePool::default();
                         std::borrow::Cow::Owned(stripped)

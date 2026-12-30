@@ -64,12 +64,14 @@ use http::{HeaderMap, StatusCode};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 const CLIENT_SIG_PREFIX: &str = "sig_cr_";
 const SIG_OWNER_EDGE_CHARS: usize = 100;
 const SIG_OWNER_MIN_CHARS: usize = 8;
 const SIG_OWNER_MAX_ENTRIES: usize = 32_768;
+
+pub type AnthropicSignatureOwnerPersistHook = Arc<dyn Fn(String, String) + Send + Sync>;
 
 #[derive(Default)]
 struct SignatureOwnerRegistry {
@@ -79,6 +81,25 @@ struct SignatureOwnerRegistry {
 
 static ANTHROPIC_SIG_OWNERS: LazyLock<RwLock<SignatureOwnerRegistry>> =
     LazyLock::new(|| RwLock::new(SignatureOwnerRegistry::default()));
+
+static ANTHROPIC_SIG_OWNER_PERSIST_HOOK: LazyLock<
+    RwLock<Option<AnthropicSignatureOwnerPersistHook>>,
+> = LazyLock::new(|| RwLock::new(None));
+
+/// Installs a write-behind persistence callback invoked whenever a new `(key, account_id)`
+/// Anthropic thinking signature owner is recorded.
+pub fn install_anthropic_signature_owner_persist_hook(hook: AnthropicSignatureOwnerPersistHook) {
+    if let Ok(mut guard) = ANTHROPIC_SIG_OWNER_PERSIST_HOOK.write() {
+        *guard = Some(hook);
+    }
+}
+
+/// Clears the installed persistence callback (primarily for graceful teardown / tests).
+pub fn clear_anthropic_signature_owner_persist_hook() {
+    if let Ok(mut guard) = ANTHROPIC_SIG_OWNER_PERSIST_HOOK.write() {
+        *guard = None;
+    }
+}
 
 /// Computes a deterministic 32-hex key for an Anthropic `thinking.signature` or
 /// `redacted_thinking.data` blob (matching `thinking_signature_key` in `body_prep.rs:2170` /
@@ -101,6 +122,36 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
     Some(hex_encode_lower(&digest)[..32].to_owned())
 }
 
+/// Seeds a persisted `(key, account_id)` owner into the in-process cache without triggering the
+/// write-behind persistence hook (first-writer-wins: existing in-memory entries are kept).
+pub fn seed_anthropic_signature_owner_key(key: &str, account_id: &str) {
+    let key = key.trim();
+    let acct = account_id.trim();
+    if key.is_empty() || acct.is_empty() {
+        return;
+    }
+    if let Ok(guard) = ANTHROPIC_SIG_OWNERS.read() {
+        if guard.owners.contains_key(key) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = ANTHROPIC_SIG_OWNERS.write() {
+        if guard.owners.contains_key(key) {
+            return;
+        }
+        if guard.order.len() >= SIG_OWNER_MAX_ENTRIES {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.owners.remove(&oldest);
+            }
+        }
+        let owned_key = key.to_owned();
+        guard
+            .owners
+            .insert(owned_key.clone(), CompactString::from(acct));
+        guard.order.push_back(owned_key);
+    }
+}
+
 /// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
 /// issuing `account_id` without mutating wire signature bytes (#69 #2).
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
@@ -116,7 +167,11 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
             return;
         }
     }
+    let mut should_persist = false;
     if let Ok(mut guard) = ANTHROPIC_SIG_OWNERS.write() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
         let existed = guard.owners.contains_key(&key);
         guard.owners.insert(key.clone(), CompactString::from(acct));
         if !existed {
@@ -125,19 +180,34 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
                     guard.owners.remove(&oldest);
                 }
             }
-            guard.order.push_back(key);
+            guard.order.push_back(key.clone());
+        }
+        should_persist = true;
+    }
+    if should_persist {
+        let hook = ANTHROPIC_SIG_OWNER_PERSIST_HOOK
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(hook) = hook {
+            hook(key, acct.to_owned());
         }
     }
+}
+
+/// Resolves the `account_id` for a pre-hashed 32-hex signature owner key from the in-process cache.
+pub fn lookup_anthropic_signature_owner_by_key(key: &str) -> Option<CompactString> {
+    ANTHROPIC_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(key).cloned())
 }
 
 /// Resolves the `account_id` that originally issued an Anthropic `thinking.signature` or
 /// `redacted_thinking.data` blob.
 pub fn lookup_anthropic_signature_owner(raw_sig_or_data: &str) -> Option<CompactString> {
     let key = anthropic_signature_owner_key(raw_sig_or_data)?;
-    ANTHROPIC_SIG_OWNERS
-        .read()
-        .ok()
-        .and_then(|g| g.owners.get(&key).cloned())
+    lookup_anthropic_signature_owner_by_key(&key)
 }
 
 const ADVISOR_ENC_OWNER_MAX_ENTRIES: usize = 16_384;

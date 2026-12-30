@@ -206,10 +206,15 @@ impl<'de> Deserialize<'de> for AnthropicThinkingSignaturePool {
 /// `routing.anthropic.brand_sanitizer` (`anthropic-brand-sanitizer.mjs:58-65`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThinkingSignaturePolicy {
-    /// Preserve all non-empty Anthropic thinking signatures and `redacted_thinking`.
+    /// Preserve all non-empty Anthropic thinking signatures and `redacted_thinking`
+    /// (provably cross-account signatures are still stripped unless
+    /// `preserve_thinking_signatures_on_switch` is enabled).
     PreserveAll,
-    /// Post-switch purified follow-up turn: strip prior-slot/unknown-owner signatures while
-    /// preserving signatures verified as belonging to the current target account.
+    /// Preserve non-empty Anthropic thinking signatures and `redacted_thinking` only when
+    /// verified as issued by an account registered in this system (`origin_account_id.is_some()`).
+    PreserveKnownSystemOnly,
+    /// Strip prior-slot/unknown-owner signatures while preserving signatures verified as
+    /// belonging to the current target account (`origin_account_id == Some(target_acct)`).
     PreserveTargetAccountOnly,
     /// Strip all thinking signatures and `redacted_thinking`.
     StripAll,
@@ -238,6 +243,8 @@ pub struct AnthropicSanitizerConfig {
     #[serde(default)]
     pub preserve_thinking_signatures_on_switch: bool,
     #[serde(default)]
+    pub strip_unknown_thinking_signatures: bool,
+    #[serde(default)]
     pub thinking_signature_pool: AnthropicThinkingSignaturePool,
 }
 
@@ -254,6 +261,7 @@ impl Default for AnthropicSanitizerConfig {
             preserve_tool_names: false,
             preserve_thinking_signatures: true,
             preserve_thinking_signatures_on_switch: false,
+            strip_unknown_thinking_signatures: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
@@ -294,6 +302,11 @@ impl AnthropicSanitizerConfig {
         config.preserve_thinking_signatures_on_switch = root
             .get("compatibility")
             .and_then(|compat| compat.get("preserve_thinking_signatures_on_switch"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        config.strip_unknown_thinking_signatures = root
+            .get("compatibility")
+            .and_then(|compat| compat.get("strip_unknown_thinking_signatures"))
             .and_then(Value::as_bool)
             == Some(true);
         config.rewrite_mcp_tools = root
@@ -348,28 +361,39 @@ impl AnthropicSanitizerConfig {
             "preserve_tool_names": self.preserve_tool_names,
             "preserve_thinking_signatures": self.preserve_thinking_signatures,
             "preserve_thinking_signatures_on_switch": self.preserve_thinking_signatures_on_switch,
+            "strip_unknown_thinking_signatures": self.strip_unknown_thinking_signatures,
             "thinking_signature_replace_active": self.is_thinking_signature_replace_active(),
         })
     }
 
     /// Resolves the effective Anthropic thinking-signature policy for this attempt:
-    /// - Switch turn (`ctx.slot_switched`): Stage 2 (`preserve_thinking_signatures_on_switch`).
+    /// - Switch turn (`ctx.slot_switched`): Stage 2 (`preserve_thinking_signatures_on_switch`),
+    ///   narrowed to `PreserveKnownSystemOnly` when `strip_unknown_thinking_signatures` is enabled.
     /// - Post-switch purified follow-up (`!ctx.slot_switched && ctx.session_purified`):
-    ///   `PreserveAll` when Stage 2 is enabled; `PreserveTargetAccountOnly` when Stage 2 is off
-    ///   and Stage 1 is on (stripping residual prior-slot/unknown signatures while keeping
-    ///   signatures verified as issued by `ctx.account_id`); `StripAll` when both are off.
+    ///   `PreserveAll` / `PreserveKnownSystemOnly` when Stage 2 is enabled;
+    ///   `PreserveTargetAccountOnly` when Stage 2 is off and Stage 1 is on; `StripAll` when both off.
     /// - Forced non-switch strip (`ctx.needs_signature_strip`): `StripAll`.
-    /// - Normal turn: Stage 1 (`preserve_thinking_signatures`).
+    /// - Normal turn: Stage 1 (`preserve_thinking_signatures`), narrowed by
+    ///   `strip_unknown_thinking_signatures` to `PreserveTargetAccountOnly` (when Stage 2 is off)
+    ///   or `PreserveKnownSystemOnly` (when Stage 2 is on).
     pub fn thinking_signature_policy(&self, ctx: &SlotContext) -> ThinkingSignaturePolicy {
         if ctx.slot_switched {
             if self.preserve_thinking_signatures_on_switch {
-                ThinkingSignaturePolicy::PreserveAll
+                if self.strip_unknown_thinking_signatures {
+                    ThinkingSignaturePolicy::PreserveKnownSystemOnly
+                } else {
+                    ThinkingSignaturePolicy::PreserveAll
+                }
             } else {
                 ThinkingSignaturePolicy::StripAll
             }
         } else if ctx.session_purified {
             if self.preserve_thinking_signatures_on_switch {
-                ThinkingSignaturePolicy::PreserveAll
+                if self.strip_unknown_thinking_signatures {
+                    ThinkingSignaturePolicy::PreserveKnownSystemOnly
+                } else {
+                    ThinkingSignaturePolicy::PreserveAll
+                }
             } else if self.preserve_thinking_signatures {
                 ThinkingSignaturePolicy::PreserveTargetAccountOnly
             } else {
@@ -378,7 +402,15 @@ impl AnthropicSanitizerConfig {
         } else if ctx.needs_signature_strip {
             ThinkingSignaturePolicy::StripAll
         } else if self.preserve_thinking_signatures {
-            ThinkingSignaturePolicy::PreserveAll
+            if self.strip_unknown_thinking_signatures {
+                if self.preserve_thinking_signatures_on_switch {
+                    ThinkingSignaturePolicy::PreserveKnownSystemOnly
+                } else {
+                    ThinkingSignaturePolicy::PreserveTargetAccountOnly
+                }
+            } else {
+                ThinkingSignaturePolicy::PreserveAll
+            }
         } else {
             ThinkingSignaturePolicy::StripAll
         }
@@ -496,6 +528,7 @@ impl AnthropicSanitizerConfig {
             preserve_tool_names: false,
             preserve_thinking_signatures: true,
             preserve_thinking_signatures_on_switch: false,
+            strip_unknown_thinking_signatures: false,
             thinking_signature_pool: AnthropicThinkingSignaturePool::default(),
         }
     }
@@ -3566,7 +3599,8 @@ impl AnthropicPreSanitizer {
             ThinkingSignaturePolicy::StripAll => {
                 replace_active && draft_has_anthropic_thinking_signature(draft)
             }
-            ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+            ThinkingSignaturePolicy::PreserveKnownSystemOnly
+            | ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                 draft_has_anthropic_thinking_signature(draft)
             }
         };
@@ -3667,7 +3701,7 @@ impl AnthropicPreSanitizer {
         let drop_unsigned_history = ctx.slot_switched
             || ctx.session_purified
             || ctx.needs_signature_strip
-            || policy == ThinkingSignaturePolicy::StripAll;
+            || policy != ThinkingSignaturePolicy::PreserveAll;
 
         let is_sig_compatible = |sig: &gateway_ir::VendorSignature, is_thinking: bool| -> bool {
             if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
@@ -3684,6 +3718,10 @@ impl AnthropicPreSanitizer {
                             .as_deref()
                             .is_none_or(|origin| target_acct.is_empty() || origin == target_acct)
                 }
+                ThinkingSignaturePolicy::PreserveKnownSystemOnly => sig
+                    .origin_account_id
+                    .as_deref()
+                    .is_some_and(|origin| !origin.is_empty()),
                 ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                     !target_acct.is_empty() && sig.origin_account_id.as_deref() == Some(target_acct)
                 }
@@ -3707,6 +3745,9 @@ impl AnthropicPreSanitizer {
                                     target_acct.is_empty() || origin == target_acct
                                 })
                         }
+                        ThinkingSignaturePolicy::PreserveKnownSystemOnly => origin_account_id
+                            .as_deref()
+                            .is_some_and(|origin| !origin.is_empty()),
                         ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
                             !target_acct.is_empty()
                                 && origin_account_id.as_deref() == Some(target_acct)

@@ -5487,3 +5487,333 @@ fn safeguards_and_msys_windows_paths_are_sanitized_on_linux_wrap_slot() {
         "/home/gsalazar44"
     );
 }
+
+#[test]
+fn strip_unknown_thinking_signatures_enforces_system_ownership_across_policies_and_channels() {
+    assert!(!AnthropicSanitizerConfig::default().strip_unknown_thinking_signatures);
+    let parsed_default = AnthropicSanitizerConfig::from_routing_json(&json!({}));
+    assert!(!parsed_default.strip_unknown_thinking_signatures);
+    let parsed_on = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": { "strip_unknown_thinking_signatures": true }
+    }));
+    assert!(parsed_on.strip_unknown_thinking_signatures);
+    assert_eq!(
+        parsed_on.prefix_cache_policy_value()["strip_unknown_thinking_signatures"],
+        json!(true)
+    );
+
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    req.items.push(FlatItem::user_text(0, "turn 1"));
+    // External upstream thinking + redacted_thinking (unknown owner = None).
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("ext thought".into()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "sig_ext_unknown_0123456789",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_ext_unknown_0123456789".into(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    // Another account in this system (`acct-b`).
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("acct b thought".into()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some("acct-b".into()),
+                "sig_sys_acct_b_0123456789",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_sys_acct_b_0123456789".into(),
+                origin_account_id: Some("acct-b".into()),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    // Current target account (`acct-a`).
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("acct a thought".into()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some("acct-a".into()),
+                "sig_sys_acct_a_0123456789",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_sys_acct_a_0123456789".into(),
+                origin_account_id: Some("acct-a".into()),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem::assistant_text(1, "reply 1"));
+    req.items.push(FlatItem::user_text(2, "turn 2"));
+    req.after_parse();
+    let shared = Arc::new(req);
+
+    let sigs_in = |draft: &AttemptDraft| -> Vec<String> {
+        draft
+            .items()
+            .iter()
+            .filter_map(|it| match &it.block {
+                FlatBlock::Thinking {
+                    signature: Some(s), ..
+                } => Some(s.raw_signature.clone()),
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::AnthropicRedactedThinking { data, .. }),
+                    ..
+                } => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        // 1. inbound=true, on_switch=false, strip_unknown=true -> PreserveTargetAccountOnly:
+        //    keeps ONLY `acct-a`, stripping both external unknown and `acct-b`.
+        let cfg_own = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": {
+                "preserve_thinking_signatures": true,
+                "preserve_thinking_signatures_on_switch": false,
+                "strip_unknown_thinking_signatures": true
+            }
+        }));
+        let mut ctx_normal = SlotContext::new(channel, "slot-a");
+        ctx_normal.account_id = "acct-a".into();
+        assert_eq!(
+            cfg_own.thinking_signature_policy(&ctx_normal),
+            ThinkingSignaturePolicy::PreserveTargetAccountOnly
+        );
+        let mut draft_own = AttemptDraft::from_shared(Arc::clone(&shared));
+        ConfiguredAnthropicPreSanitizer::new(cfg_own)
+            .sanitize(&mut draft_own, &ctx_normal)
+            .unwrap();
+        assert!(draft_own.preserve_thinking_signatures);
+        assert_eq!(
+            sigs_in(&draft_own),
+            vec![
+                "sig_sys_acct_a_0123456789",
+                "redacted_sys_acct_a_0123456789"
+            ],
+            "channel={channel:?}"
+        );
+
+        // 2. inbound=true, on_switch=true, strip_unknown=true -> PreserveKnownSystemOnly:
+        //    keeps BOTH `acct-a` and `acct-b`, stripping only external unknown.
+        let cfg_sys = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": {
+                "preserve_thinking_signatures": true,
+                "preserve_thinking_signatures_on_switch": true,
+                "strip_unknown_thinking_signatures": true
+            }
+        }));
+        assert_eq!(
+            cfg_sys.thinking_signature_policy(&ctx_normal),
+            ThinkingSignaturePolicy::PreserveKnownSystemOnly
+        );
+        let mut draft_sys = AttemptDraft::from_shared(Arc::clone(&shared));
+        ConfiguredAnthropicPreSanitizer::new(cfg_sys.clone())
+            .sanitize(&mut draft_sys, &ctx_normal)
+            .unwrap();
+        assert!(draft_sys.preserve_thinking_signatures);
+        assert_eq!(
+            sigs_in(&draft_sys),
+            vec![
+                "sig_sys_acct_b_0123456789",
+                "redacted_sys_acct_b_0123456789",
+                "sig_sys_acct_a_0123456789",
+                "redacted_sys_acct_a_0123456789"
+            ],
+            "channel={channel:?}"
+        );
+
+        // 3. Switch turn (`slot_switched = true`) with on_switch=true, strip_unknown=true:
+        //    also enforces `PreserveKnownSystemOnly` (external unknown still stripped).
+        let mut ctx_sw = SlotContext::new(channel, "slot-a");
+        ctx_sw.account_id = "acct-a".into();
+        ctx_sw.slot_switched = true;
+        ctx_sw.session_purified = true;
+        assert_eq!(
+            cfg_sys.thinking_signature_policy(&ctx_sw),
+            ThinkingSignaturePolicy::PreserveKnownSystemOnly
+        );
+        let mut draft_sw = AttemptDraft::from_shared(Arc::clone(&shared));
+        ConfiguredAnthropicPreSanitizer::new(cfg_sys)
+            .sanitize(&mut draft_sw, &ctx_sw)
+            .unwrap();
+        assert_eq!(
+            sigs_in(&draft_sw),
+            vec![
+                "sig_sys_acct_b_0123456789",
+                "redacted_sys_acct_b_0123456789",
+                "sig_sys_acct_a_0123456789",
+                "redacted_sys_acct_a_0123456789"
+            ],
+            "channel={channel:?}"
+        );
+
+        // 4. Active tool loop carrying ONLY an external unknown signature: stripping it cleanly
+        //    drops the thinking block and downgrades `params.thinking` to Disabled on both channels.
+        let mut loop_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        loop_req.params.thinking = ThinkingMode::Enabled {
+            budget_tokens: Some(1024),
+            display: None,
+        };
+        loop_req.items.push(FlatItem::user_text(0, "run tool"));
+        loop_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("ext tool thought".into()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "sig_ext_tool_loop_0123456789",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        loop_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_01ExtLoop".into(),
+                name: "read".into(),
+                args_json: "{}".into(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        loop_req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "toolu_01ExtLoop".into(),
+                tool_name: Some("read".into()),
+                output_text: "ok".into(),
+                attachments: vec![],
+                is_error: false,
+                loaded_tools: vec![],
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        loop_req.after_parse();
+        let mut loop_draft = AttemptDraft::from_shared(Arc::new(loop_req));
+        let cfg_strict = AnthropicSanitizerConfig::from_routing_json(&json!({
+            "compatibility": {
+                "preserve_thinking_signatures": true,
+                "preserve_thinking_signatures_on_switch": false,
+                "strip_unknown_thinking_signatures": true
+            }
+        }));
+        ConfiguredAnthropicPreSanitizer::new(cfg_strict)
+            .sanitize(&mut loop_draft, &ctx_normal)
+            .unwrap();
+        assert!(
+            !loop_draft
+                .items()
+                .iter()
+                .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+            "external unknown thinking must be dropped on {channel:?}"
+        );
+        assert!(
+            !loop_draft.preserve_thinking_signatures,
+            "no surviving signatures means preserve_thinking_signatures=false on {channel:?}"
+        );
+        assert_eq!(
+            loop_draft.params().thinking,
+            ThinkingMode::Disabled,
+            "broken open tool loop must downgrade thinking to Disabled on {channel:?}"
+        );
+    }
+}
