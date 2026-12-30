@@ -3639,8 +3639,9 @@ impl SlotCreateRuntime for P6Runtime {
             },
         })
     }
-    fn historic_ids(&self) -> Vec<String> {
-        self.accounts
+    async fn historic_ids(&self) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = self
+            .accounts
             .list()
             .iter()
             .filter_map(|a| {
@@ -3648,7 +3649,36 @@ impl SlotCreateRuntime for P6Runtime {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .collect()
+            .collect();
+        match self.store.slot_identities().list(None, false).await {
+            Ok(rows) => {
+                for row in rows {
+                    if !row.slot_id.is_empty() {
+                        ids.insert(row.slot_id);
+                    }
+                    if !row.raw_id.is_empty() {
+                        ids.insert(row.raw_id);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("load historic slot_identities failed: {err}");
+            }
+        }
+        match self
+            .store
+            .codex_slot_runtime()
+            .list_historic_slot_ids()
+            .await
+        {
+            Ok(rows) => {
+                ids.extend(rows.into_iter().filter(|id| !id.is_empty()));
+            }
+            Err(err) => {
+                tracing::warn!("load historic codex slot ids failed: {err}");
+            }
+        }
+        ids.into_iter().collect()
     }
     fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
         self.vm_create_quota(id)
@@ -5254,6 +5284,24 @@ impl SlotCredRuntime for P6Runtime {
             .codex_cred
             .codex_import_credential(vm, body, proxy_url, actor)
             .await?;
+        // `vm` is the record before the import, the last place that names the account a row the
+        // gateway auto-opened was counting for.
+        let text = |path: &str| {
+            let v = vm.pointer(path).and_then(Value::as_str).map(str::trim);
+            v.filter(|s| !s.is_empty())
+        };
+        let (slot, email) = (text("/id").unwrap_or_default(), text("/codex/email"));
+        if let Some(account) = text("/codex/chatgpt_account_id").or(email) {
+            let key = gateway_store::canonical_openai_usage_account_id(slot, account);
+            if let Err(error) = self
+                .store
+                .credential_lifecycles()
+                .name_auto_opened_codex(slot, &key, email)
+                .await
+            {
+                tracing::warn!(%error, slot, "[lifecycle] auto-opened row not named");
+            }
+        }
         if let Some(b) = self.billing.get() {
             b.invalidate_slot_bindings();
         }
