@@ -434,6 +434,17 @@
   grid-template-columns: 1fr 1fr;
   gap: 18px;
 }
+.m-pair[data-split] {
+  gap: 6px 14px;
+}
+.m-pair[data-split] .m-q {
+  gap: 6px;
+  font-size: 12px;
+}
+.m-pair[data-split] .m-q > b {
+  min-width: 34px;
+  font-size: 13.5px;
+}
 .m-q {
   display: flex;
   align-items: center;

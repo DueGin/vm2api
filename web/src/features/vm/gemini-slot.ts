@@ -1,5 +1,4 @@
 import type { ScheduleState, Vm, VmProxySnap } from '@/types/panel-vm'
-import { isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   geminiAccountErrorText,
   geminiAccountStatus,
@@ -7,6 +6,7 @@ import {
   isGeminiAuxTabModel,
   isGeminiQuotaUnprobeable,
 } from '@/lib/gemini-account-status'
+import { isDockerGeminiVm } from '@/lib/vm-kind'
 import type {
   GeminiEnvironment,
   GeminiInventory,
@@ -141,6 +141,264 @@ function pickTightestWindow(
 }
 
 const LONG_HORIZON_WINDOW_MS = 6 * 60 * 60 * 1000
+
+const DEDICATED_3P_RE =
+  /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt)(?:[^a-z0-9]|$)/i
+const DEDICATED_ANY_RE =
+  /(?:^|[^a-z0-9])(?:3p|third[ _-]party|anthropic|openai|claude|gpt|argon)(?:[^a-z0-9]|$)/i
+
+export type GeminiQuotaBucketKind = 'gemini' | 'claude' | 'other'
+
+export type GeminiGroupWindowPick = GeminiWindowPick & {
+  /** 该周期窗口原本有重置时间且已过期，等待重新探测。 */
+  expired: boolean
+}
+
+export type GeminiSplitQuotaGroup = {
+  key: string
+  kind: GeminiQuotaBucketKind
+  /** 简洁展示名：Gemini / Claude / 其他专用分组原名（如 Gemini Argon）。 */
+  label: string
+  /** 上游原始分组名（如 Gemini Models / Claude and GPT models）。 */
+  rawName: string
+  fiveHour: GeminiGroupWindowPick
+  weekly: GeminiGroupWindowPick
+}
+
+function pickGroupPeriodWindow(
+  entries: ReadonlyArray<{
+    remaining_fraction: number | null
+    reset_at?: string | null
+  }>,
+  now: number
+): GeminiGroupWindowPick {
+  if (!entries.length) {
+    return { utilization: null, resetAt: null, expired: false }
+  }
+  const picked = pickTightestWindow(entries, now)
+  if (picked.utilization != null || picked.resetAt != null) {
+    return { ...picked, expired: false }
+  }
+  const hadExpired = entries.some((entry) => {
+    const reset = parseResetMs(entry.reset_at)
+    return (
+      Number.isFinite(reset) &&
+      reset <= now &&
+      isValidFraction(entry.remaining_fraction)
+    )
+  })
+  return { utilization: null, resetAt: null, expired: hadExpired }
+}
+
+function classifyQuotaGroupKind(group: {
+  name: string
+  windows: ReadonlyArray<{ id: string; period: '5h' | 'weekly' }>
+}): GeminiQuotaBucketKind {
+  const ids = group.windows.map((w) => w.id)
+  if (ids.some((id) => id === 'gemini-5h' || id === 'gemini-weekly')) {
+    return 'gemini'
+  }
+  if (
+    ids.some((id) => DEDICATED_3P_RE.test(id)) ||
+    DEDICATED_3P_RE.test(group.name)
+  ) {
+    return 'claude'
+  }
+  if (
+    !DEDICATED_ANY_RE.test(group.name) &&
+    !ids.some((id) => DEDICATED_ANY_RE.test(id))
+  ) {
+    return 'gemini'
+  }
+  return 'other'
+}
+
+/**
+ * 按独立额度组拆分 Google / Antigravity 的 5H 与 7D 窗口（固定顺序：Gemini → Claude → 其他专用组）。
+ * 列表 5H/7D 列、抽屉、详情概览、简卡与移动端共用这一份真源，避免只展示 Gemini 而丢掉 Claude 5H/7D。
+ */
+export function geminiSplitQuotaWindows(
+  environment: GeminiQuotaEnv,
+  now: number = Date.now()
+): GeminiSplitQuotaGroup[] {
+  if (
+    environment.auth_method !== 'oauth' ||
+    environment.quota_status?.snapshot_state === 'unknown' ||
+    isGeminiQuotaUnprobeable(environment)
+  ) {
+    return []
+  }
+
+  const rawGroups = environment.account?.quota_groups ?? []
+  if (rawGroups.length > 0) {
+    const merged = new Map<
+      string,
+      {
+        kind: GeminiQuotaBucketKind
+        label: string
+        rawName: string
+        fiveHourEntries: Array<{
+          id: string
+          remaining_fraction: number | null
+          reset_at?: string | null
+        }>
+        weeklyEntries: Array<{
+          id: string
+          remaining_fraction: number | null
+          reset_at?: string | null
+        }>
+      }
+    >()
+    for (const group of rawGroups) {
+      if (!group.windows?.length) continue
+      const kind = classifyQuotaGroupKind(group)
+      const key =
+        kind === 'gemini'
+          ? 'gemini'
+          : kind === 'claude'
+            ? 'claude'
+            : `other:${group.name.trim().toLowerCase()}`
+      const label =
+        kind === 'gemini'
+          ? 'Gemini'
+          : kind === 'claude'
+            ? 'Claude'
+            : group.name.trim() || '其他'
+      let bucket = merged.get(key)
+      if (!bucket) {
+        bucket = {
+          kind,
+          label,
+          rawName: group.name.trim() || label,
+          fiveHourEntries: [],
+          weeklyEntries: [],
+        }
+        merged.set(key, bucket)
+      }
+      for (const win of group.windows) {
+        if (win.period === '5h') bucket.fiveHourEntries.push(win)
+        else if (win.period === 'weekly') bucket.weeklyEntries.push(win)
+      }
+    }
+
+    const pickPeriod = (
+      entries: Array<{
+        id: string
+        remaining_fraction: number | null
+        reset_at?: string | null
+      }>,
+      canonicalId: string | null
+    ): GeminiGroupWindowPick => {
+      if (canonicalId) {
+        const preferred = entries.find((entry) => entry.id === canonicalId)
+        if (preferred) {
+          const picked = pickGroupPeriodWindow([preferred], now)
+          if (picked.utilization != null || picked.expired) return picked
+        }
+      }
+      return pickGroupPeriodWindow(entries, now)
+    }
+
+    const rank: Record<GeminiQuotaBucketKind, number> = {
+      gemini: 0,
+      claude: 1,
+      other: 2,
+    }
+    return Array.from(merged.entries())
+      .map(([key, bucket]) => {
+        const canonicalPrefix =
+          bucket.kind === 'gemini'
+            ? 'gemini'
+            : bucket.kind === 'claude'
+              ? '3p'
+              : null
+        return {
+          key,
+          kind: bucket.kind,
+          label: bucket.label,
+          rawName: bucket.rawName,
+          fiveHour: pickPeriod(
+            bucket.fiveHourEntries,
+            canonicalPrefix ? `${canonicalPrefix}-5h` : null
+          ),
+          weekly: pickPeriod(
+            bucket.weeklyEntries,
+            canonicalPrefix ? `${canonicalPrefix}-weekly` : null
+          ),
+        }
+      })
+      .sort((a, b) => rank[a.kind] - rank[b.kind])
+  }
+
+  // 旧版宿主无 quota_groups 时，从按模型 quotas 拆分 Gemini 与 Claude（3P）两组
+  const account = environment.account
+  const quotas = (account?.quotas ?? []).filter(
+    (q) => !isGeminiAuxTabModel(q.model)
+  )
+  if (!quotas.length) return []
+
+  const geminiEntries: typeof quotas = []
+  const claudeEntries: typeof quotas = []
+  for (const quota of quotas) {
+    const entry = account?.model_catalog?.find((m) => m.id === quota.model)
+    if (entry?.quota_group === '3p' || entry?.provider === 'anthropic') {
+      claudeEntries.push(quota)
+    } else if (entry?.quota_group === 'gemini') {
+      geminiEntries.push(quota)
+    } else if (DEDICATED_3P_RE.test(quota.model)) {
+      claudeEntries.push(quota)
+    } else if (!DEDICATED_ANY_RE.test(quota.model)) {
+      geminiEntries.push(quota)
+    }
+  }
+
+  const fromQuotas = (
+    key: 'gemini' | 'claude',
+    label: string,
+    list: typeof quotas
+  ): GeminiSplitQuotaGroup | null => {
+    if (!list.length) return null
+    const fiveHour = pickGroupPeriodWindow(list, now)
+    const weekly = pickGroupPeriodWindow(
+      list.filter((entry) => {
+        const reset = parseResetMs(entry.reset_at)
+        return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+      }),
+      now
+    )
+    if (
+      fiveHour.utilization == null &&
+      weekly.utilization == null &&
+      !fiveHour.expired &&
+      !weekly.expired
+    ) {
+      return null
+    }
+    return {
+      key,
+      kind: key,
+      label,
+      rawName: label,
+      fiveHour,
+      weekly,
+    }
+  }
+
+  return [
+    fromQuotas('gemini', 'Gemini', geminiEntries),
+    fromQuotas('claude', 'Claude', claudeEntries),
+  ].filter((g): g is GeminiSplitQuotaGroup => g !== null)
+}
+
+export function geminiSplitQuotaForVm(
+  vm: Vm | null | undefined,
+  now: number = Date.now()
+): GeminiSplitQuotaGroup[] {
+  if (!vm || !vm.has_token) return []
+  const env = geminiQuotaEnvOf(vm)
+  if (!env) return []
+  return geminiSplitQuotaWindows(env, now)
+}
 
 export function geminiQuotaWindows(
   environment: GeminiQuotaEnv,

@@ -74,9 +74,10 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { AutoStopBadge } from './auto-stop-badge'
 import {
   GeminiCreditsBadge,
+  GeminiFamilyIcon,
   GeminiFamilyMiniStrip,
 } from './gemini-account-quota'
-import { geminiQuotaEnvOf } from './gemini-slot'
+import { geminiQuotaEnvOf, geminiSplitQuotaForVm } from './gemini-slot'
 import { HealthScopePills } from './health-status-badges'
 import type { VmTableSort } from './list-view-state'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
@@ -94,6 +95,7 @@ import type { VmBatchSelection } from './vm-batch-selection'
 import {
   allowedAction,
   degradationOnly,
+  isSevenDayWindowKey,
   quotaLevel,
   quotaReading,
   quotaTip,
@@ -115,7 +117,7 @@ import {
 } from './vm-brief-parts'
 import { VmRentedMark } from './vm-owner-line'
 import { useVmPerms } from './vm-perms'
-import { VM_STATES, vmListState, vmWindows } from './vm-rack-model'
+import { leftPct, VM_STATES, vmListState, vmWindows } from './vm-rack-model'
 import {
   buildVmTableGridTemplate,
   colLabel,
@@ -649,7 +651,7 @@ const QUOTA_TEXT: Record<
   unknown: '额度未知',
 }
 
-/** 一个窗口的剩余额度。没有可信读数时写原因，不画进度条。 */
+/** 一个窗口的剩余额度。没有可信读数时写原因，不画进度条。Gemini 槽位按 Gemini / Claude 双组独立展示 5H/7D。 */
 function QuotaCell({
   r,
   window,
@@ -665,6 +667,80 @@ function QuotaCell({
         {QUOTA_TEXT[r.quota.reason]}
       </span>
     )
+  }
+  if ((r.vm.gemini || isDockerGeminiVm(r.vm)) && window !== 'fable') {
+    const allGroups = geminiSplitQuotaForVm(r.vm, now)
+    const primaryGroups = allGroups.filter(
+      (g) => g.kind === 'gemini' || g.kind === 'claude'
+    )
+    const groups =
+      primaryGroups.length > 0 ? primaryGroups : allGroups.slice(0, 2)
+    if (groups.length > 0) {
+      const renderSplitRow = (group: (typeof groups)[number]) => {
+        const pick = window === '5h' ? group.fiveHour : group.weekly
+        const left = pick.expired
+          ? null
+          : pick.utilization != null
+            ? leftPct(pick.utilization * 100)
+            : null
+        const note = pick.expired ? '待刷新' : left == null ? '未探测' : null
+        const reading: QuotaReading = {
+          key: `${group.kind}_${window}`,
+          label: `${group.label} ${window.toUpperCase()}`,
+          left,
+          note,
+          reset: pick.resetAt,
+        }
+        const wait =
+          left != null && expiresAtToMs(pick.resetAt) > now
+            ? shortWait(pick.resetAt, now)
+            : null
+        const iconFamily =
+          group.kind === 'claude'
+            ? 'claude'
+            : group.kind === 'gemini'
+              ? 'gemini'
+              : 'other'
+        return (
+          <div
+            key={group.key}
+            className='ve-mt'
+            data-gemini-window-group={group.kind}
+            title={
+              quotaTip(reading, now) ?? `${reading.label} ${note ?? ''}`.trim()
+            }
+          >
+            <div className='a'>
+              <span className='ve-mt-tag'>
+                <GeminiFamilyIcon family={iconFamily} className='size-3' />
+                <span className='sr-only'>{group.label} </span>
+                {left == null ? (
+                  <span>{note}</span>
+                ) : (
+                  <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
+                )}
+              </span>
+              <span>{wait}</span>
+            </div>
+            <LeftTrack
+              left={left}
+              week={window === '7d'}
+              timeLeft={
+                window === '7d' ? weekTimeLeft(pick.resetAt, now) : null
+              }
+            />
+          </div>
+        )
+      }
+      if (groups.length >= 2) {
+        return (
+          <div className='ve-mt-split' data-gemini-split-window={window}>
+            {groups.map(renderSplitRow)}
+          </div>
+        )
+      }
+      return renderSplitRow(groups[0])
+    }
   }
   let item = r.windows.find((w) => w.key === window)
   if (!item && window !== 'fable') {
@@ -704,8 +780,10 @@ function QuotaCell({
       </div>
       <LeftTrack
         left={left}
-        week={item.key === '7d'}
-        timeLeft={item.key === '7d' ? weekTimeLeft(reset, now) : null}
+        week={isSevenDayWindowKey(item.key)}
+        timeLeft={
+          isSevenDayWindowKey(item.key) ? weekTimeLeft(reset, now) : null
+        }
       />
     </div>
   )

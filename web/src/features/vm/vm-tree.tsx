@@ -30,6 +30,7 @@ import {
   average,
   degradationOnly,
   fleetSummary,
+  isSevenDayWindowKey,
   quotaLevel,
   quotaTip,
   shortWait,
@@ -91,7 +92,7 @@ function TileQuota({
       {quota.items
         .filter((item) => detail || item.key !== 'fable')
         .map((item) => {
-          const week = item.key === '7d'
+          const week = isSevenDayWindowKey(item.key)
           return (
             <div key={item.key} className='meter' title={quotaTip(item, now)}>
               <span className='ve-ell'>

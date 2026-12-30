@@ -2,7 +2,7 @@ import type { Vm } from '@/types/panel-vm'
 import ClaudeColor from '@lobehub/icons/es/Claude/components/Color'
 import GeminiColor from '@lobehub/icons/es/Gemini/components/Color'
 import { Coins, FolderKanban, Sparkles } from 'lucide-react'
-import { expiresAtToMs, fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import {
   formatGeminiCredits,
   remainingQuotaTone,
@@ -11,7 +11,11 @@ import {
   type RemainingTone,
 } from '@/lib/gemini-quota-groups'
 import { cn } from '@/lib/utils'
-import { geminiQuotaEnvOf } from './gemini-slot'
+import {
+  geminiQuotaEnvOf,
+  geminiSplitQuotaWindows,
+  type GeminiGroupWindowPick,
+} from './gemini-slot'
 import { vmWindows } from './vm-rack-model'
 
 const REMAIN_BAR_COLOR: Record<RemainingTone, string> = {
@@ -56,7 +60,7 @@ function BananaIcon({ className }: { className?: string }) {
   )
 }
 
-function GeminiFamilyIcon({
+export function GeminiFamilyIcon({
   family,
   className,
 }: {
@@ -266,7 +270,7 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
     <div data-gemini-row-quota className='hairline-t mt-2.5 space-y-2 pt-2.5'>
       <div className='flex flex-wrap items-center justify-between gap-2 text-[11px]'>
         <span className='font-medium text-muted-foreground'>
-          模型系列余量（剩余比例）
+          模型系列余量（取 5H/7D 最低余量）
         </span>
         <div className='flex items-center gap-1.5'>
           {env.account?.project_id ? (
@@ -342,26 +346,133 @@ export function GeminiRowDetailQuota({ vm, now }: { vm: Vm; now: number }) {
   )
 }
 
-/** 详情页（概览 / 账号）展示的 5H/7D 窗口、共享额度分组与 Claude/Gemini/Banana 模型系列余量。 */
-export function GeminiQuotaOverviewPanel({
-  vm,
-  now,
-}: {
-  vm: Vm
-  now: number
-}) {
+function splitPickCard(pick: GeminiGroupWindowPick): {
+  left: number | null
+  note: string | null
+  reset: string | null
+} {
+  if (pick.expired) {
+    return { left: null, note: '待刷新', reset: null }
+  }
+  const left =
+    pick.utilization != null
+      ? Math.max(0, Math.min(100, (1 - pick.utilization) * 100))
+      : null
+  return {
+    left,
+    note: left == null ? '未探测' : null,
+    reset: pick.resetAt,
+  }
+}
+
+/** 详情页（概览 / 账号）展示的分系列 5H/7D 窗口（Gemini / Claude 独立展示）与模型系列余量。 */
+export function GeminiQuotaOverviewPanel({ vm, now }: { vm: Vm; now: number }) {
   const env = geminiQuotaEnvOf(vm)
   if (!env || env.auth_method !== 'oauth') return null
-  const windows = vmWindows(vm, now).filter(
-    (w) => w.key === '5h' || w.key === '7d'
-  )
-  const groups = env.account?.quota_groups ?? []
+  const splitGroups = geminiSplitQuotaWindows(env, now)
+  const fallbackWindows =
+    splitGroups.length === 0
+      ? vmWindows(vm, now).filter((w) => w.key === '5h' || w.key === '7d')
+      : []
   const probeError = env.account?.usage_probe_error
   return (
-    <div data-gemini-quota-overview className='space-y-2.5'>
-      {windows.length > 0 ? (
+    <div data-gemini-quota-overview className='space-y-3'>
+      {splitGroups.length > 0 ? (
+        <div className='space-y-2.5'>
+          {splitGroups.map((group) => {
+            const familyIcon: GeminiQuotaFamilyKey =
+              group.kind === 'claude'
+                ? 'claude'
+                : group.kind === 'gemini'
+                  ? 'gemini'
+                  : 'other'
+            const heading =
+              group.kind === 'other' ? group.label : `${group.label} 额度`
+            const showRawName =
+              group.rawName &&
+              group.rawName.toLowerCase() !== group.label.toLowerCase() &&
+              group.rawName !== heading
+            const periodCards = (
+              [
+                {
+                  key: '5h' as const,
+                  title: `${group.label} 5H 窗口剩余`,
+                  pick: group.fiveHour,
+                },
+                {
+                  key: '7d' as const,
+                  title: `${group.label} 7D 窗口剩余`,
+                  pick: group.weekly,
+                },
+              ] as const
+            ).filter(
+              (card) =>
+                group.kind !== 'other' ||
+                card.pick.utilization != null ||
+                card.pick.expired ||
+                card.pick.resetAt != null
+            )
+            return (
+              <div
+                key={group.key}
+                data-gemini-quota-group={group.kind}
+                className='space-y-1.5'
+              >
+                <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
+                  <span className='inline-flex items-center gap-1.5 font-medium text-foreground'>
+                    <GeminiFamilyIcon
+                      family={familyIcon}
+                      className='size-3.5'
+                    />
+                    <span>{heading}</span>
+                  </span>
+                  {showRawName ? (
+                    <span className='font-mono text-[10.5px] text-muted-foreground'>
+                      {group.rawName}
+                    </span>
+                  ) : null}
+                </div>
+                <div className='grid gap-2 sm:grid-cols-2'>
+                  {periodCards.map((card) => {
+                    const { left, note, reset } = splitPickCard(card.pick)
+                    const tone = remainingQuotaTone(left)
+                    const wait = reset ? fmtResetBrief(reset, now) : ''
+                    return (
+                      <div
+                        key={card.key}
+                        className='rounded-lg bg-muted/35 px-2.5 py-2 shadow-[inset_0_0_0_1px_var(--hairline)]'
+                      >
+                        <div className='flex items-center justify-between gap-2 text-xs'>
+                          <span className='font-medium text-foreground'>
+                            {card.title}
+                          </span>
+                          <span className='inline-flex items-center gap-2 font-mono tabular-nums'>
+                            {wait ? (
+                              <span className='text-[10.5px] text-muted-foreground'>
+                                重置 {wait}
+                              </span>
+                            ) : null}
+                            <b className={remainingTextClass(tone)}>
+                              {left != null
+                                ? fmtRemainingPct(left)
+                                : (note ?? '未探测')}
+                            </b>
+                          </span>
+                        </div>
+                        <div className='mt-1.5'>
+                          <RemainingBar pct={left} tone={tone} />
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      ) : fallbackWindows.length > 0 ? (
         <div className='grid gap-2 sm:grid-cols-2'>
-          {windows.map((w) => {
+          {fallbackWindows.map((w) => {
             const left =
               w.note == null && w.pct != null
                 ? Math.max(0, Math.min(100, 100 - w.pct))
@@ -385,7 +496,9 @@ export function GeminiQuotaOverviewPanel({
                       </span>
                     ) : null}
                     <b className={remainingTextClass(tone)}>
-                      {left != null ? fmtRemainingPct(left) : (w.note ?? '未探测')}
+                      {left != null
+                        ? fmtRemainingPct(left)
+                        : (w.note ?? '未探测')}
                     </b>
                   </span>
                 </div>
@@ -395,43 +508,6 @@ export function GeminiQuotaOverviewPanel({
               </div>
             )
           })}
-        </div>
-      ) : null}
-      {groups.length > 0 ? (
-        <div className='space-y-1'>
-          <div className='text-[11px] font-medium text-muted-foreground'>
-            共享额度分组（5H / 7D）
-          </div>
-          <div className='grid gap-1'>
-            {groups.map((group) => (
-              <div
-                key={group.windows[0]?.id ?? group.name}
-                className='flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/25 px-2.5 py-1.5 text-[11px] shadow-[inset_0_0_0_1px_var(--hairline)]'
-              >
-                <span className='font-medium text-foreground'>{group.name}</span>
-                <span className='font-mono text-muted-foreground tabular-nums'>
-                  {group.windows
-                    .map((win) => {
-                      const label = win.period === '5h' ? '5H' : '7D'
-                      const resetMs = expiresAtToMs(win.reset_at)
-                      if (
-                        win.remaining_fraction == null ||
-                        (resetMs > 0 && resetMs <= now)
-                      )
-                        return `${label} 未探测`
-                      const pctVal = Math.round(
-                        Math.max(0, Math.min(1, win.remaining_fraction)) * 100
-                      )
-                      const wait = fmtResetBrief(win.reset_at ?? null, now)
-                      return wait
-                        ? `${label} ${pctVal}%（${wait}）`
-                        : `${label} ${pctVal}%`
-                    })
-                    .join(' · ')}
-                </span>
-              </div>
-            ))}
-          </div>
         </div>
       ) : null}
       <GeminiRowDetailQuota vm={vm} now={now} />

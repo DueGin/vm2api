@@ -923,6 +923,18 @@ b[data-level='out'] {
 .ve-qs:has(> :nth-child(3)) {
   gap: 12px;
 }
+/* Google 拆分为 Gemini 5H/7D 与 Claude 5H/7D 四格时采用紧凑 2×2 网格 */
+.ve-qs[data-split] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+.ve-qs[data-split] .ve-mt .a b {
+  font-size: 13px;
+}
+.ve-qs[data-split] .ve-mt .ve-tr {
+  margin: 2px 0;
+}
 .ve-note {
   font-size: 12px;
   line-height: 1.45;
@@ -1179,6 +1191,36 @@ b[data-level='out'] {
   height: 3px;
   margin: 3px 0 0;
 }
+/* 表格 5H/7D 列拆分展示 Gemini 与 Claude 双行 */
+.ve-mt-split {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 118px;
+  min-width: 0;
+}
+.ve-mt-split .ve-mt {
+  width: 100%;
+  flex: none;
+  font-size: 11px;
+  line-height: 1.25;
+}
+.ve-mt-split .ve-mt .a {
+  gap: 3px;
+}
+.ve-mt-split .ve-mt .a b {
+  font-size: 12px;
+}
+.ve-mt-split .ve-mt .ve-tr {
+  height: 2.5px;
+  margin: 2px 0 0;
+}
+.ve-mt-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
 .ve-pager {
   display: flex;
   flex-wrap: wrap;
@@ -1313,6 +1355,26 @@ b[data-level='out'] {
 }
 .ve-wd {
   padding: 10px 0;
+}
+.ve-qgroup + .ve-qgroup {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hairline);
+}
+.ve-qgroup-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.ve-qgroup-hd small {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
 }
 .ve-wd + .ve-wd {
   border-top: 1px solid var(--hairline);

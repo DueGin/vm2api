@@ -8,6 +8,7 @@ import {
   geminiQuotaWindows,
   geminiSlot,
   geminiSlotExpiryEpoch,
+  geminiSplitQuotaWindows,
   hasGeminiPendingExpiry,
 } from './gemini-slot'
 
@@ -730,5 +731,161 @@ describe('Gemini quota window freshness', () => {
     expect(vm.restricted).toBe(false)
     expect(vm.utilization_5h).toBeNull()
     expect(vm.utilization_7d).toBeNull()
+  })
+
+  it('splits Gemini and Claude 5h/7d quota groups independently with canonical ordering and expiry handling', () => {
+    const baseNow = Date.parse('2026-12-30T08:00:00Z')
+    const gemini5hReset = '2026-12-30T10:18:35Z'
+    const gemini7dReset = '2027-01-04T16:37:20Z'
+    const claude5hReset = '2026-12-30T12:00:00Z'
+    const claude7dReset = '2027-01-06T00:00:00Z'
+
+    const env = environment()
+    env.account!.quota_groups = [
+      {
+        name: 'Claude and GPT models',
+        windows: [
+          {
+            id: '3p-5h',
+            period: '5h',
+            remaining_fraction: 1,
+            reset_at: '1970-01-01T00:00:00Z',
+          },
+          {
+            id: '3p-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.75,
+            reset_at: claude7dReset,
+          },
+        ],
+      },
+      {
+        name: 'Gemini Models',
+        windows: [
+          {
+            id: 'gemini-5h',
+            period: '5h',
+            remaining_fraction: 0.986,
+            reset_at: gemini5hReset,
+          },
+          {
+            id: 'gemini-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.61,
+            reset_at: gemini7dReset,
+          },
+        ],
+      },
+      {
+        name: 'Gemini Argon',
+        windows: [
+          {
+            id: 'gemini-argon-weekly',
+            period: 'weekly',
+            remaining_fraction: 0.4,
+            reset_at: gemini7dReset,
+          },
+        ],
+      },
+    ]
+
+    const groups = geminiSplitQuotaWindows(env, baseNow)
+    expect(groups.map((g) => [g.kind, g.label])).toEqual([
+      ['gemini', 'Gemini'],
+      ['claude', 'Claude'],
+      ['other', 'Gemini Argon'],
+    ])
+    expect(groups[0].fiveHour.utilization).toBeCloseTo(0.014, 5)
+    expect(groups[0].fiveHour.resetAt).toBe(gemini5hReset)
+    expect(groups[0].fiveHour.expired).toBe(false)
+    expect(groups[0].weekly.utilization).toBeCloseTo(0.39, 5)
+    expect(groups[0].weekly.resetAt).toBe(gemini7dReset)
+    expect(groups[1].fiveHour).toEqual({
+      utilization: 0,
+      resetAt: null,
+      expired: false,
+    })
+    expect(groups[1].weekly.utilization).toBeCloseTo(0.25, 5)
+    expect(groups[1].weekly.resetAt).toBe(claude7dReset)
+
+    // When Gemini 5h reset_at passes, only Gemini 5h is flagged expired; Claude stays intact.
+    env.account!.quota_groups[0].windows[0].reset_at = claude5hReset
+    const afterGemini5h = Date.parse('2026-12-30T10:20:00Z')
+    const refreshed = geminiSplitQuotaWindows(env, afterGemini5h)
+    expect(refreshed[0].fiveHour).toEqual({
+      utilization: null,
+      resetAt: null,
+      expired: true,
+    })
+    expect(refreshed[0].weekly.utilization).toBeCloseTo(0.39, 5)
+    expect(refreshed[1].fiveHour.expired).toBe(false)
+    expect(refreshed[1].fiveHour.resetAt).toBe(claude5hReset)
+  })
+
+  it('falls back to per-model quotas when quota_groups is empty and returns empty for api_key or unknown/unprobeable', () => {
+    const baseNow = Date.parse('2026-12-30T08:00:00Z')
+    const env = environment()
+    env.account!.quota_groups = []
+    env.account!.quotas = [
+      {
+        model: 'gemini-3-pro',
+        remaining_fraction: 0.8,
+        reset_at: '2026-12-30T11:00:00Z',
+      },
+      {
+        model: 'claude-sonnet-4-6',
+        remaining_fraction: 0.5,
+        reset_at: '2027-01-03T11:00:00Z',
+      },
+      {
+        model: 'tab_flash_lite_preview',
+        remaining_fraction: 1,
+        reset_at: null,
+      },
+    ]
+
+    const fallback = geminiSplitQuotaWindows(env, baseNow)
+    expect(fallback.map((g) => g.kind)).toEqual(['gemini', 'claude'])
+    expect(fallback[0].fiveHour.utilization).toBeCloseTo(0.2, 5)
+    expect(fallback[1].weekly.utilization).toBeCloseTo(0.5, 5)
+
+    expect(
+      geminiSplitQuotaWindows({ ...env, auth_method: 'api_key' }, baseNow)
+    ).toEqual([])
+    expect(
+      geminiSplitQuotaWindows(
+        {
+          ...env,
+          quota_status: {
+            state: 'unknown',
+            snapshot_state: 'unknown',
+            model_count: 2,
+            exhausted_models: [],
+            unknown_count: 2,
+            reset_at: null,
+            checked_at: null,
+          },
+        },
+        baseNow
+      )
+    ).toEqual([])
+    expect(
+      geminiSplitQuotaWindows(
+        {
+          ...env,
+          quota_status: {
+            state: 'unprobeable',
+            probe_supported: false,
+            model_count: 2,
+            exhausted_models: [],
+            unknown_count: 0,
+            reset_at: null,
+            checked_at: null,
+            snapshot_state: 'fresh',
+          },
+        },
+        baseNow
+      )
+    ).toEqual([])
   })
 })

@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button'
 import { slotKernel } from './dataplane-contract'
 import { useVmActions } from './vm-actions-context'
 import {
+  isSevenDayWindowKey,
   quotaLevel,
   quotaTip,
   shortWait,
@@ -123,6 +124,7 @@ function QuotaMeter({ item, now }: { item: QuotaReading; now: number }) {
   const { label, left, note, reset } = item
   const wait =
     left != null && expiresAtToMs(reset) > now ? shortWait(reset, now) : null
+  const isWeek = isSevenDayWindowKey(item.key)
   return (
     <div className='ve-mt' title={quotaTip(item, now)}>
       <div className='a'>
@@ -138,8 +140,8 @@ function QuotaMeter({ item, now }: { item: QuotaReading; now: number }) {
       </div>
       <LeftTrack
         left={left}
-        week={item.key === '7d'}
-        timeLeft={item.key === '7d' ? weekTimeLeft(reset, now) : null}
+        week={isWeek}
+        timeLeft={isWeek ? weekTimeLeft(reset, now) : null}
       />
       <div className='ve-ell'>{wait ? `${wait}后重置` : ' '}</div>
     </div>
@@ -157,13 +159,12 @@ export function QuotaSummary({ vm, now }: { vm: Vm; now: number }) {
       </div>
     )
   }
+  const visible = quota.items.filter((item) => item.key !== 'fable')
   return (
-    <div className='ve-qs'>
-      {quota.items
-        .filter((item) => item.key !== 'fable')
-        .map((item) => (
-          <QuotaMeter key={item.key} item={item} now={now} />
-        ))}
+    <div className='ve-qs' data-split={visible.length >= 4 ? '' : undefined}>
+      {visible.map((item) => (
+        <QuotaMeter key={item.key} item={item} now={now} />
+      ))}
       {quota.weeklyOnly ? (
         <div className='ve-mt'>
           <div className='ve-note'>

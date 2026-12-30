@@ -324,8 +324,11 @@ function GoogleProfile({ vms, now }: { vms: Vm[]; now: number }) {
       />
       {families.size ? (
         <div className='ve-split'>
-          <Section title='各系列平均剩余' note={`${read} 台有读数`} />
-          <div className='ve-qs'>
+          <Section title='各窗口平均剩余' note={`${read} 台有读数`} />
+          <div
+            className='ve-qs'
+            data-split={families.size >= 4 ? '' : undefined}
+          >
             {Array.from(families, ([label, values]) => {
               const left = average(values) ?? 0
               return (
@@ -334,7 +337,7 @@ function GoogleProfile({ vms, now }: { vms: Vm[]; now: number }) {
                     <span>{label}</span>
                     <b data-level={quotaLevel(left)}>{percent(left)}</b>
                   </div>
-                  <LeftTrack left={left} />
+                  <LeftTrack left={left} week={label.endsWith('7D')} />
                 </div>
               )
             })}

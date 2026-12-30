@@ -1409,9 +1409,17 @@ describe('Gemini VM page full UI alignment', () => {
     expect(gemini.seats_used).toBe(1)
     expect(gemini.seats_max).toBe(10)
 
-    // 1. 表格每一列都有数，不写「不适用」；额度写剩余
+    // 1. 表格每一列都有数，不写「不适用」；5H/7D 列拆出 Gemini 与 Claude 两条剩余读数
     const table = html(<Table vms={[gemini]} />)
     const cell = (col: string) => cellOf(table, col, gemini.id)
+    expect(cell('5h')).toContain('data-gemini-split-window="5h"')
+    expect(cell('5h')).toContain('data-gemini-window-group="gemini"')
+    expect(cell('5h')).toContain('data-gemini-window-group="claude"')
+    expect(textOf(cell('5h'))).toMatch(/Gemini\s+25%/)
+    expect(textOf(cell('5h'))).toMatch(/Claude\s+0%/)
+    expect(cell('7d')).toContain('data-gemini-split-window="7d"')
+    expect(textOf(cell('7d'))).toMatch(/Gemini\s+60%/)
+    expect(textOf(cell('7d'))).toMatch(/Claude\s+0%/)
     expect(cell('health')).toContain('>95.0%</b>')
     expect(cell('fable')).toContain('可用 1/2 模型')
     expect(cell('seats')).toContain('1/10')
@@ -1423,14 +1431,19 @@ describe('Gemini VM page full UI alignment', () => {
     expect(table).not.toContain('普通槽')
     expect(table).not.toContain('$12.34')
 
-    // 2. 简明巡检的一行：额度、成功率、今日费用、在途
+    // 2. 简明巡检的一行：拆出 Gemini/Claude 5H/7D 额度、成功率、今日费用、在途
     const row = html(<Brief vms={[gemini]} />)
+    expect(row).toContain('data-split=""')
+    expect(row).toContain('Gemini 5H')
+    expect(row).toContain('Gemini 7D')
+    expect(row).toContain('Claude 5H')
+    expect(row).toContain('Claude 7D')
     expect(row).toContain('>95.0%</b>')
     expect(row).toContain('>$3.45</b>')
     expect(row).toContain('在途')
     expect(row).toContain('>1/10</span>')
 
-    // 3. 顶部汇总把 Gemini 的费用和成功率算进去
+    // 3. 顶部汇总把 Gemini 的费用和成功率算进去，按 Gemini/Claude 窗口均值拆开
     const posture = html(
       <VmPosture
         vms={[gemini]}
@@ -1444,15 +1457,19 @@ describe('Gemini VM page full UI alignment', () => {
     expect(posture).toContain('$3.45')
     expect(posture).toContain('95.0%')
     expect(posture).toContain('有读数 <b>1</b>')
+    expect(posture).toContain('各窗口平均剩余')
+    expect(posture).toContain('Gemini 5H')
+    expect(posture).toContain('Claude 7D')
     expect(posture).not.toContain('普通槽')
 
-    // 4. 抽屉列出多组共享额度、成本和窗口剩余
+    // 4. 抽屉按分组（Gemini 额度、Claude 额度、其他分组）分别展示 5H/7D 窗口条和成本
     const now = Date.parse('2030-01-01T02:00:00Z')
     const drawer = html(<Drawer vm={gemini} now={now} />)
     for (const label of [
       '请求健康',
       '额度窗口',
-      '共享额度分组明细',
+      'Gemini 额度',
+      'Claude 额度',
       'Claude / 3P',
       'Gemini Argon',
       '成本',
@@ -1463,8 +1480,10 @@ describe('Gemini VM page full UI alignment', () => {
     ]) {
       expect(drawer).toContain(label)
     }
-    expect(textOf(drawer)).toMatch(/5H 剩余\s+25%/)
-    expect(textOf(drawer)).toMatch(/7D 剩余\s+60%/)
+    expect(textOf(drawer)).toMatch(/Gemini 5H 剩余\s+25%/)
+    expect(textOf(drawer)).toMatch(/Gemini 7D 剩余\s+60%/)
+    expect(textOf(drawer)).toMatch(/Claude 5H 剩余\s+0%/)
+    expect(textOf(drawer)).toMatch(/Claude 7D 剩余\s+0%/)
 
     // 5. SlotIdentity identifies Gemini instead of Claude; email-first with custom name in tooltip
     const identity = html(<SlotIdentity vm={gemini} compact />)
@@ -2853,7 +2872,7 @@ describe('状态、额度与占位', () => {
 
     const detail = html(<Drawer vm={agVm} now={now} />)
     expect(detail).toContain('data-gemini-row-quota')
-    expect(detail).toContain('模型系列余量（剩余比例）')
+    expect(detail).toContain('模型系列余量（取 5H/7D 最低余量）')
     expect(detail).toContain('data-gemini-project-id="ag-proj-001"')
     expect(detail).toContain('gemini-3.1-flash-image')
     for (const left of ['85%', '35%', '15%']) expect(detail).toContain(left)

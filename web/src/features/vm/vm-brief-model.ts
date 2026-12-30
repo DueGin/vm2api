@@ -28,7 +28,11 @@ import {
   warmupPhaseLabel,
 } from '@/lib/vm-status'
 import { restrictionTitle } from './clear-restriction'
-import { geminiQuotaEnvOf } from './gemini-slot'
+import {
+  geminiQuotaEnvOf,
+  geminiSplitQuotaWindows,
+  type GeminiGroupWindowPick,
+} from './gemini-slot'
 import type { VmPerms } from './vm-perms'
 import {
   codexWindowMode,
@@ -104,6 +108,28 @@ export function quotaReading(w: WindowReadout): QuotaReading {
   }
 }
 
+export function isSevenDayWindowKey(key: string): boolean {
+  return key === '7d' || key.endsWith('_7d')
+}
+
+function splitWindowReading(
+  key: string,
+  label: string,
+  pick: GeminiGroupWindowPick
+): QuotaReading {
+  if (pick.expired) {
+    return { key, label, left: null, note: '待刷新', reset: null }
+  }
+  const left = pick.utilization != null ? leftPct(pick.utilization * 100) : null
+  return {
+    key,
+    label,
+    left,
+    note: left == null ? '未探测' : null,
+    reset: pick.resetAt,
+  }
+}
+
 export function slotQuota(vm: Vm, now: number): SlotQuota {
   const env = geminiQuotaEnvOf(vm)
   if (vm.siwc) {
@@ -153,6 +179,38 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
         detail: at ? `${fmtAgo(at) || at}业务请求成功` : '暂无成功的业务请求',
       }
     }
+    const splitGroups = geminiSplitQuotaWindows(env, now).filter(
+      (g) => g.kind === 'gemini' || g.kind === 'claude'
+    )
+    const hasSplitReadings = splitGroups.some(
+      (g) =>
+        g.fiveHour.utilization != null ||
+        g.weekly.utilization != null ||
+        g.fiveHour.expired ||
+        g.weekly.expired
+    )
+    if (hasSplitReadings) {
+      const items: QuotaReading[] = []
+      for (const group of splitGroups) {
+        items.push(
+          splitWindowReading(
+            `${group.kind}_5h`,
+            `${group.label} 5H`,
+            group.fiveHour
+          ),
+          splitWindowReading(
+            `${group.kind}_7d`,
+            `${group.label} 7D`,
+            group.weekly
+          )
+        )
+      }
+      return {
+        kind: 'readings',
+        weeklyOnly: false,
+        items,
+      }
+    }
     const families = summarizeGeminiQuotaFamilies(env, now).filter(
       (family) => family.remainingPct != null
     )
@@ -171,10 +229,7 @@ export function slotQuota(vm: Vm, now: number): SlotQuota {
     }
   }
   const windows = vmWindows(vm, now).map(quotaReading)
-  if (
-    isDockerGeminiVm(vm) &&
-    windows.every((item) => item.left == null)
-  ) {
+  if (isDockerGeminiVm(vm) && windows.every((item) => item.left == null)) {
     const info = vm.open_agy
     return {
       kind: 'text',
@@ -229,7 +284,7 @@ export function quotaTip(item: QuotaReading, now: number): string | undefined {
   const { key, label, left, reset } = item
   if (left == null) return undefined
   const until = expiresAtToMs(reset)
-  const time = key === '7d' ? weekTimeLeft(reset, now) : null
+  const time = isSevenDayWindowKey(key) ? weekTimeLeft(reset, now) : null
   return [
     `${label} 剩余 ${Math.round(left)}%，已用 ${Math.round(100 - left)}%`,
     until > now

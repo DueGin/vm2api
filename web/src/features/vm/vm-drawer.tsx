@@ -77,8 +77,11 @@ import { ActiveVmBadge } from './active-vm-badge'
 import { AutoStopBadge } from './auto-stop-badge'
 import { ClaudeResetActions } from './claude-reset-actions'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
-import { GeminiRowDetailQuota } from './gemini-account-quota'
-import { geminiQuotaEnvOf } from './gemini-slot'
+import { GeminiFamilyIcon, GeminiRowDetailQuota } from './gemini-account-quota'
+import {
+  geminiSplitQuotaForVm,
+  type GeminiGroupWindowPick,
+} from './gemini-slot'
 import { HealthScopePills } from './health-status-badges'
 import { NodeChip } from './node-chip'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
@@ -100,6 +103,7 @@ import { useVmActions } from './vm-actions-context'
 import {
   allowedAction,
   degradationOnly,
+  isSevenDayWindowKey,
   quotaLevel,
   quotaReading,
   shortWait,
@@ -371,6 +375,7 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
   const { left, note } = quotaReading(w)
   const t = windowTiming(w, now)
   const wait = t.resetMs ? shortWait(w.reset, now) : null
+  const isWeek = isSevenDayWindowKey(w.key)
   return (
     <div className='ve-wd'>
       <div className='a'>
@@ -382,7 +387,7 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
         )}
       </div>
       <div className='bar'>
-        <LeftTrack left={left} week={w.key === '7d'} />
+        <LeftTrack left={left} week={isWeek} />
         {left != null && t.elapsedPct != null ? (
           <em
             style={{ left: `${100 - t.elapsedPct}%` }}
@@ -419,42 +424,29 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
   )
 }
 
-function GeminiGroups({ vm, now }: { vm: Vm; now: number }) {
-  const groups = geminiQuotaEnvOf(vm)?.account?.quota_groups ?? []
-  if (groups.length < 2) return null
-  return (
-    <div className='ve-split'>
-      <div className='ve-note mb-1'>共享额度分组明细（剩余）</div>
-      <ul>
-        {groups.map((group) => (
-          <li key={group.windows[0]?.id ?? group.name} className='ve-er'>
-            <span className='ve-ell'>{group.name}</span>
-            <span>
-              {group.windows
-                .map((win) => {
-                  const label = win.period === '5h' ? '5H' : '7D'
-                  const reset = expiresAtToMs(win.reset_at)
-                  if (
-                    win.remaining_fraction == null ||
-                    (reset > 0 && reset <= now)
-                  )
-                    return `${label} 未探测`
-                  const left = `${label} ${Math.round(Math.max(0, Math.min(1, win.remaining_fraction)) * 100)}%`
-                  return reset > now
-                    ? `${left}（${shortWait(win.reset_at, now)}）`
-                    : left
-                })
-                .join(' · ')}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
+function splitWindowReadout(
+  key: string,
+  label: string,
+  pick: GeminiGroupWindowPick,
+  windowMinutes: number
+): WindowReadout {
+  if (pick.expired) {
+    return { key, label, pct: null, note: '待刷新', reset: null, windowMinutes }
+  }
+  return {
+    key,
+    label,
+    pct: pick.utilization != null ? pick.utilization * 100 : null,
+    note: null,
+    reset: pick.resetAt,
+    windowMinutes,
+  }
 }
 
 function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
   const quota = slotQuota(vm, now)
+  const isGemini = Boolean(vm.gemini || isDockerGeminiVm(vm))
+  const splitGroups = isGemini ? geminiSplitQuotaForVm(vm, now) : []
   const all = vmWindows(vm, now)
   // Gemini 有模型系列读数时，没探测到的 5H/7D 窗口不再单列。
   const byFamily =
@@ -472,19 +464,88 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
         </p>
       ) : (
         <>
-          {windows.map((w) => (
-            <WindowRow key={w.key} w={w} now={now} />
-          ))}
-          {windows.length ? <UsageLegend /> : null}
-          {quota.weeklyOnly ? (
-            <p className='ve-note mt-1'>仅周额度：该账号没有 5H 窗口。</p>
-          ) : null}
-          {vm.gemini || isDockerGeminiVm(vm) ? (
+          {splitGroups.length > 0 ? (
             <>
-              <GeminiGroups vm={vm} now={now} />
-              <GeminiRowDetailQuota vm={vm} now={now} />
+              {splitGroups.map((group) => {
+                const iconFamily =
+                  group.kind === 'claude'
+                    ? 'claude'
+                    : group.kind === 'gemini'
+                      ? 'gemini'
+                      : 'other'
+                const heading =
+                  group.kind === 'other' ? group.label : `${group.label} 额度`
+                const showRawName =
+                  group.rawName &&
+                  group.rawName.toLowerCase() !== group.label.toLowerCase() &&
+                  group.rawName !== heading
+                const rows: WindowReadout[] = []
+                const include5h =
+                  group.kind !== 'other' ||
+                  group.fiveHour.utilization != null ||
+                  group.fiveHour.expired ||
+                  group.fiveHour.resetAt != null
+                const include7d =
+                  group.kind !== 'other' ||
+                  group.weekly.utilization != null ||
+                  group.weekly.expired ||
+                  group.weekly.resetAt != null
+                if (include5h) {
+                  rows.push(
+                    splitWindowReadout(
+                      `${group.key}_5h`,
+                      `${group.label} 5H`,
+                      group.fiveHour,
+                      5 * 60
+                    )
+                  )
+                }
+                if (include7d) {
+                  rows.push(
+                    splitWindowReadout(
+                      `${group.key}_7d`,
+                      `${group.label} 7D`,
+                      group.weekly,
+                      7 * 24 * 60
+                    )
+                  )
+                }
+                return (
+                  <div
+                    key={group.key}
+                    className='ve-qgroup'
+                    data-gemini-quota-group={group.kind}
+                  >
+                    <div className='ve-qgroup-hd'>
+                      <span className='inline-flex items-center gap-1.5'>
+                        <GeminiFamilyIcon
+                          family={iconFamily}
+                          className='size-3.5'
+                        />
+                        <span>{heading}</span>
+                      </span>
+                      {showRawName ? <small>{group.rawName}</small> : null}
+                    </div>
+                    {rows.map((w) => (
+                      <WindowRow key={w.key} w={w} now={now} />
+                    ))}
+                  </div>
+                )
+              })}
+              <UsageLegend />
             </>
-          ) : null}
+          ) : (
+            <>
+              {windows.map((w) => (
+                <WindowRow key={w.key} w={w} now={now} />
+              ))}
+              {windows.length ? <UsageLegend /> : null}
+              {quota.weeklyOnly ? (
+                <p className='ve-note mt-1'>仅周额度：该账号没有 5H 窗口。</p>
+              ) : null}
+            </>
+          )}
+          {isGemini ? <GeminiRowDetailQuota vm={vm} now={now} /> : null}
         </>
       )}
       <div className='mt-3 grid gap-2'>

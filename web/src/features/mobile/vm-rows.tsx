@@ -11,6 +11,7 @@ import {
 import type { VmBatchSelection } from '@/features/vm/vm-batch-selection'
 import {
   degradationOnly,
+  isSevenDayWindowKey,
   quotaLevel,
   slotQuota,
   slotReason,
@@ -45,29 +46,39 @@ function RowQuota({ vm, now }: { vm: Vm; now: number }) {
         {quota.title}
       </span>
     )
-  const items = quota.items.filter((item) => item.key !== 'fable').slice(0, 2)
+  const visible = quota.items.filter((item) => item.key !== 'fable')
+  const isSplit = visible.some(
+    (item) => item.key.startsWith('gemini_') || item.key.startsWith('claude_')
+  )
+  const items = visible.slice(0, isSplit ? 4 : 2)
   if (items.every((item) => item.left == null)) {
     return <span className='none'>额度{items[0]?.note ?? '未探测'}</span>
   }
   return (
-    <span className='m-pair'>
-      {items.map(({ key, label, left, note, reset }) => (
-        <span key={key} className='m-q'>
-          <span className='ve-ell'>{label}</span>
-          {left == null ? (
-            <span className='ve-ell'>{note}</span>
-          ) : (
-            <>
-              <LeftTrack
-                left={left}
-                week={key === '7d'}
-                timeLeft={key === '7d' ? weekTimeLeft(reset, now) : null}
-              />
-              <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
-            </>
-          )}
-        </span>
-      ))}
+    <span
+      className='m-pair'
+      data-split={isSplit && items.length > 2 ? '' : undefined}
+    >
+      {items.map(({ key, label, left, note, reset }) => {
+        const isWeek = isSevenDayWindowKey(key)
+        return (
+          <span key={key} className='m-q'>
+            <span className='ve-ell'>{label}</span>
+            {left == null ? (
+              <span className='ve-ell'>{note}</span>
+            ) : (
+              <>
+                <LeftTrack
+                  left={left}
+                  week={isWeek}
+                  timeLeft={isWeek ? weekTimeLeft(reset, now) : null}
+                />
+                <b data-level={quotaLevel(left)}>{Math.round(left)}%</b>
+              </>
+            )}
+          </span>
+        )
+      })}
     </span>
   )
 }

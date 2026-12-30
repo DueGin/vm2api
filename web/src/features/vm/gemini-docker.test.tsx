@@ -418,9 +418,10 @@ describe('Docker Open AGY slots', () => {
     if (quota.kind === 'readings') {
       expect(quota.items.map((i) => [i.key, Math.round(i.left ?? -1)])).toEqual(
         [
-          ['claude', 60],
-          ['gemini', 85],
-          ['banana', 40],
+          ['gemini_5h', 85],
+          ['gemini_7d', 92],
+          ['claude_5h', 60],
+          ['claude_7d', 75],
         ]
       )
     }
@@ -435,10 +436,18 @@ describe('Docker Open AGY slots', () => {
     const overview = renderToStaticMarkup(
       <GeminiQuotaOverviewPanel vm={quotedDocker} now={now} />
     )
-    expect(overview).toContain('5H 窗口剩余')
-    expect(overview).toContain('7D 窗口剩余')
+    expect(overview).toContain('data-gemini-quota-group="gemini"')
+    expect(overview).toContain('data-gemini-quota-group="claude"')
+    expect(overview).toContain('Gemini 额度')
+    expect(overview).toContain('Claude 额度')
+    expect(overview).toContain('Gemini 5H 窗口剩余')
+    expect(overview).toContain('Gemini 7D 窗口剩余')
+    expect(overview).toContain('Claude 5H 窗口剩余')
+    expect(overview).toContain('Claude 7D 窗口剩余')
     expect(overview).toContain('85%')
     expect(overview).toContain('92%')
+    expect(overview).toContain('60%')
+    expect(overview).toContain('75%')
     expect(overview).toContain('Claude')
     expect(overview).toContain('Gemini')
     expect(overview).toContain('Banana')

@@ -23,7 +23,12 @@ export function windowTiming(w: WindowReadout, now: number): WindowTiming {
   const span =
     w.windowMinutes != null && w.windowMinutes > 0
       ? w.windowMinutes * 60_000
-      : WINDOW_SPAN_MS[w.key]
+      : (WINDOW_SPAN_MS[w.key] ??
+        (w.key.endsWith('_5h')
+          ? WINDOW_SPAN_MS['5h']
+          : w.key.endsWith('_7d')
+            ? WINDOW_SPAN_MS['7d']
+            : undefined))
   const resetMs = expiresAtToMs(w.reset) || null
   if (!span || !resetMs || resetMs <= now) {
     return {
