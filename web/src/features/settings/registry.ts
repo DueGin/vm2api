@@ -668,6 +668,19 @@ function scheduler(v: VendorId): SettingPage {
           DAILY_TABLE,
         ]),
       a &&
+        G('新账号预热', [
+          S('登录新账号后自动预热', 'warmup.enabled', {
+            hint: '关闭时可在实例详情里手动开始。',
+          }),
+          N('每分钟最多请求', 'warmup.target_rpm', '次', 1, 200, {
+            hint: '不会高于账号现有上限，只影响之后开始的预热。',
+          }),
+          N('至少预热', 'warmup.min_hours', '小时', 1, 720),
+          N('至少成功请求', 'warmup.min_requests', '次', 1, 1000000, {
+            hint: '时长和请求数都达到后自动结束。',
+          }),
+        ]),
+      a &&
         G('实例', [
           S('提前预热', 'inference.prewarm_enabled'),
           C(

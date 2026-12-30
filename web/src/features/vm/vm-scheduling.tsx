@@ -189,7 +189,7 @@ export function VmSchedulingBlock({
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
       toast.success(
-        kind === 'start' ? '已开始预热' : '已关闭预热，RPM 上限恢复跟随分档'
+        kind === 'start' ? '已开始预热' : '已关闭预热，RPM 上限已恢复'
       )
       await qc.invalidateQueries()
     },
@@ -207,6 +207,10 @@ export function VmSchedulingBlock({
               开始于 {fmtExpiresAt(vm.warmup.started_at)} · 当前上限{' '}
               {rpmMax ? `${rpmMax} RPM` : '不限'}
             </div>
+            <div>
+              满 {vm.warmup.min_hours} 小时且成功 {vm.warmup.min_requests}{' '}
+              次后自动结束，已成功 {vm.warmup.success_requests} 次
+            </div>
             {vm.warmup.phase === 'abnormal' && (
               <div>
                 最近一次严重错误 {fmtExpiresAt(vm.warmup.last_fatal_at)}
@@ -222,7 +226,7 @@ export function VmSchedulingBlock({
               className='shrink-0 rounded border border-sky-600 px-2 py-1 text-xs font-medium text-sky-800 hover:bg-sky-200 disabled:opacity-50 dark:text-sky-200 dark:hover:bg-sky-800'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('graduate')}
-              title='立即转正并恢复分档 RPM 上限'
+              title='立即结束预热并恢复原来的 RPM 上限'
             >
               关闭预热
             </button>
@@ -246,7 +250,7 @@ export function VmSchedulingBlock({
               className='shrink-0 rounded-[3px] border border-sky-400/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-300 dark:hover:bg-sky-400/10'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('start')}
-              title='按预热设置限制本槽每分钟的请求数'
+              title='临时压低本实例每分钟的请求数，不会高于现有上限'
             >
               开始预热
             </button>

@@ -199,6 +199,9 @@ impl ChatTransport for InProcessChat {
     }
 }
 
+/// Writes a slot's RPM limit to its account row.
+pub type AccountRpmSync = Arc<dyn Fn(&Value) + Send + Sync>;
+
 /// What the three monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`) and
 /// the panel's test-chat / count-tokens handlers share.
 #[derive(Clone)]
@@ -216,6 +219,7 @@ pub struct Shared {
     pub data_dir: PathBuf,
     pub http_client: reqwest::Client,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    pub sync_account_rpm: AccountRpmSync,
 }
 
 impl Shared {
@@ -971,8 +975,11 @@ impl vm2_monitors::warmup::WarmupWorld for WarmupWorldImpl {
                     .and_then(JsValue::as_object)
                     .cloned()
                     .unwrap_or_default();
-                p.set("maxRpm", v);
-                p.set("rpmOverride", false);
+                // Graduation already restored the operator's own pin.
+                if p.get("rpmOverride") != Some(&JsValue::Bool(true)) {
+                    p.set("maxRpm", v);
+                    p.set("rpmOverride", false);
+                }
                 r.set("policy", p);
                 r.set("updated_at", vm2_slot::util::iso_from_ms((self.0.now)()));
                 vm2_slot::vm_file::Patch::Mutated
@@ -980,6 +987,7 @@ impl vm2_monitors::warmup::WarmupWorld for WarmupWorldImpl {
             if let Ok(Some(obj)) = out {
                 let _ = vm2_slot::lifecycle::VmPgMirror::upsert(self.0.plane.mirror.as_ref(), &obj)
                     .await;
+                (self.0.sync_account_rpm)(&vm2_slot::json_bridge::to_serde(&JsValue::Object(obj)));
             }
         })
     }
@@ -1260,6 +1268,7 @@ pub struct MonitorInputs {
     pub gpt_policy: Arc<GptPolicyCache>,
     pub data_dir: PathBuf,
     pub http_client: reqwest::Client,
+    pub sync_account_rpm: AccountRpmSync,
 }
 
 /// The three monitors (`warmup`, `schedule`, `health`) and the shared loopback runner.
@@ -1291,6 +1300,7 @@ pub async fn build(i: MonitorInputs) -> Monitors {
         data_dir: i.data_dir,
         http_client: i.http_client,
         now: now.clone(),
+        sync_account_rpm: i.sync_account_rpm,
     };
     let doc = (i.routing)();
     let warmup = vm2_monitors::warmup::WarmupMonitor::new(

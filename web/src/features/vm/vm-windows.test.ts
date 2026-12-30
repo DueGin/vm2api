@@ -630,6 +630,9 @@ describe('简明巡检的额度、原因与主按钮', () => {
       accumulated_minutes: 10,
       target_rpm: 12,
       last_fatal_at: null,
+      success_requests: 0,
+      min_hours: 24,
+      min_requests: 100,
     }
     expect(slotReason(vm({ warmup }), now)).toBe('预热暂停')
     expect(

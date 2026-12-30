@@ -1106,6 +1106,11 @@ export type Vm = {
     accumulated_minutes: number
     target_rpm: number
     last_fatal_at: string | null
+    /** 预热开始后成功的请求数，随计时一起更新。 */
+    success_requests: number
+    /** 结束条件：可调度时长（小时）和成功请求数都要达到。 */
+    min_hours: number
+    min_requests: number
   } | null
   /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   online_sessions?: number

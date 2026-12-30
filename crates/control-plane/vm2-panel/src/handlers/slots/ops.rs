@@ -777,22 +777,26 @@ pub async fn restart(
 
 // ---------------------------------------------------------------------------- warmup
 
-/// `normalizeWarmupConfig(raw)` (pool/account-warmup.mjs:45), the fields the routes read.
-pub(super) fn warmup_config(raw: Option<&Value>) -> (f64, f64) {
-    let clamp = |v: Option<&Value>, min: f64, max: f64, fb: f64| {
-        let n = super::js::number(v);
-        if !n.is_finite() || n <= 0.0 {
-            fb
-        } else {
-            n.clamp(min, max)
-        }
+/// What starting a warm-up pins: `(target, prior)`. The target only ever tightens the limit the
+/// slot already has (`0` = unlimited); `prior` is the operator's own pin, restored at the end.
+pub(super) fn warmup_pin(policy: Option<&Value>, wanted: f64, tier_rpm: f64) -> (f64, Option<f64>) {
+    let get = |k: &str| policy.and_then(|p| p.get(k));
+    let warming = get("warmup").filter(|w| truthy(w.get("started_at")));
+    let current = get("maxRpm").and_then(Value::as_f64);
+    let prior = match warming {
+        Some(w) => w.get("prior_rpm").and_then(Value::as_f64),
+        None => current.filter(|_| get("rpmOverride") == Some(&Value::Bool(true))),
     };
-    let src = raw.filter(|v| v.is_object());
-    let g = |k: &str| src.and_then(|s| s.get(k));
-    (
-        clamp(g("target_rpm"), 1.0, 200.0, 30.0),
-        clamp(g("fatal_window_hours"), 1.0, 168.0, 6.0),
-    )
+    // While warming, `maxRpm` is the warm-up's own pin.
+    let limit = prior
+        .or(current.filter(|_| warming.is_none()))
+        .unwrap_or(tier_rpm);
+    let target = if limit > 0.0 {
+        wanted.min(limit)
+    } else {
+        wanted
+    };
+    (target, prior)
 }
 
 fn iso(ms: i64) -> String {
@@ -815,7 +819,8 @@ pub async fn warmup(
         return msg(400, "warmup 仅支持 Claude 槽位");
     }
     let routing = rt.routing();
-    let (default_target, fatal_hours) = warmup_config(routing.get("warmup"));
+    let config = crate::routing::config::normalize_warmup(routing.get("warmup"));
+    let default_target = super::js::number(config.get("target_rpm"));
     let target = match body.get("target_rpm") {
         None | Some(Value::Null) => f64::NAN,
         v => super::js::number(v),
@@ -842,17 +847,22 @@ pub async fn warmup(
             } else {
                 default_target
             };
-            let t = if !wanted.is_finite() || wanted <= 0.0 {
+            let wanted = if !wanted.is_finite() || wanted <= 0.0 {
                 default_target
             } else {
                 wanted.clamp(1.0, 200.0)
             };
+            let (_, tier_rpm) = super::patch::resolve_inherit(&routing, &vm);
+            let (t, prior) = warmup_pin(vm.get("policy"), wanted, tier_rpm);
             let at = iso(now);
             let mut seg = JsObject::new();
             seg.set("started_at", at.clone());
             seg.set("target_rpm", t);
             seg.set("accumulated_minutes", 0.0);
             seg.set("base_success_requests", if had { 0.0 } else { base });
+            if let Some(n) = prior {
+                seg.set("prior_rpm", n);
+            }
             let mut ev = JsObject::new();
             ev.set("at", at);
             ev.set("kind", if had { "restart" } else { "start" });
@@ -878,7 +888,7 @@ pub async fn warmup(
             let summary = super::view::warmup_summary(
                 &obj_value(&policy),
                 rec.get("schedulable") != Some(&JsValue::Bool(false)),
-                fatal_hours,
+                &config,
                 now as f64,
             );
             json(StatusCode::OK, &json!({ "ok": true, "warmup": summary }))
@@ -922,14 +932,16 @@ pub async fn warmup_graduate(
             if lc2.deps.store.write(&id2, &rec).is_err() {
                 return err(500, "vm_write_failed", "vm write failed");
             }
-            // inheritVmScheduling(id, { rpm: true }): the tier RPM, not a pin (applyVmRpm override=false).
+            // The pin from before the warm-up, else inheritVmScheduling(id, { rpm: true }): the tier RPM.
+            let prior = w.get("prior_rpm").map(to_serde).and_then(|v| v.as_f64());
             let routing = rt.routing();
-            let (_, tier_rpm) = super::patch::resolve_inherit(&routing, &obj_value(&rec));
+            let rpm = prior
+                .unwrap_or_else(|| super::patch::resolve_inherit(&routing, &obj_value(&rec)).1);
             let saved = lc2.deps.store.patch(&id2, |r| {
                 let mut p = r.get("policy").and_then(JsValue::as_object).cloned().unwrap_or_default();
-                let v = if tier_rpm.is_finite() { tier_rpm.clamp(0.0, 1e6) } else { 0.0 };
+                let v = if rpm.is_finite() { rpm.clamp(0.0, 1e6) } else { 0.0 };
                 p.set("maxRpm", v);
-                p.set("rpmOverride", false);
+                p.set("rpmOverride", prior.is_some());
                 r.set("policy", p);
                 Patch::Mutated
             });
@@ -2225,7 +2237,7 @@ pub async fn desktop_post(
 
 #[cfg(test)]
 mod tests {
-    use super::is_count_tokens_enabled;
+    use super::{is_count_tokens_enabled, warmup_pin};
     use serde_json::json;
 
     #[tokio::test]
@@ -2344,5 +2356,31 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warmup_only_tightens_the_limit_and_remembers_the_operator_pin() {
+        let pin = |p: serde_json::Value, tier| warmup_pin(Some(&p), 5.0, tier);
+        assert_eq!(warmup_pin(None, 30.0, 10.0), (10.0, None));
+        assert_eq!(
+            pin(json!({"maxRpm": 10, "rpmOverride": false}), 10.0),
+            (5.0, None)
+        );
+        // Unlimited (0) takes the target; a lower pin stays and is remembered.
+        assert_eq!(pin(json!({}), 0.0), (5.0, None));
+        assert_eq!(
+            pin(json!({"maxRpm": 3, "rpmOverride": true}), 10.0),
+            (3.0, Some(3.0))
+        );
+        assert_eq!(
+            pin(json!({"maxRpm": 0, "rpmOverride": true}), 10.0),
+            (5.0, Some(0.0))
+        );
+        // Restarting while warming: the current limit is the warm-up's own, not the operator's.
+        let w = json!({"started_at": "x", "prior_rpm": 8});
+        let p = json!({"maxRpm": 5, "rpmOverride": true, "warmup": w});
+        assert_eq!(warmup_pin(Some(&p), 20.0, 10.0), (8.0, Some(8.0)));
+        let p = json!({"maxRpm": 5, "rpmOverride": true, "warmup": {"started_at": "x"}});
+        assert_eq!(warmup_pin(Some(&p), 20.0, 10.0), (10.0, None));
     }
 }

@@ -113,6 +113,7 @@ const OWN_PATHS: Record<VendorId, string[]> = {
     quota.gate_overshoot quota.exhaustion_guard quota.weekly_split.enabled
     quota.daily_session_gate.tier_limits.pro
     quota.daily_session_gate.hourly_tier_limits.max_5x
+    warmup.enabled warmup.target_rpm warmup.min_hours warmup.min_requests
     inference.prewarm_enabled inference.mode_b_builder_profile
     inference.mode_b_max_builders inference.session_idle_ttl_seconds
     anthropic.brand_sanitizer.enabled anthropic.brand_sanitizer.custom_rules

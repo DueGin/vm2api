@@ -20,8 +20,8 @@ use crate::js::{
     trim, truthy,
 };
 
-/// `DEFAULT_WARMUP` (account-warmup.mjs:20).
-pub const DEFAULT_TARGET_RPM: f64 = 30.0;
+/// Default warm-up RPM, below the 10 RPM tier limit it is meant to tighten.
+pub const DEFAULT_TARGET_RPM: f64 = 5.0;
 
 /// `normalizeWarmupConfig(raw)` (account-warmup.mjs:45).
 #[derive(Clone, Debug, PartialEq)]
@@ -74,9 +74,10 @@ impl WarmupConfig {
     }
 }
 
-/// `FATAL_ERROR_SQL` (account-warmup.mjs:59).
+/// `FATAL_ERROR_SQL` (account-warmup.mjs:59), plus the upstream's own code for a rejected or
+/// revoked token.
 pub const FATAL_ERROR_SQL: &str = "(error_code LIKE 'upstream_auth%' OR error_code LIKE 'oauth%'
-  OR error_code IN ('refusal_guard','kernel_unavailable','upstream_forbidden')
+  OR error_code IN ('authentication_error','refusal_guard','kernel_unavailable','upstream_forbidden')
   OR error_message LIKE '%organization%')";
 
 /// `warmupOf(vm)`: `policy.warmup` when it is an object with a truthy `started_at`.
@@ -218,20 +219,36 @@ pub enum Applied {
 }
 
 /// `applyWarmupAction` steps between load and save on one record; returns what to save.
-/// `stamp` is `now` as ISO; `interval_minutes` the rounded tick length.
+/// `stamp` is `now` as ISO; `interval_minutes` the rounded tick length, the most one tick may add.
 pub fn apply_to_record(
     vm: &mut Value,
     decision: &Decision,
     interval_minutes: f64,
+    success_requests: f64,
     stamp: &str,
     cfg: &WarmupConfig,
 ) -> (Applied, bool) {
     match decision {
         Decision::Accumulate => {
             let w = warmup_mut(vm);
-            let next = number_or0(w.get("accumulated_minutes")) + interval_minutes;
-            w.insert("accumulated_minutes".into(), num(next));
-            (Applied::Accumulate(next), true)
+            let done = number_or0(w.get("accumulated_minutes"));
+            // The monitor also ticks on process start: count the time that really passed.
+            let since = w
+                .get("last_tick_at")
+                .filter(|v| truthy(Some(v)))
+                .or_else(|| w.get("started_at"))
+                .and_then(|v| crate::js::date_parse(&string(Some(v))));
+            let elapsed = match (since, crate::js::date_parse(stamp)) {
+                (Some(a), Some(b)) => math_round((b - a) / 60_000.0).clamp(0.0, interval_minutes),
+                _ => interval_minutes,
+            };
+            if elapsed == 0.0 {
+                return (Applied::Accumulate(done), false);
+            }
+            w.insert("accumulated_minutes".into(), num(done + elapsed));
+            w.insert("last_tick_at".into(), json!(stamp));
+            w.insert("success_requests".into(), num(success_requests));
+            (Applied::Accumulate(done + elapsed), true)
         }
         Decision::Follow(t) => {
             let w = warmup_mut(vm);
@@ -251,9 +268,15 @@ pub fn apply_to_record(
         }
         Decision::Graduate => {
             let p = policy_mut(vm);
-            p.shift_remove("warmup");
-            p.shift_remove("maxRpm");
-            p.insert("rpmOverride".into(), Value::Bool(false));
+            let prior = p
+                .shift_remove("warmup")
+                .and_then(|w| w.get("prior_rpm").and_then(Value::as_f64));
+            // The operator's own pin comes back; without one `inherit_rpm` fills in the tier RPM.
+            match prior {
+                Some(n) => p.insert("maxRpm".into(), num(n)),
+                None => p.shift_remove("maxRpm"),
+            };
+            p.insert("rpmOverride".into(), Value::Bool(prior.is_some()));
             (Applied::Graduate, true)
         }
         Decision::Pause => (Applied::Pause, false),
@@ -393,7 +416,8 @@ pub trait WarmupWorld: Send + Sync {
     fn load<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, Option<Value>>;
     /// `saveVm(vm)` (inside the lock).
     fn save<'a>(&'a self, vm: &'a Value) -> BoxFut<'a, Result<(), String>>;
-    /// `inheritRpm(id)` = `inheritVmScheduling(id, { rpm: true })` (inside the lock).
+    /// `inheritRpm(id)` = `inheritVmScheduling(id, { rpm: true })` (inside the lock): the tier RPM
+    /// unless the slot carries a pin, and the account row follows either way.
     fn inherit_rpm<'a>(&'a self, vm_id: &'a str) -> BoxFut<'a, ()>;
     /// `syncScheduler(reason)` (`schedulerRuntime.syncConfigNow`).
     fn sync_scheduler<'a>(&'a self, reason: &'a str) -> BoxFut<'a, Result<(), String>>;
@@ -512,6 +536,7 @@ impl WarmupMonitor {
             success_requests: js_max0(success_total - base),
         };
         let decision = evaluate_warmup(vm, &snap, config);
+        let successes = snap.success_requests;
         if matches!(decision, Decision::None | Decision::Pause) {
             return Ok(());
         }
@@ -528,8 +553,14 @@ impl WarmupMonitor {
             if warmup_of(&fresh).is_none() {
                 return Ok(Applied::SkipGone);
             }
-            let (applied, write) =
-                apply_to_record(&mut fresh, &job_dec, interval_minutes, &stamp, &job_cfg);
+            let (applied, write) = apply_to_record(
+                &mut fresh,
+                &job_dec,
+                interval_minutes,
+                successes,
+                &stamp,
+                &job_cfg,
+            );
             if write {
                 world.save(&fresh).await?;
             }
@@ -604,5 +635,55 @@ impl vm2_slotjobs::misc::WarmupPort for WarmupMonitor {
     }
     fn tick<'a>(&'a self) -> BoxFut<'a, ()> {
         Box::pin(self.tick_now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn warming(extra: Value) -> Value {
+        let mut w = json!({
+            "started_at": "2026-12-30T00:00:00.000Z",
+            "target_rpm": 5,
+            "accumulated_minutes": 0,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            w[k] = v.clone();
+        }
+        json!({ "id": "vm-1", "policy": { "maxRpm": 5, "rpmOverride": true, "warmup": w } })
+    }
+
+    fn apply(vm: &mut Value, d: Decision, stamp: &str) -> (Applied, bool) {
+        apply_to_record(vm, &d, 10.0, 7.0, stamp, &WarmupConfig::default())
+    }
+
+    #[test]
+    fn a_tick_counts_the_time_that_passed_and_never_more_than_one_interval() {
+        let mut vm = warming(json!({}));
+        let at = |t: &str| format!("2026-12-30T{t}.000Z");
+        // A tick right after the start (process restart) adds nothing.
+        let r = apply(&mut vm, Decision::Accumulate, &at("00:00:10"));
+        assert_eq!(r, (Applied::Accumulate(0.0), false));
+        apply(&mut vm, Decision::Accumulate, &at("00:10:03"));
+        assert_eq!(vm["policy"]["warmup"]["accumulated_minutes"], json!(10));
+        assert_eq!(vm["policy"]["warmup"]["success_requests"], json!(7));
+        // Restarted four minutes later: four minutes, not ten.
+        apply(&mut vm, Decision::Accumulate, &at("00:14:03"));
+        assert_eq!(vm["policy"]["warmup"]["accumulated_minutes"], json!(14));
+        // Hours paused are not caught up.
+        apply(&mut vm, Decision::Accumulate, &at("05:00:00"));
+        assert_eq!(vm["policy"]["warmup"]["accumulated_minutes"], json!(24));
+    }
+
+    #[test]
+    fn graduation_gives_an_operator_pin_back() {
+        let mut vm = warming(json!({ "prior_rpm": 8 }));
+        apply(&mut vm, Decision::Graduate, "2026-12-31T00:00:00.000Z");
+        assert_eq!(vm["policy"], json!({ "maxRpm": 8, "rpmOverride": true }));
+
+        let mut vm = warming(json!({}));
+        apply(&mut vm, Decision::Graduate, "2026-12-31T00:00:00.000Z");
+        assert_eq!(vm["policy"], json!({ "rpmOverride": false }));
     }
 }

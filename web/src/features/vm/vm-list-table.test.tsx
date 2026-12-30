@@ -521,6 +521,9 @@ describe('Claude account warm-up', () => {
       accumulated_minutes: 10,
       target_rpm: 12,
       last_fatal_at: null,
+      success_requests: 40,
+      min_hours: 24,
+      min_requests: 100,
     },
   }
 
@@ -538,6 +541,9 @@ describe('Claude account warm-up', () => {
       const active = block({ ...vm, max_rpm: 8 })
       expect(active).toContain('预热中')
       expect(active).toContain('已累计 10 分钟 · 目标 12 RPM')
+      expect(active.replace(/<!-- -->/g, '')).toContain(
+        '满 24 小时且成功 100 次后自动结束，已成功 40 次'
+      )
       expect(active).toContain('当前上限 8 RPM')
       expect(active).toContain('关闭预热')
       expect(active).not.toContain('开始预热')
@@ -2426,6 +2432,9 @@ describe('VM list secondary info columns', () => {
       accumulated_minutes: 12,
       target_rpm: 3,
       last_fatal_at: null,
+      success_requests: 0,
+      min_hours: 24,
+      min_requests: 100,
     },
     pools: [
       {

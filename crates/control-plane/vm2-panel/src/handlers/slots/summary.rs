@@ -767,8 +767,8 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     // Read the persisted segment before projecting away the private policy.
     let warmup = match policy {
         Some(policy) if !is_codex && policy.get("warmup").is_some() => {
-            let (_, fatal_hours) = super::ops::warmup_config(at(routing, "warmup"));
-            super::view::warmup_summary(policy, schedulable, fatal_hours, now)
+            let config = crate::routing::config::normalize_warmup(at(routing, "warmup"));
+            super::view::warmup_summary(policy, schedulable, &config, now)
         }
         _ => Value::Null,
     };

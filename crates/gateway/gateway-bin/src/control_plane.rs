@@ -1052,6 +1052,19 @@ impl ControlPlaneRuntime {
                 gpt_policy: Arc::clone(&gpt_policy),
                 data_dir: cfg.data_dir.clone(),
                 http_client: http_direct,
+                sync_account_rpm: {
+                    let p6 = Arc::downgrade(&p6_runtime);
+                    Arc::new(move |vm| {
+                        if let Some(p6) = p6.upgrade() {
+                            vm2_panel::handlers::slots::ops::SlotOpsRuntime::account_limits(
+                                p6.as_ref(),
+                                vm,
+                                false,
+                                true,
+                            );
+                        }
+                    })
+                },
             })
             .await,
         );

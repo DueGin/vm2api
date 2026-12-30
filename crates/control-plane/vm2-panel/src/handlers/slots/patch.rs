@@ -800,6 +800,13 @@ async fn run_patch(
             p.set("rpmOverride", false);
         });
     }
+    if has_rpm
+        && !is_codex
+        && let Some(ops) = &svc.ops_runtime
+        && let Ok(Some(record)) = lc.deps.store.read(id)
+    {
+        ops.account_limits(&obj_value(&record), false, true);
+    }
     if has_conc || has_rpm {
         notify(rt, lc);
     }

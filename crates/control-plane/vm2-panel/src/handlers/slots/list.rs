@@ -806,7 +806,8 @@ mod tests {
         });
         let mut expected = json!({
             "phase": "warming", "started_at": started, "target_rpm": 12,
-            "accumulated_minutes": 10, "last_fatal_at": null
+            "accumulated_minutes": 10, "last_fatal_at": null,
+            "success_requests": 0, "min_hours": 24, "min_requests": 100
         });
         check(&record, one_hour, &expected);
         record["schedulable"] = json!(false);
@@ -824,5 +825,30 @@ mod tests {
         record["platform"] = json!("anthropic");
         record["policy"] = json!({});
         check(&record, one_hour, &Value::Null);
+    }
+
+    #[test]
+    fn the_slot_limit_wins_over_a_stale_account_row() {
+        let raw = json!({
+            "id": "vm-test", "platform": "anthropic",
+            "claude": {"account_uuid": "acc-1"},
+            "policy": {"maxRpm": 10, "rpmOverride": false}
+        });
+        let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts": [{
+                "account_id": "acc-1", "vm_id": "vm-test", "max_rpm": 30, "rpm_override": true
+            }]})),
+            ..Default::default()
+        };
+        let list = build_vm_list(
+            std::slice::from_ref(&raw),
+            &inputs,
+            PanelRole::Admin,
+            None,
+            0.0,
+        );
+        let vm = &list["data"]["items"][0];
+        assert_eq!(vm["max_rpm"], json!(10));
+        assert_eq!(vm["rpm_override"], json!(false));
     }
 }

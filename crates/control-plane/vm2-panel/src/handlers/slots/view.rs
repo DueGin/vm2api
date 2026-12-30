@@ -921,17 +921,12 @@ fn resolve_session_slots_with(v: &Value, fallback: Option<&Value>) -> f64 {
     )
 }
 
-pub(crate) fn warmup_summary(
-    policy: &Value,
-    schedulable: bool,
-    fatal_window_hours: f64,
-    now: f64,
-) -> Value {
+pub(crate) fn warmup_summary(policy: &Value, schedulable: bool, config: &Value, now: f64) -> Value {
     let w = policy.get("warmup");
     if !truthy(w) || !truthy(at(w, "started_at")) {
         return Value::Null;
     }
-    let fatal_ms = fatal_window_hours * 3_600_000.0;
+    let fatal_ms = number(config.get("fatal_window_hours")) * 3_600_000.0;
     let fatal_ms = if fatal_ms.is_finite() { fatal_ms } else { 0.0 };
     let phase = if fatal_ms > 0.0 && truthy(at(w, "last_fatal_at")) && {
         let t = super::js::date_parse(&string(at(w, "last_fatal_at")));
@@ -949,6 +944,9 @@ pub(crate) fn warmup_summary(
         "accumulated_minutes": num(number_or0(at(w, "accumulated_minutes"))),
         "target_rpm": num(number_or0(at(w, "target_rpm"))),
         "last_fatal_at": or_null(&[at(w, "last_fatal_at")]),
+        "success_requests": num(number_or0(at(w, "success_requests"))),
+        "min_hours": config.get("min_hours").cloned(),
+        "min_requests": config.get("min_requests").cloned(),
     })
 }
 
@@ -2397,6 +2395,9 @@ pub fn enrich_vm_with(
             "max_rpm",
             if let Some(ref eff) = open_ai_eff {
                 eff.get("max_rpm").cloned().unwrap_or(json!(0))
+            } else if truthy(v.get("max_rpm")) {
+                // The slot's own limit is the one the scheduler enforces.
+                v.get("max_rpm").cloned().unwrap_or(json!(0))
             } else {
                 coalesce(&[at(acc, "max_rpm"), v.get("max_rpm")])
                     .cloned()
@@ -2416,6 +2417,8 @@ pub fn enrich_vm_with(
             "rpm_override",
             if let Some(ref eff) = open_ai_eff {
                 eff.get("rpm_override") == Some(&Value::Bool(true))
+            } else if truthy(v.get("max_rpm")) {
+                truthy(v.get("max_rpm_override"))
             } else {
                 truthy(at(acc, "rpm_override")) || truthy(v.get("max_rpm_override"))
             },

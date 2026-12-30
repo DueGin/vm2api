@@ -174,31 +174,11 @@ fn set(target: &mut Value, k: &str, v: Value) {
     }
 }
 
-/// `normalizeWarmupConfig(routing.warmup)` → `(enabled, target_rpm)`.
-fn warmup_config(raw: Option<&Value>) -> (bool, f64) {
-    let src = raw.filter(|v| v.is_object());
-    let g = |k: &str| src.and_then(|s| s.get(k));
-    let enabled = match g("enabled") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(v) => matches!(
-            crate::handlers::slots::js::trim(&s(Some(v)))
-                .to_lowercase()
-                .as_str(),
-            "true" | "1" | "yes" | "on"
-        ),
-    };
-    let n = crate::handlers::slots::js::number(g("target_rpm"));
-    let target = if !n.is_finite() || n <= 0.0 {
-        30.0
-    } else {
-        n.clamp(1.0, 200.0)
-    };
-    (enabled, target)
-}
-
 /// `startWarmup(vm, { targetRpm, config })` (pool/account-warmup.mjs:83).
-fn start_warmup(vm: &mut Value, target: f64, now_iso: &str) {
+/// Returns the pinned RPM.
+fn start_warmup(vm: &mut Value, wanted: f64, tier_rpm: f64, now_iso: &str) -> f64 {
+    let (target, prior) =
+        crate::handlers::slots::ops::warmup_pin(vm.get("policy"), wanted, tier_rpm);
     let restarted = path(Some(vm), &["policy", "warmup"])
         .is_some_and(|w| w.is_object() && truthy(w.get("started_at")));
     if !vm.get("policy").is_some_and(Value::is_object) {
@@ -218,8 +198,12 @@ fn start_warmup(vm: &mut Value, target: f64, now_iso: &str) {
             "events": [{ "at": now_iso, "kind": if restarted { "restart" } else { "start" }, "target_rpm": target }],
         }),
     );
+    if let Some(n) = prior {
+        policy["warmup"]["prior_rpm"] = json!(n);
+    }
     policy.insert("maxRpm".into(), json!(target));
     policy.insert("rpmOverride".into(), json!(true));
+    target
 }
 
 /// The `ensureVmSlotMachineProfile` call `persistOauthToVm` makes (oauth-credentials.mjs:1343).
@@ -563,13 +547,17 @@ async fn commit_grant(cx: &CommitCtx, existing: &mut Value, args: &CommitArgs) -
                 );
             }
             let mut warmup_started = false;
-            let (enabled, target) = warmup_config(rt2.routing().get("warmup"));
-            if enabled
+            let routing = rt2.routing();
+            let warmup = crate::routing::config::normalize_warmup(routing.get("warmup"));
+            if warmup["enabled"] == json!(true)
                 && next_uuid2.is_some()
                 && next_uuid2 != prev_uuid2
                 && let Some(mut rec) = cx.read(id)
             {
-                start_warmup(&mut rec, target, &iso(now));
+                let wanted = crate::handlers::slots::js::number(warmup.get("target_rpm"));
+                let (_, tier_rpm) =
+                    crate::handlers::slots::patch::inherit_tier_limits(&routing, &rec);
+                let target = start_warmup(&mut rec, wanted, tier_rpm, &iso(now));
                 cx.write(id, &rec);
                 rt2.set_max_rpm(next_uuid2.as_deref().unwrap_or(""), target);
                 warmup_started = true;

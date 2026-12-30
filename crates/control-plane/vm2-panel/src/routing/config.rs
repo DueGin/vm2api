@@ -606,7 +606,7 @@ pub fn normalize_warmup(raw: Js<'_>) -> Value {
     let g = |k: &str| prop(s_, k);
     json!({
         "enabled": as_bool(g("enabled"), false),
-        "target_rpm": num(clamp_num(g("target_rpm"), 1.0, 200.0, 30.0)),
+        "target_rpm": num(clamp_num(g("target_rpm"), 1.0, 200.0, 5.0)),
         "min_hours": num(clamp_num(g("min_hours"), 1.0, 720.0, 24.0)),
         "min_requests": num(clamp_num(g("min_requests"), 1.0, 1_000_000.0, 100.0)),
         "fatal_window_hours": num(clamp_num(g("fatal_window_hours"), 1.0, 168.0, 6.0)),
