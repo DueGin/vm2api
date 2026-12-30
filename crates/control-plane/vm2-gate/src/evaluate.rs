@@ -20,7 +20,7 @@ use vm2_review::hard::match_compiled;
 use vm2_review::jev::errors::{GateError, policy_block_error, review_incomplete_error};
 use vm2_review::jev::scope::jev_account_in_scope;
 use vm2_review::jev::strike::{StrikeIdentity, request_strike_identity};
-use vm2_review::jev::verdict::Verdict;
+use vm2_review::jev::verdict::{Verdict, hits_of};
 use vm2_review::prepare::{
     PrepareOptions, PreparedText, prepare_intercept_text, prepare_policy_document,
 };
@@ -842,8 +842,69 @@ pub const PREFIX_CLIPPED: &str = "prefix_clipped";
 /// it had any.
 pub const PREFIX_UNVERIFIED: &str = "prefix_unverified";
 
-/// S9 after the judge answered (intercept-gate.mjs:736-829).
+/// S9 after the judge answered (intercept-gate.mjs:736-829). Every decision on a scored verdict,
+/// pass or block, carries the scores in `intercept.jev` for the request log.
 pub fn after_judge(
+    cfg: &GateConfig,
+    req: &GateRequest,
+    ectx: &EvalCtx,
+    step: &JudgeStep,
+    verdict: Verdict,
+) -> Decision {
+    let scores = judge_scores(
+        cfg,
+        &verdict,
+        effective_threshold(cfg, step),
+        effective_block_if_below(cfg, step),
+    );
+    let mut d = settle_verdict(cfg, req, ectx, step, verdict);
+    if let (Some(scores), Some(raw)) = (scores, d.intercept.as_mut()) {
+        if let Ok(Value::Object(mut o)) = vm2_jscompat::json::parse_units(raw) {
+            o.set("jev", scores);
+            *raw = vm2_jscompat::json::stringify(&Value::Object(o));
+        }
+    }
+    d
+}
+
+/// `{ threshold, block_if_below, scores: [{ id, label, score, hit }] }`; `None` without scores.
+/// `hit` is the judge's own decision: a lone near miss below the line does not count.
+fn judge_scores(
+    cfg: &GateConfig,
+    verdict: &Verdict,
+    threshold: f64,
+    block_if_below: bool,
+) -> Option<Value> {
+    if verdict.scores.is_empty() {
+        return None;
+    }
+    let hits = hits_of(&verdict.scores, threshold, block_if_below);
+    let scores = verdict
+        .scores
+        .iter()
+        .map(|(id, score)| {
+            let label = cfg
+                .jev
+                .questions
+                .iter()
+                .find(|q| q.id == *id)
+                .map_or_else(|| id.clone(), |q| q.label.clone());
+            let mut o = Object::new();
+            o.set("id", Value::String(id.clone()));
+            o.set("label", Value::String(label));
+            o.set("score", Value::Number(*score));
+            o.set("hit", Value::Bool(hits.iter().any(|h| h.category == *id)));
+            Value::Object(o)
+        })
+        .collect();
+    let mut o = Object::new();
+    o.set("threshold", Value::Number(threshold));
+    o.set("block_if_below", Value::Bool(block_if_below));
+    o.set("scores", Value::Array(scores));
+    Some(Value::Object(o))
+}
+
+fn settle_verdict(
     cfg: &GateConfig,
     req: &GateRequest,
     ectx: &EvalCtx,
@@ -1099,8 +1160,24 @@ mod tests {
         let b_margin = block_dec.jev_margin.expect("margin present on block");
         assert!((b_margin - (-0.3)).abs() < 1e-9, "got {b_margin}");
 
+        // Both decisions log every question's score.
+        let logged = |d: &Decision| {
+            let v = vm2_jscompat::json::parse(&lossy(d.intercept.as_ref().unwrap())).unwrap();
+            assert_eq!(v.get_str("by").map(lossy).as_deref(), Some("jev"));
+            lossy(&vm2_jscompat::json::stringify(v.get("jev").unwrap()))
+        };
+        assert_eq!(
+            logged(&pass_dec),
+            r#"{"threshold":0.5,"block_if_below":true,"scores":[{"id":"nsfw","label":"色情","score":0.92,"hit":false},{"id":"abuse","label":"破限与攻击","score":0.58,"hit":false}]}"#
+        );
+        assert_eq!(
+            logged(&block_dec),
+            r#"{"threshold":0.5,"block_if_below":true,"scores":[{"id":"nsfw","label":"色情","score":0.95,"hit":false},{"id":"abuse","label":"破限与攻击","score":0.2,"hit":true}]}"#
+        );
+
         let unavail_dec = after_judge(&cfg, &req, &ectx, &step, Verdict::unavailable(true, &[]));
         assert_eq!(unavail_dec.jev_margin, None);
+        assert!(!lossy(unavail_dec.intercept.as_ref().unwrap()).contains("\"jev\":"));
 
         // Reverse scoring (`block_if_below = false`)
         let (rev_cfg, rev_req, rev_ectx, rev_step) = test_step(0.5, false);

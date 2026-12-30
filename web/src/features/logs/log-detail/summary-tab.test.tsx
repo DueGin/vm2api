@@ -166,9 +166,9 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('429（伪装负载）')
     expect(html).toContain('内部裁决 jev')
     expect(html).toContain('前置放行后上游拒答（漏放）')
-    expect(html).toContain('使用政策: 0.91')
-    expect(html).toContain('破限与攻击: 0.12')
-    expect(html).toContain('思维链提取与蒸馏: 0.35')
+    expect(html).toContain('0.910 通过')
+    expect(html).toContain('0.120 拦截')
+    expect(html).toContain('思维链提取与蒸馏')
     expect(html).not.toContain('低于 0.50 拦截')
     expect(html).not.toContain('POST 给模型的')
     expect(html).not.toContain('jev_score_usage_policy=')
@@ -177,6 +177,46 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('dev-audit-01')
     expect(html).toContain('sess-audit-01')
   })
+
+  it.each([
+    { kind: 'pass' as const, statusCode: 200, abuse: 0.826, hit: false },
+    { kind: 'block' as const, statusCode: 400, abuse: 0.061, hit: true },
+  ])(
+    'shows one bar per JEV question on a $kind verdict',
+    ({ kind, statusCode, abuse, hit }) => {
+      const html = renderToStaticMarkup(
+        <TooltipProvider>
+          <SummaryTab
+            row={baseRow({
+              statusCode,
+              errorDetails: null,
+              intercept: {
+                kind,
+                by: 'jev',
+                jev: {
+                  threshold: 0.6,
+                  block_if_below: true,
+                  scores: [
+                    { id: 'abuse', label: '破限与攻击', score: abuse, hit },
+                    { id: 'nsfw', label: 'nsfw', score: 0.55, hit: false },
+                    { id: 'mine', label: '我的题', score: 0.9, hit: false },
+                  ],
+                },
+              },
+            })}
+            scrollToRedirect={false}
+          />
+        </TooltipProvider>
+      )
+      expect(html.match(/role="meter"/g)).toHaveLength(3)
+      expect(html).toContain(`${abuse.toFixed(3)} ${hit ? '拦截' : '通过'}`)
+      expect(html).toContain(`width:${abuse * 100}%`)
+      expect(html).toContain('left:60%')
+      expect(html).toContain('0.550 临界放行')
+      expect(html).toContain('色情')
+      expect(html).toContain('我的题')
+    }
+  )
 
   it('renders upstream 400 classification category and action badges in risk audit card while keeping non-risk errorDetails', () => {
     const html = renderToStaticMarkup(

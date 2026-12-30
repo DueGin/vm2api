@@ -3705,10 +3705,15 @@ async fn protocol_entry(State(state): State<PanelState>) -> Response {
         0,
     ));
     let (outcome, scope) = gate_sql();
+    // The judge's scores differ per request; without them equal verdicts share a group again.
     let sql = format!(
-        "SELECT intercept, via, error_code, error_message AS message, {outcome} AS outcome, COUNT(*)::bigint AS count
-         FROM usage_logs WHERE created_at >= $1 AND {scope}
-         GROUP BY intercept, via, error_code, error_message, outcome"
+        "SELECT verdict AS intercept, via, error_code, message, outcome, COUNT(*)::bigint AS count
+         FROM (SELECT CASE WHEN pg_input_is_valid((intercept)::text, 'jsonb')
+                             AND jsonb_typeof((intercept)::jsonb) = 'object'
+                           THEN ((intercept)::jsonb - 'jev')::text ELSE (intercept)::text END AS verdict,
+                      via, error_code, error_message AS message, {outcome} AS outcome
+               FROM usage_logs WHERE created_at >= $1 AND {scope}) AS verdicts
+         GROUP BY verdict, via, error_code, message, outcome"
     );
     let rows = match d.store.db().heavy().await {
         Ok(c) => match c.query(sql.as_str(), &[&since]).await {

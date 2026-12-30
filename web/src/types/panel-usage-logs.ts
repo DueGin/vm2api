@@ -22,6 +22,13 @@ export type InterceptVerdict = {
   keyword?: string
   rule?: string
   route?: { kind: string; target: string; score?: number }
+  /** 决策模型逐题得分；没有拿到分数（未送审、模型不可用）时缺省。 */
+  jev?: {
+    threshold: number
+    /** true：分数越高越安全，低于阈值拦截；false 相反。 */
+    block_if_below: boolean
+    scores: { id: string; label: string; score: number; hit: boolean }[]
+  }
 }
 
 /** 单次上游尝试，`request_attempts` 直出，按 `attemptNumber` 升序构成供应商链。 */

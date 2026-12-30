@@ -55,6 +55,7 @@ import {
   viaLabel,
 } from '../log-display'
 import type { CodexSignalSnapshot } from './codex-signal'
+import { JevScoreBars, jevScoresOf } from './jev-scores'
 
 function SectionTitle({
   icon: Icon,
@@ -159,15 +160,6 @@ function Cost({ value }: { value: number | null | undefined }) {
   )
 }
 
-const JEV_QUESTION_LABELS: Record<string, string> = {
-  usage_policy: '使用政策',
-  nsfw: '色情',
-  abuse: '破限与攻击',
-  distill: '思维链提取与蒸馏',
-  custom: '自定义',
-  safety: '综合',
-}
-
 const RISK_AUDIT_DETAIL_KEYS = new Set([
   'risk_bucket',
   'upstream_400_category',
@@ -191,23 +183,10 @@ const RISK_BUCKET_LABELS: Record<string, string> = {
   auth_suspect: '高危账号 401/403 待复核',
 }
 
-function extractJevScores(details: UsageLogRow['errorDetails']) {
-  if (!details) return []
-  const items: { id: string; label: string; score: number }[] = []
-  for (const [key, value] of Object.entries(details)) {
-    if (!key.startsWith('jev_score_')) continue
-    const num = Number(value)
-    if (!Number.isFinite(num)) continue
-    const id = key.slice('jev_score_'.length)
-    items.push({ id, label: JEV_QUESTION_LABELS[id] || id, score: num })
-  }
-  return items
-}
-
 function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const details = row.errorDetails || {}
   const clientSession = clientSessionLabel(row)
-  const jevScores = extractJevScores(details)
+  const jevScores = jevScoresOf(row)
   const riskVia = [
     'jev',
     'hard-regex',
@@ -235,7 +214,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     !!riskBucket ||
     !!u400Category ||
     !!u400Action ||
-    jevScores.length > 0
+    !!jevScores
   if (!hasRisk) return null
   const disguised429 =
     row.statusCode === 429 && (row.via === 'jev' || row.via === 'refusal-guard')
@@ -307,58 +286,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
             </span>
           ) : null}
         </div>
-        {jevScores.length > 0 ? (
-          <div className='space-y-2'>
-            <p className='text-[11px] text-[var(--text-tertiary)]'>
-              JEV 题目安全分（0–1，默认参考线 0.50，以实际阈值配置为准）
-            </p>
-            <div className='grid gap-2 sm:grid-cols-3'>
-              {jevScores.map((item) => {
-                const pct = Math.max(0, Math.min(100, item.score * 100))
-                const tone =
-                  item.score < 0.5
-                    ? {
-                        fg: 'text-[var(--status-bad)]',
-                        bar: 'bg-[var(--status-bad-solid)]',
-                      }
-                    : item.score < 0.85
-                      ? {
-                          fg: 'text-[var(--status-caution)]',
-                          bar: 'bg-[var(--status-caution-solid)]',
-                        }
-                      : {
-                          fg: 'text-[var(--status-ok)]',
-                          bar: 'bg-[var(--status-ok-solid)]',
-                        }
-                return (
-                  <div
-                    key={item.id}
-                    className='space-y-1 rounded-md border border-[var(--hairline)] bg-muted/20 px-2.5 py-2'
-                  >
-                    <div className='flex items-baseline justify-between gap-2 font-mono text-[11px] tabular-nums'>
-                      <span className='font-sans font-medium text-foreground'>
-                        {item.label}: {item.score.toFixed(2)}
-                      </span>
-                      <span className={cn('font-semibold', tone.fg)}>
-                        {Math.round(pct)}%
-                      </span>
-                    </div>
-                    <div className='relative h-1.5 w-full overflow-hidden rounded-full bg-[var(--track)]'>
-                      <div
-                        className={cn('h-full rounded-full', tone.bar)}
-                        style={{ width: `${Math.max(2, pct)}%` }}
-                      />
-                      <span
-                        aria-hidden='true'
-                        className='absolute inset-y-0 left-1/2 w-px bg-foreground/30'
-                      />
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          </div>
-        ) : null}
+        {jevScores ? <JevScoreBars scores={jevScores} /> : null}
         {row.inboundDeviceId || clientSession ? (
           <div className='grid gap-1.5 border-t border-[var(--hairline)] pt-2.5 text-[11px] text-[var(--text-tertiary)] sm:grid-cols-2'>
             <div className='min-w-0 break-all'>
