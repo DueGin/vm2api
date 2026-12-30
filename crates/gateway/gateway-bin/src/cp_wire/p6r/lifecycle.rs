@@ -377,6 +377,119 @@ mod tests {
         }
     }
 
+    /// A restarted process deletes a Claude slot, then another account is imported under the same
+    /// slot id: the first account's rows end and the second one starts at zero.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_slot_deleted_after_a_restart_leaves_no_bill_for_the_next_account() {
+        use gateway_store::{CredentialLifecycleDelta, SidebandObservabilitySink as _};
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let (pool, store) = codex_store(&url).await;
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(
+                "INSERT INTO credential_lifecycles
+                    (lifecycle_id,credential_key,provider,slot_id,email,load_source,total_cost,
+                     last_state,loaded_at,created_at,updated_at)
+                SELECT id,key,'anthropic','vm-02',email,source,cost,'ok',at,at,at FROM (VALUES
+                    ('old-auto','acc-old',NULL,'traffic_auto_open',38.5::float8,'2026-01-01T06:06:00.000Z'),
+                    ('old-json','claude:acc-old','old@x.io','oauth-auth-url',13.5::float8,'2026-01-01T06:35:00.000Z')
+                ) t(id,key,email,source,cost,at);",
+            )
+            .await
+            .unwrap();
+        let tracker = LifecycleTracker::new().with_cold_lookup(stored_lifecycle(store.clone()));
+        let flusher =
+            FlusherLifecycleStore(vm2_store::flushers::LifecycleFlusher::new(store.clone()));
+        let gateway = gateway_store::GatewayObservabilityStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            None,
+            std::env::temp_dir().join(format!("lc-{}", uuid::Uuid::new_v4())),
+        );
+        let ended = |status: &str| {
+            TrackerCall::CredentialEnded(CredentialEnded {
+                slot_id: "vm-02".into(),
+                provider: "anthropic".into(),
+                status: status.into(),
+                reason: "vm_deleted".into(),
+                end_detail: None,
+                actor: "admin".into(),
+            })
+        };
+
+        tracker.call(ended("deleted"));
+        // The end is not stored yet: a second one must not close the row again.
+        tracker.call(ended("revoked"));
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        // Nothing left to end.
+        tracker.call(ended("deleted"));
+        tracker.call(TrackerCall::CredentialLoaded(CredentialLoaded {
+            slot_id: "vm-02".into(),
+            provider: "anthropic".into(),
+            credential_key: "claude:acc-new".into(),
+            auth_method: "oauth".into(),
+            external_account_id: Some("acc-new".into()),
+            email: Some("new@x.io".into()),
+            owner_user_id: None,
+            load_source: Some("oauth-auth-url".into()),
+            actor: Some("admin".into()),
+            slot_code: None,
+            healthy: true,
+        }));
+        flush_lifecycles(&tracker, &flusher).await.unwrap();
+        gateway.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-02".into(),
+            provider: "anthropic".into(),
+            credential_key: Some("acc-new".into()),
+            is_success: true,
+            http_status: 200,
+            total_cost: 2.0,
+            ..Default::default()
+        });
+        gateway.flush().await.unwrap();
+
+        let c = pool.get().await.unwrap();
+        let rows: Vec<(String, String, f64)> = c
+            .query(
+                "SELECT credential_key,status,total_cost FROM credential_lifecycles
+                 WHERE slot_id='vm-02' ORDER BY loaded_at",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("acc-old".into(), "swapped".into(), 38.5),
+                ("claude:acc-old".into(), "deleted".into(), 13.5),
+                ("claude:acc-new".into(), "active".into(), 2.0),
+            ]
+        );
+        let events: Vec<(String, String)> = c
+            .query(
+                "SELECT event_type,email FROM credential_lifecycle_events
+                 WHERE slot_id='vm-02' ORDER BY created_at,event_type",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("deleted".to_string(), "old@x.io".to_string()),
+                ("imported".to_string(), "new@x.io".to_string()),
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_lifecycle_flush_is_written_by_the_next_one() {
         use std::time::Duration;

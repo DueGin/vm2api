@@ -262,7 +262,8 @@ impl LifecycleTracker {
     }
 
     /// Rows this process never saw (written before a restart, or auto-opened by the gateway) are
-    /// read through `cold` before a load decides between continuing and swapping.
+    /// read through `cold` before a load decides between continuing and swapping, and before an
+    /// end looks for the row to close.
     pub fn with_cold_lookup(mut self, cold: ColdLookup) -> Self {
         self.cold = Some(cold);
         self
@@ -523,9 +524,36 @@ impl LifecycleTracker {
     }
 
     fn ended(&self, e: CredentialEnded) {
+        // A row written before a restart is not in memory. Without reading it back its end is lost
+        // and the deleted slot keeps an active row that later usage lands on.
+        let unseen = !self.state.lock().active.contains_key(&e.slot_id);
+        let stored = self.cold.as_ref().filter(|_| unseen).and_then(|cold| {
+            cold(&CredentialLoaded {
+                slot_id: e.slot_id.clone(),
+                provider: e.provider.clone(),
+                credential_key: String::new(),
+                auth_method: String::new(),
+                external_account_id: None,
+                email: None,
+                owner_user_id: None,
+                load_source: None,
+                actor: None,
+                slot_code: None,
+                healthy: false,
+            })
+        });
         let at = (self.now_iso)();
         let mut st = self.state.lock();
-        let Some(mut row) = st.active.remove(&e.slot_id) else {
+        // Only a slot that was empty before the read takes the stored row: a load that ran
+        // meanwhile put a newer credential there, which this end is not about.
+        let row = if unseen {
+            stored.filter(|row| {
+                !st.active.contains_key(&e.slot_id) && !st.ended.contains(&row.lifecycle_id)
+            })
+        } else {
+            st.active.remove(&e.slot_id)
+        };
+        let Some(mut row) = row else {
             return;
         };
         st.ended.insert(row.lifecycle_id.clone());
