@@ -10,7 +10,7 @@ with 0 differences on the committed golden and on a 67,072-run local corpus.
 
 | | Node | Rust |
 |---|---|---|
-| a hard rule / distill pattern / scanner regex backtracks catastrophically | the single Node thread runs it to the end (minutes), stalling every request | the synchronous part of one evaluation (documents, distill, hard rules, scanners, fingerprints, the v2 candidate document) runs inside one `with_step_limit(RULE_STEP_LIMIT, …)` on the `CpuRunner`; a trip returns `unavailablePrimary` (403 `policy_blocked`, category `unavailable`) for that attempt |
+| a hard rule / distill pattern / scanner regex backtracks catastrophically | the single Node thread runs it to the end (minutes), stalling every request | the synchronous part of one evaluation (documents, distill, hard rules, scanners, fingerprints, the v2 candidate document) runs inside one `with_step_limit(RULE_STEP_LIMIT, …)` on the `CpuRunner`; a trip returns `unavailablePrimary` (400 `policy_blocked`, category `unavailable`) for that attempt |
 
 Consequences, all Node's own handling of an unavailable verdict: `withJudgeRetry` re-runs the
 evaluation three more times (each trips again on the same input) and then answers the retryable
@@ -71,6 +71,12 @@ never decides the scope; penalties follow
 stored-refusal hits keep their device ban / counters). The gate's error constructors never set
 `retryAfterSec`, so the route never sends `Retry-After` for a pre-dispatch block
 (`PreDispatch::retry_after` keeps the read).
+
+## D16 — A policy block answers 400
+
+2.0.148.2's `policyBlockError` answered 403 `permission_error`. Later Node versions, docs/API.md and
+the gateway's non-fused path answer 400 `policy_blocked` with `details.retryable: false`: Claude Code
+reads a 403 as a login failure, and relays retry it on other accounts. Rust does the same.
 
 ## Not ported on purpose
 

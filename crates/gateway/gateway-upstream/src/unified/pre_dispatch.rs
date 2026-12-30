@@ -2174,10 +2174,16 @@ fn render_risk_block(
             is_context_length_exceeded: false,
         },
     );
-    if matches!(
-        code.as_str(),
-        "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
-    ) {
+    let no_retry = match code.as_str() {
+        "refusal_guard"
+        | "duplicate_request_blocked"
+        | "upstream_400_replay"
+        | "distill_blocked" => true,
+        // A 503 `policy_blocked` means the judge was unavailable: a retry can succeed.
+        "policy_blocked" => http_status < 500,
+        _ => false,
+    };
+    if no_retry {
         rendered = with_no_retry_header(rendered);
     }
     if http_status == 429 {
@@ -2301,6 +2307,33 @@ mod tests {
             extract_429_retry_after_secs("rate_limit_exceeded", "no digits here"),
             60
         );
+    }
+
+    #[test]
+    fn policy_blocks_tell_the_client_not_to_retry() {
+        for (code, status, no_retry) in [
+            ("policy_blocked", 400, true),
+            ("distill_blocked", 400, true),
+            ("refusal_guard", 400, true),
+            ("policy_blocked", 503, false),
+            ("policy_judge_busy", 529, false),
+        ] {
+            let rendered = render_risk_block(
+                WireProtocol::Anthropic,
+                status,
+                &CompactString::from(code),
+                "blocked",
+            );
+            assert_eq!(rendered.status.as_u16(), status, "{code}");
+            assert_eq!(
+                rendered
+                    .headers
+                    .get("x-should-retry")
+                    .is_some_and(|v| v == "false"),
+                no_retry,
+                "{code} {status}"
+            );
+        }
     }
 
     #[test]

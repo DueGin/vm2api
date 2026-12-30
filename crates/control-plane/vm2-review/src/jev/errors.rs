@@ -2,7 +2,7 @@
 //! `policyBlockError` jev-intercept.mjs:1055, the unavailable branch :765-776, `unavailablePrimary`
 //! :962, `withJudgeRetry`'s 529 :935-958, the review-incomplete 400 :742-760). Built as JS values
 //! (`{ error: { type, code, message, … } }` in `makeError`'s key order, core/errors.mjs:562) so the
-//! bytes equal Node's.
+//! bytes equal Node's. A refused request follows the later Node versions (400, not 403).
 
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, collapse_space, slice_head, trim, w};
@@ -82,14 +82,18 @@ fn make_error(
     (status, Value::Object(body))
 }
 
-/// jev-intercept.mjs:1055 `policyBlockError(requestId)` (403 `policy_blocked`).
+/// core/errors.mjs `makePolicyBlockError`: a refused request is a non-retryable 400
+/// `policy_blocked`. Claude Code reads a 403 as a login failure, and relays retry it on other
+/// accounts. (The 2.0.148.2 fork this crate was ported from still answered 403.)
 pub fn policy_block_error(request_id: Option<&[u16]>) -> GateError {
+    let mut details = Object::new();
+    details.set("retryable", Value::Bool(false));
     let (status, body) = make_error(
-        "permission_error",
+        "policy_blocked",
         "policy_blocked",
         w(POLICY_BLOCK_MESSAGE),
-        None,
-        403,
+        Some(details),
+        400,
         request_id,
     );
     GateError {
@@ -108,7 +112,7 @@ pub fn clean_detail(detail: Option<&Value>) -> JsString {
     slice_head(trim(&collapse_space(&raw)), 120).to_vec()
 }
 
-/// The gate's block for an unavailable JEV verdict (intercept-gate.mjs:765-776): a 403 whose
+/// The gate's block for an unavailable JEV verdict (intercept-gate.mjs:765-776): a block whose
 /// message says the decision model was unavailable and nothing was banned; `details.reason` is
 /// `unavailable` (+ `detail`). `detail` is the verdict's raw `detail`.
 pub fn unavailable_block_error(request_id: Option<&[u16]>, detail: Option<&Value>) -> GateError {
@@ -137,7 +141,7 @@ pub fn unavailable_block_error(request_id: Option<&[u16]>, detail: Option<&Value
     e
 }
 
-/// intercept-gate.mjs:962 `unavailablePrimary(requestId)`: the plain 403.
+/// intercept-gate.mjs:962 `unavailablePrimary(requestId)`: the plain block.
 pub fn unavailable_primary(request_id: Option<&[u16]>) -> GateError {
     policy_block_error(request_id)
 }

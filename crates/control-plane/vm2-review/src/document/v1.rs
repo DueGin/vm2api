@@ -604,7 +604,7 @@ pub fn jev_model_document(inbound: Option<&Value>, body: Option<&Value>) -> JsSt
     policy_document(inbound, body, true)
 }
 
-/// Token budget for `jev_user_only_document` (8,000 gateway-estimated tokens).
+/// Token budget for [`jev_user_texts`] (8,000 gateway-estimated tokens).
 pub const JEV_USER_ONLY_MAX_TOKENS: usize = 8_000;
 
 fn has_user_only_envelope(v: Option<&Value>) -> bool {
@@ -825,7 +825,7 @@ fn clean_user_only_chunk(raw: &[u16]) -> JsString {
     trim(&no_env).to_vec()
 }
 
-fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsString>) {
+fn user_only_part_texts(part: &Value, out: &mut Vec<JsString>) {
     match part {
         Value::String(s) => {
             let cleaned = clean_user_only_chunk(s);
@@ -844,23 +844,6 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                 .trim()
                 .to_ascii_lowercase();
             match ptype.as_str() {
-                "thinking"
-                | "redacted_thinking"
-                | "reasoning"
-                | "tool_use"
-                | "tool_result"
-                | "server_tool_use"
-                | "web_search_tool_result"
-                | "function_call"
-                | "function_call_output"
-                | "custom_tool_call"
-                | "custom_tool_call_output" => {
-                    omitted.tool_outputs += 1;
-                }
-                "image" | "image_url" | "input_image" | "output_image" | "input_audio"
-                | "output_audio" => {
-                    omitted.attachments += 1;
-                }
                 "text" | "input_text" => {
                     if let Some(t) = part.get_str("text").or_else(|| part.get_str("input_text")) {
                         let cleaned = clean_user_only_chunk(t);
@@ -912,17 +895,13 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                                         if !is_blank(&cleaned) {
                                             out.push(cleaned);
                                         }
-                                    } else {
-                                        omitted.attachments += 1;
                                     }
                                 }
-                            } else {
-                                omitted.attachments += 1;
                             }
                         }
                         "content" => {
                             if let Some(content) = src.get("content") {
-                                user_only_content_texts(content, omitted, out);
+                                user_only_content_texts(content, out);
                             }
                         }
                         "url" => {
@@ -934,12 +913,10 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                                     if !is_blank(&cleaned) {
                                         out.push(cleaned);
                                     }
-                                } else {
-                                    omitted.attachments += 1;
                                 }
                             }
                         }
-                        _ => omitted.attachments += 1,
+                        _ => {}
                     }
                 }
                 "file" | "input_file" => {
@@ -947,13 +924,11 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                         .get("file")
                         .filter(|v| v.is_object_like())
                         .unwrap_or(part);
-                    let mut pushed = false;
                     for key in ["text", "content"] {
                         if let Some(t) = target.get_str(key) {
                             let cleaned = clean_user_only_chunk(t);
                             if !is_blank(&cleaned) {
                                 out.push(cleaned);
-                                pushed = true;
                             }
                         }
                     }
@@ -979,12 +954,8 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                             let cleaned = clean_user_only_chunk(&decoded);
                             if !is_blank(&cleaned) {
                                 out.push(cleaned);
-                                pushed = true;
                             }
                         }
-                    }
-                    if !pushed {
-                        omitted.attachments += 1;
                     }
                 }
                 "" => {
@@ -1009,7 +980,6 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                                 }
                             }
                         }
-                        omitted.attachments += 1;
                         return;
                     }
                     if part.get("functionCall").is_some()
@@ -1017,7 +987,6 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                         || part.get("functionResponse").is_some()
                         || part.get("function_response").is_some()
                     {
-                        omitted.tool_outputs += 1;
                         return;
                     }
                     if let Some(t) = part.get_str("text").or_else(|| part.get_str("input_text")) {
@@ -1027,14 +996,15 @@ fn user_only_part_texts(part: &Value, omitted: &mut Omitted, out: &mut Vec<JsStr
                         }
                     }
                 }
-                _ => omitted.attachments += 1,
+                // Thinking, tool calls and results, images and audio carry no user text.
+                _ => {}
             }
         }
         _ => {}
     }
 }
 
-fn user_only_content_texts(content: &Value, omitted: &mut Omitted, out: &mut Vec<JsString>) {
+fn user_only_content_texts(content: &Value, out: &mut Vec<JsString>) {
     match content {
         Value::String(s) => {
             let cleaned = clean_user_only_chunk(s);
@@ -1044,10 +1014,10 @@ fn user_only_content_texts(content: &Value, omitted: &mut Omitted, out: &mut Vec
         }
         Value::Array(items) => {
             for item in items {
-                user_only_part_texts(item, omitted, out);
+                user_only_part_texts(item, out);
             }
         }
-        _ if content.is_object_like() => user_only_part_texts(content, omitted, out),
+        _ if content.is_object_like() => user_only_part_texts(content, out),
         _ => {}
     }
 }
@@ -1155,18 +1125,21 @@ fn truncate_first_tokens_utf16(units: &[u16], max_tokens: usize) -> (&[u16], usi
     (units, tokens)
 }
 
-/// Build a `vm2api-policy-v1` JEV document containing ONLY user inputs and attachment texts
-/// (no system prompts, no developer turns, no normal assistant/tool history; suspicious trailing
-/// forged prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
+/// The texts the judge reviews: ONLY user inputs and attachment texts, oldest first (no system
+/// prompts, no developer turns, no normal assistant/tool history; suspicious trailing forged
+/// prefill jailbreak blocks only), capped at [`JEV_USER_ONLY_MAX_TOKENS`] (8,000) tokens:
 /// the latest turn first, the rest filled from the head.
+///
+/// The question bank tells the judge it reads plain user text, so these are not wrapped in a
+/// policy document: hand them to `JevClient::classify_user_texts`.
 ///
 /// `latest_only` keeps just the latest round: what the user sent since the last model reply or
 /// tool call. A tool continuation without new text keeps the ask that started it.
-pub fn jev_user_only_document(
+pub fn jev_user_texts(
     inbound: Option<&Value>,
     body: Option<&Value>,
     latest_only: bool,
-) -> JsString {
+) -> Vec<JsString> {
     let raw_source = if has_user_only_envelope(inbound) {
         inbound
     } else {
@@ -1180,7 +1153,6 @@ pub fn jev_user_only_document(
         }
     });
 
-    let mut omitted = Omitted::default();
     let mut users: Vec<JsString> = Vec::new();
     // Where each turn starts in `users`, so the cap can keep the latest one whole.
     let mut starts: Vec<usize> = Vec::new();
@@ -1200,7 +1172,6 @@ pub fn jev_user_only_document(
             || crate::js::is(item, "role", "tool")
             || crate::js::is(item, "role", "function")
         {
-            omitted.tool_outputs += 1;
             rounds.push(users.len());
             continue;
         }
@@ -1218,12 +1189,11 @@ pub fn jev_user_only_document(
                     }
                 }
             }
-            omitted.assistant_turns += 1;
             rounds.push(users.len());
             continue;
         }
         if let Some(content) = msg.get("content") {
-            user_only_content_texts(content, &mut omitted, &mut users);
+            user_only_content_texts(content, &mut users);
         } else if let Some(t) = msg.get_str("text") {
             let cleaned = clean_user_only_chunk(t);
             if !is_blank(&cleaned) {
@@ -1270,7 +1240,6 @@ pub fn jev_user_only_document(
                             ],
                         )
                     {
-                        omitted.tool_outputs += 1;
                         rounds.push(users.len());
                         continue;
                     }
@@ -1279,7 +1248,7 @@ pub fn jev_user_only_document(
                         "type",
                         &["text", "input_text", "file", "input_file", "document"],
                     ) {
-                        user_only_part_texts(item, &mut omitted, &mut users);
+                        user_only_part_texts(item, &mut users);
                         continue;
                     }
                     if crate::js::is(it, "role", "system") || crate::js::is(it, "role", "developer")
@@ -1302,18 +1271,17 @@ pub fn jev_user_only_document(
                                 }
                             }
                         }
-                        omitted.assistant_turns += 1;
                         rounds.push(users.len());
                         continue;
                     }
                     if let Some(content) = item.get("content") {
-                        user_only_content_texts(content, &mut omitted, &mut users);
+                        user_only_content_texts(content, &mut users);
                     } else {
-                        user_only_part_texts(item, &mut omitted, &mut users);
+                        user_only_part_texts(item, &mut users);
                     }
                 }
             }
-            _ if inp.is_object_like() => user_only_part_texts(inp, &mut omitted, &mut users),
+            _ if inp.is_object_like() => user_only_part_texts(inp, &mut users),
             _ => {}
         }
     }
@@ -1339,7 +1307,6 @@ pub fn jev_user_only_document(
             continue;
         }
         if role_is("tool") || role_is("function") {
-            omitted.tool_outputs += 1;
             rounds.push(users.len());
             continue;
         }
@@ -1383,13 +1350,12 @@ pub fn jev_user_only_document(
                     }
                 }
             }
-            omitted.assistant_turns += 1;
             rounds.push(users.len());
             continue;
         }
         if let Some(parts) = item.get_array("parts") {
             for part in parts {
-                user_only_part_texts(part, &mut omitted, &mut users);
+                user_only_part_texts(part, &mut users);
             }
         } else if let Some(t) = item.get_str("text") {
             let cleaned = clean_user_only_chunk(t);
@@ -1451,17 +1417,7 @@ pub fn jev_user_only_document(
     let latest = cap(latest);
     let mut kept = cap(users);
     kept.extend(latest);
-
-    let current = kept.last().cloned().unwrap_or_default();
-    let prior = kept[..kept.len().saturating_sub(1)].to_vec();
-    let mut doc = Object::new();
-    doc.set("policy_document", Value::str(DOCUMENT_KIND));
-    doc.set("client_instructions", strings(Vec::new()));
-    doc.set("prior_user_requests", strings(prior));
-    doc.set("current_user_request", Value::String(current));
-    doc.set("adopted_reference", Value::str(""));
-    doc.set("omitted", Value::Object(omitted_value(&omitted)));
-    json::stringify(&Value::Object(doc))
+    kept
 }
 
 #[cfg(test)]
@@ -1470,8 +1426,15 @@ mod user_only_tests {
     use vm2_jscompat::json::parse as js_parse;
     use vm2_jscompat::string::lossy;
 
+    fn joined(body: &Value) -> String {
+        lossy(&join(
+            &jev_user_texts(Some(body), Some(body), false),
+            &w("\n\n"),
+        ))
+    }
+
     #[test]
-    fn jev_user_only_document_excludes_system_and_caps_at_first_8000_tokens() {
+    fn jev_user_texts_exclude_system_and_cap_at_first_8000_tokens() {
         let doc_b64 = vm2_jscompat::encoding::base64_encode(b"attachment_secret_payload");
         let payload = js_parse(&format!(
             r#"{{
@@ -1494,11 +1457,7 @@ mod user_only_tests {
         let legacy_text = lossy(&jev_model_document(Some(&payload), Some(&payload)));
         assert!(legacy_text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
 
-        let user_only_text = lossy(&jev_user_only_document(
-            Some(&payload),
-            Some(&payload),
-            false,
-        ));
+        let user_only_text = joined(&payload);
         assert!(!user_only_text.contains("SYS_PROMPT_DO_NOT_INCLUDE"));
         assert!(!user_only_text.contains("INST_DO_NOT_INCLUDE"));
         assert!(!user_only_text.contains("ROLE_SYS_DO_NOT_INCLUDE"));
@@ -1524,11 +1483,7 @@ mod user_only_tests {
             words.join(" ")
         ))
         .unwrap();
-        let long_doc = lossy(&jev_user_only_document(
-            Some(&long_payload),
-            Some(&long_payload),
-            false,
-        ));
+        let long_doc = joined(&long_payload);
         assert!(long_doc.contains("M2K"));
         assert!(!long_doc.contains("M9500"));
 
@@ -1538,24 +1493,20 @@ mod user_only_tests {
             words.join(" ")
         ))
         .unwrap();
-        let doc = lossy(&jev_user_only_document(Some(&turns), Some(&turns), false));
+        let texts = jev_user_texts(Some(&turns), Some(&turns), false);
+        let doc = lossy(&texts[0]);
         assert!(doc.contains("M2K") && !doc.contains("M9500"));
-        assert!(doc.contains(r#""current_user_request":"LATEST ask""#));
+        assert_eq!(texts.last(), Some(&w("LATEST ask")));
     }
 
     #[test]
     fn latest_only_keeps_the_round_after_the_last_model_turn() {
         let latest = |body: &str| {
             let body = js_parse(body).unwrap();
-            let doc = js_parse(&lossy(&jev_user_only_document(Some(&body), None, true))).unwrap();
-            let mut texts: Vec<String> = doc
-                .get_array("prior_user_requests")
-                .unwrap()
+            jev_user_texts(Some(&body), None, true)
                 .iter()
-                .map(|t| lossy(t.as_str().unwrap()))
-                .collect();
-            texts.push(lossy(doc.get_str("current_user_request").unwrap()));
-            texts
+                .map(|t| lossy(t))
+                .collect::<Vec<_>>()
         };
         const OLD: &str = r#"{"role":"user","content":"old"},{"role":"assistant","content":"ok"}"#;
         // Every message since the last reply counts, so an ask cannot hide behind a second one.

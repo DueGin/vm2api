@@ -32,11 +32,11 @@ use super::usage::{
 use super::verdict::{Verdict, hits_of, policy_scores, scores_value};
 use super::verdict_cache_key;
 use crate::document::{
-    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_policy_document, read_policy_document,
-    select_active_review,
+    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_policy_document, bounded_user_texts,
+    read_policy_document, select_active_review,
 };
 use crate::js::is_true;
-use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
+use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text, prepare_user_texts};
 use crate::sensitive::population::{ScanSource, population_egress_scan};
 
 // ------------------------------------------------------------------------------------- abort
@@ -275,6 +275,18 @@ struct State {
     transport: Arc<dyn super::http::JudgeTransport>,
 }
 
+/// What one call reviews.
+#[derive(Clone, Copy)]
+enum ReviewInput<'a> {
+    /// `classifyJev(text)`: a policy document, or any other text.
+    Text {
+        text: &'a [u16],
+        prepared: Option<&'a PreparedText>,
+    },
+    /// The user's own texts, oldest first. Never read as a policy document, whatever they contain.
+    UserTexts(&'a [JsString]),
+}
+
 /// The process-wide judge client (one per vm2d).
 pub struct JevClient {
     builtins: Arc<JevBuiltins>,
@@ -405,11 +417,33 @@ impl JevClient {
         cfg: Option<&Value>,
         signal: Option<AbortSignal>,
     ) -> Verdict {
+        self.classify_input(ReviewInput::Text { text, prepared }, cfg, signal)
+            .await
+    }
+
+    /// Classify the user's own texts (`document::jev_user_texts`), sent to the judge as plain text:
+    /// no policy document around them and no source instruction before the questions.
+    pub async fn classify_user_texts(
+        &self,
+        texts: &[JsString],
+        cfg: Option<&Value>,
+        signal: Option<AbortSignal>,
+    ) -> Verdict {
+        self.classify_input(ReviewInput::UserTexts(texts), cfg, signal)
+            .await
+    }
+
+    async fn classify_input(
+        &self,
+        input: ReviewInput<'_>,
+        cfg: Option<&Value>,
+        signal: Option<AbortSignal>,
+    ) -> Verdict {
         let mut opts = PolicyOptions::from_cfg(cfg);
         opts.signal = signal;
         let config = JevConfig::from_raw(&self.builtins, cfg);
         let guard_questions = cfg.and_then(|c| c.get("questions")).cloned();
-        self.classify_with(text, prepared, config, &opts, guard_questions.as_ref())
+        self.classify_with(input, config, &opts, guard_questions.as_ref())
             .await
     }
 
@@ -421,21 +455,29 @@ impl JevClient {
         opts: &PolicyOptions,
     ) -> Verdict {
         let questions = Value::Array(config.questions.iter().map(|q| q.to_value()).collect());
-        self.classify_with(text, None, config.clone(), opts, Some(&questions))
+        let input = ReviewInput::Text {
+            text,
+            prepared: None,
+        };
+        self.classify_with(input, config.clone(), opts, Some(&questions))
             .await
     }
 
     async fn classify_with(
         &self,
-        text: &[u16],
-        hint: Option<&PreparedText>,
+        input: ReviewInput<'_>,
         mut config: JevConfig,
         opts: &PolicyOptions,
         guard_questions: Option<&Value>,
     ) -> Verdict {
         let b = &self.builtins;
         if self.opts.population_guard {
-            let body = Value::String(text.to_vec());
+            let body = match input {
+                ReviewInput::Text { text, .. } => Value::String(text.to_vec()),
+                ReviewInput::UserTexts(texts) => {
+                    Value::Array(texts.iter().cloned().map(Value::String).collect())
+                }
+            };
             let sources = [
                 None,
                 Some(ScanSource::One(&body)),
@@ -464,9 +506,25 @@ impl JevClient {
         };
         // The gate prepared this very document for its hard-rule stage; reuse it when the options
         // agree (V2a profile: parsing + preparing the ~1 MB document again was ~8% of the busy CPU).
-        let prepared = match hint {
-            Some(h) if h.opts == prep => h.text.clone(),
-            _ => prepare_intercept_text(text, prep),
+        let (prepared, user_texts) = match input {
+            ReviewInput::Text {
+                prepared: Some(h), ..
+            } if h.opts == prep => (h.text.clone(), None),
+            ReviewInput::Text { text, .. } => (prepare_intercept_text(text, prep), None),
+            ReviewInput::UserTexts(texts) => {
+                let texts = prepare_user_texts(texts, prep);
+                (bounded_user_texts(&texts, usize::MAX).0, Some(texts))
+            }
+        };
+        let policy_document = |text: &[u16]| {
+            user_texts
+                .is_none()
+                .then(|| read_policy_document(text))
+                .flatten()
+        };
+        let original_chars = match input {
+            ReviewInput::Text { text, .. } => text.len(),
+            ReviewInput::UserTexts(texts) => texts.iter().map(Vec::len).sum(),
         };
         let max_state = config.max_state_chars.max(0) as usize;
         let state_budget = if config.typesafe_long_context {
@@ -480,7 +538,7 @@ impl JevClient {
         };
         let required: Vec<ToolIndex> = {
             let all_tools = || {
-                let n = read_policy_document(&prepared)
+                let n = policy_document(&prepared)
                     .and_then(|d| {
                         d.get("tool_evidence")
                             .and_then(Value::as_array)
@@ -496,18 +554,18 @@ impl JevClient {
                 _ => Vec::new(),
             }
         };
-        let selection = opts
-            .bounded_review
+        let selection = (opts.bounded_review && user_texts.is_none())
             .then(|| select_active_review(&prepared, &required, state_budget));
-        let document = match &selection {
-            Some(s) => s.document.clone(),
-            None => bounded_policy_document(&prepared, state_budget),
+        let (document, user_texts_cut) = match (&selection, &user_texts) {
+            (Some(s), _) => (s.document.clone(), false),
+            (None, Some(texts)) => bounded_user_texts(texts, state_budget),
+            (None, None) => (bounded_policy_document(&prepared, state_budget), false),
         };
-        let source_doc = read_policy_document(&document);
+        let source_doc = policy_document(&document);
         let truthy = |d: &Object, k: &str| d.get(k).is_some_and(Value::truthy);
         let document_incomplete = match &source_doc {
             Some(d) => truthy(d, "source_text_truncated") || truthy(d, "tool_evidence_truncated"),
-            None => document.len() < prepared.len(),
+            None => user_texts_cut || document.len() < prepared.len(),
         };
         let model = config.resolved_model();
         let mut asked = questions_for(
@@ -576,7 +634,7 @@ impl JevClient {
                 Value::str(&hash_value(&Value::Object(cfg_hash))),
             );
             a.set("max_state_chars", Value::Number(state_budget as f64));
-            a.set("original_chars", Value::Number(text.len() as f64));
+            a.set("original_chars", Value::Number(original_chars as f64));
             a.set("prepared_chars", Value::Number(prepared.len() as f64));
             a.set("document_chars", Value::Number(document.len() as f64));
             a.set("truncated", Value::Bool(document_incomplete));
@@ -672,10 +730,10 @@ impl JevClient {
             return unavailable_verdict(&[], true);
         }
         let dedup = Duration::from_secs(config.dedup_sec.max(0) as u64);
-        // sourceBinding = hash({ source, scope, full_source_hash?, questions })
-        // `JSON.stringify({ source, scope, full_source_hash?, questions })` written directly: the
-        // `source` entry first, then the rest of the object's entries (same key order, same text
-        // as stringifying the whole object) — without copying `prepared` into a value first.
+        // sourceBinding = hash({ source, scope, full_source_hash?, format?, questions })
+        // `JSON.stringify` of it is written directly: the `source` entry first, then the rest of
+        // the object's entries (same key order, same text as stringifying the whole object) —
+        // without copying `prepared` into a value first. `format` exists only for user texts.
         let mut rest = Object::new();
         rest.set("scope", Value::str(scope));
         if config.typesafe_long_context {
@@ -685,6 +743,10 @@ impl JevClient {
             if let Some(h) = &opts.full_source_hash {
                 rest.set("full_source_hash", h.clone());
             }
+        }
+        if user_texts.is_some() {
+            // Never share a verdict with a policy document or other text of the same wording.
+            rest.set("format", Value::str("user_texts"));
         }
         rest.set("questions", questions.clone());
         let rest = json::stringify(&Value::Object(rest));

@@ -4,7 +4,7 @@
 //! re-serializing version).
 
 use vm2_jscompat::json::{self, Object, Value, json_string_len, unit_cost};
-use vm2_jscompat::string::{JsString, concat, is_blank, slice_head, slice_tail, w};
+use vm2_jscompat::string::{JsString, concat, is_blank, join, slice_head, slice_tail, w};
 
 use super::read::read_policy_document;
 use crate::node_consts::policy_document::CLIP_MARKER;
@@ -276,6 +276,36 @@ pub fn bounded_policy_document(value: &[u16], max_chars: usize) -> JsString {
     } else {
         Vec::new()
     }
+}
+
+/// Prepared user texts (oldest first) as the one plain text the judge reads, and whether any of it
+/// was cut. Over `max_chars` the oldest texts are clipped or dropped first; the last one gives way
+/// only when it alone is too long, and then keeps its head and tail.
+pub fn bounded_user_texts(texts: &[JsString], max_chars: usize) -> (JsString, bool) {
+    const SEPARATOR: &str = "\n\n";
+    const MIN_KEEP: usize = 32;
+    let mut size =
+        texts.iter().map(Vec::len).sum::<usize>() + SEPARATOR.len() * texts.len().saturating_sub(1);
+    let cut = size > max_chars;
+    let mut kept = texts.to_vec();
+    let mut dropped = 0;
+    while size > max_chars && dropped + 1 < kept.len() {
+        let len = kept[dropped].len();
+        let room = len.saturating_sub(size - max_chars);
+        if room >= MIN_KEEP {
+            kept[dropped] = clip(&kept[dropped], room as i64);
+            size = max_chars;
+        } else {
+            size -= len + SEPARATOR.len();
+            dropped += 1;
+        }
+    }
+    if size > max_chars {
+        if let Some(last) = kept.last_mut() {
+            *last = clip(last, max_chars as i64);
+        }
+    }
+    (join(&kept[dropped..], &w(SEPARATOR)), cut)
 }
 
 /// jev-intercept.mjs:1323 `sliceJevState` (upstream window for a non-document state).

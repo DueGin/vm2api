@@ -45,6 +45,7 @@ use vm2_gate::request::{ClassifierPurpose, GateRequest};
 use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu, Judge};
 use vm2_gate::usage_sink::StoreUsageSink;
 use vm2_jscompat::json::{Object as JsObject, Value as JsValue, parse as js_parse};
+use vm2_jscompat::string::JsString;
 use vm2_review::distill::DistillRules;
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
@@ -131,21 +132,21 @@ impl PreparedReview {
         }
     }
 
-    fn user_document(
+    fn user_texts(
         &self,
         cfg: &GateConfig,
         ctx: Option<&PreDispatchBodyContext<'_>>,
-    ) -> Vec<u16> {
+    ) -> Vec<JsString> {
         // The native projection is already the raw JSON. OpenAI projections can
         // differ and still need the original body for the user-only judge.
         if self.raw_projection {
-            return vm2_review::document::jev_user_only_document(
+            return vm2_review::document::jev_user_texts(
                 Some(&self.inbound),
                 Some(&self.inbound),
                 cfg.jev.review_latest_only,
             );
         }
-        build_user_only_jev_document(&self.inbound, cfg, ctx)
+        build_user_only_jev_texts(&self.inbound, cfg, ctx)
     }
 }
 
@@ -840,7 +841,7 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
 }
 
 /// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
-/// receives ONLY the pure user+attachment 8,000-token document (`jev_user_only_document`),
+/// receives ONLY the pure user+attachment 8,000-token texts (`jev_user_texts`) as plain text,
 /// excluding system prompts, developer messages, and assistant/tool history.
 struct UserOnlyJevJudge {
     inner: Arc<JevClient>,
@@ -850,8 +851,8 @@ struct UserOnlyJevJudge {
 
 #[derive(Clone)]
 struct UserDoc {
-    text: Vec<u16>,
-    /// Pass reason when `text` holds nothing to review.
+    texts: Vec<JsString>,
+    /// Pass reason when `texts` holds nothing to review.
     empty_reason: &'static str,
 }
 
@@ -859,9 +860,9 @@ impl UserDoc {
     /// Largest request searched again for text the clipped view lost.
     const RECHECK_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-    /// `clipped_from` is the complete body and its raw size when `text` was read from a
+    /// `clipped_from` is the complete body and its raw size when `texts` were read from a
     /// clipped view.
-    fn new(text: Vec<u16>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
+    fn new(texts: Vec<JsString>, clipped_from: Option<(&JsonValue, usize)>) -> Self {
         use vm2_gate::evaluate::{PREFIX_CLIPPED, PREFIX_UNVERIFIED};
         let has_text = |body| {
             let text = crate::text_prepare::extract_jev_user_and_attachment_text(
@@ -872,35 +873,16 @@ impl UserDoc {
             );
             !text.trim().is_empty()
         };
-        let empty_reason = match clipped_from.filter(|_| user_only_doc_has_no_user_text(&text)) {
+        let empty_reason = match clipped_from.filter(|_| texts.is_empty()) {
             Some((_, bytes)) if bytes > Self::RECHECK_MAX_BYTES => PREFIX_UNVERIFIED,
             Some((body, _)) if has_text(body) => PREFIX_CLIPPED,
             _ => "user_empty",
         };
-        Self { text, empty_reason }
+        Self {
+            texts,
+            empty_reason,
+        }
     }
-}
-
-fn user_only_doc_has_no_user_text(doc: &[u16]) -> bool {
-    let Some(obj) = vm2_review::document::read_policy_document(doc) else {
-        return vm2_jscompat::string::trim(doc).is_empty();
-    };
-    let current_empty = !matches!(
-        obj.get("current_user_request"),
-        Some(JsValue::String(s)) if !vm2_jscompat::string::trim(s).is_empty()
-    );
-    let prior_empty = obj
-        .get("prior_user_requests")
-        .and_then(JsValue::as_array)
-        .is_none_or(|arr| {
-            arr.iter().all(|v| {
-                !matches!(
-                    v,
-                    JsValue::String(s) if !vm2_jscompat::string::trim(s).is_empty()
-                )
-            })
-        });
-    current_empty && prior_empty
 }
 
 impl Judge for UserOnlyJevJudge {
@@ -940,12 +922,12 @@ impl Judge for UserOnlyJevJudge {
                     vm2_review::jev::config::JevConfig::from_raw(&self.builtins, Some(cfg));
                 let jev_active = jev_cfg.enabled
                     && !vm2_review::jev::config::decision_url(&jev_cfg.base_url).is_empty();
-                if jev_active && user_only_doc_has_no_user_text(&user_doc.text) {
+                if jev_active && user_doc.texts.is_empty() {
                     return vm2_review::jev::verdict::Verdict::pass(user_doc.empty_reason);
                 }
                 let verdict = self
                     .inner
-                    .classify_raw_prepared(&user_doc.text, None, Some(cfg), signal)
+                    .classify_user_texts(&user_doc.texts, Some(cfg), signal)
                     .await;
                 if jev_active
                     && verdict.is_pass()
@@ -978,19 +960,15 @@ impl Drop for UserDocCleanupGuard<'_> {
     }
 }
 
-fn build_user_only_jev_document(
+fn build_user_only_jev_texts(
     inbound_js: &JsValue,
     cfg: &GateConfig,
     body_ctx: Option<&PreDispatchBodyContext<'_>>,
-) -> Vec<u16> {
+) -> Vec<JsString> {
     let latest_only = cfg.jev.review_latest_only;
     if let Some(raw) = body_ctx.and_then(|c| c.inbound_json) {
         let raw_js = to_js(raw);
-        return vm2_review::document::jev_user_only_document(
-            Some(&raw_js),
-            Some(inbound_js),
-            latest_only,
-        );
+        return vm2_review::document::jev_user_texts(Some(&raw_js), Some(inbound_js), latest_only);
     }
     if let Some(flat) = body_ctx.and_then(|c| c.normalized_flat) {
         let extracted = crate::text_prepare::extract_jev_user_and_attachment_text(
@@ -1006,9 +984,9 @@ fn build_user_only_jev_document(
         let synth = to_js(&json!({
             "messages": [{ "role": "user", "content": head }]
         }));
-        return vm2_review::document::jev_user_only_document(Some(&synth), None, false);
+        return vm2_review::document::jev_user_texts(Some(&synth), None, false);
     }
-    vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js), latest_only)
+    vm2_review::document::jev_user_texts(Some(inbound_js), Some(inbound_js), latest_only)
 }
 
 // Share the existing review pool. Acquire before copying any body and keep
@@ -1661,7 +1639,7 @@ impl Vm2RiskEngine {
         let _user_doc_guard = (cfg.jev.enabled && !request_id.is_empty()).then(|| {
             let raw_len = body_ctx.and_then(|c| c.raw_body).map_or(0, <[u8]>::len);
             let doc = UserDoc::new(
-                review.user_document(&cfg, body_ctx),
+                review.user_texts(&cfg, body_ctx),
                 clipped_from.map(|body| (body, raw_len)),
             );
             self.user_jev_docs.insert(request_id.to_owned(), doc);
@@ -1757,7 +1735,16 @@ pub(crate) fn account_in_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm2_jscompat::string::lossy;
     use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    fn joined(texts: &[JsString]) -> String {
+        texts
+            .iter()
+            .map(|t| lossy(t))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
 
     #[test]
     fn plain_turn_low_signal_matches_legacy_and_falls_back_on_ambiguous_input() {
@@ -2061,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_user_document_preserves_protocol_and_attachment_projection() {
+    fn prepared_user_texts_preserve_protocol_and_attachment_projection() {
         let builtins = JevBuiltins::fallback_graceful();
         let (raw, factory) = factory_host_403_rules();
         let cfg = build_gate_config_from_snapshot(
@@ -2096,14 +2083,14 @@ mod tests {
             let review =
                 PreparedReview::new(proto, "model", &BTreeMap::new(), false, "", Some(&ctx));
             assert_eq!(
-                review.user_document(&cfg, Some(&ctx)),
-                build_user_only_jev_document(&review.inbound, &cfg, Some(&ctx))
+                review.user_texts(&cfg, Some(&ctx)),
+                build_user_only_jev_texts(&review.inbound, &cfg, Some(&ctx))
             );
         }
     }
 
     #[test]
-    fn user_only_jev_document_excludes_system_and_caps_at_8000_tokens_across_protocols() {
+    fn user_only_jev_texts_exclude_system_and_cap_at_8000_tokens_across_protocols() {
         let builtins = JevBuiltins::fallback_graceful();
         let (distill_raw, factory) = factory_host_403_rules();
         let cfg = build_gate_config_from_snapshot(
@@ -2145,7 +2132,7 @@ mod tests {
             routing_raw: None,
             normalized_flat: None,
         };
-        let anth_doc = vm2_jscompat::string::lossy(&build_user_only_jev_document(
+        let anth_doc = joined(&build_user_only_jev_texts(
             &anth_inbound,
             &cfg,
             Some(&anth_ctx),
@@ -2184,13 +2171,132 @@ mod tests {
             routing_raw: None,
             normalized_flat: None,
         };
-        let gem_doc = vm2_jscompat::string::lossy(&build_user_only_jev_document(
+        let gem_doc = joined(&build_user_only_jev_texts(
             &gem_inbound,
             &cfg,
             Some(&gem_ctx),
         ));
         assert!(!gem_doc.contains("GEMINI_SYS_SECRET_NEVER_JEV"));
         assert!(gem_doc.contains("Inspect this attachment"));
+    }
+
+    /// The fused judge sends the user's words alone in every policy mode; a tool-evidence review
+    /// still gets the caller's policy document.
+    #[tokio::test]
+    async fn user_only_jev_judge_sends_plain_text_except_for_tool_evidence_reviews() {
+        use vm2_review::document::POLICY_SOURCE_INSTRUCTION;
+        use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest};
+
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<JsonValue>>);
+        impl JudgeTransport for Recorder {
+            fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
+                let payload: JsonValue = serde_json::from_slice(&req.body).unwrap();
+                let answers: JsonMap<String, JsonValue> = payload["questions"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|id| (id.clone(), json!({ "noul": 0.9 })))
+                    .collect();
+                self.0.lock().push(payload);
+                let body = json!({ "answers": answers }).to_string().into_bytes();
+                Box::pin(async move { Ok(JudgeReply::Ok { status: 200, body }) })
+            }
+        }
+
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot {
+            jev_config: json!({
+                "enabled": true,
+                "fail_open": false,
+                "base_url": "https://judge.example",
+                "api_keys": ["k"]
+            }),
+            ..RefusalPolicySnapshot::default()
+        };
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+        let sent = Arc::new(Recorder::default());
+        let user_docs = Arc::new(DashMap::new());
+        let judge = UserOnlyJevJudge {
+            inner: Arc::new(JevClient::new(
+                Arc::clone(&builtins),
+                sent.clone(),
+                Arc::new(vm2_review::jev::usage::NoUsageSink),
+                FailureWatch::new(),
+                Arc::new(SystemClock),
+                ClientOptions::default(),
+            )),
+            builtins,
+            user_docs: Arc::clone(&user_docs),
+        };
+
+        let ask = "系统全面把组件换为https://uistacks.dev的免费组件";
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "SYS_NEVER_JEV",
+            "messages": [
+                { "role": "user", "content": ask },
+                { "role": "assistant", "content": "reading" },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "t", "content": "table" }
+                ] }
+            ]
+        });
+        let review =
+            PreparedReview::new("anthropic.messages", "m", &BTreeMap::new(), false, "", None);
+        assert!(review.user_texts(&cfg, None).is_empty());
+        let inbound = to_js(&body);
+        let rid = "req-plain";
+        user_docs.insert(
+            rid.to_owned(),
+            UserDoc::new(build_user_only_jev_texts(&inbound, &cfg, None), None),
+        );
+        let req = GateRequest::new(inbound.clone(), rid);
+
+        // The reviews of the enforce and shadow modes name their own document and scope.
+        for namespace in ["active-window-v4", "background-full-v3"] {
+            let (ectx, _) = Gate::candidate_context(&cfg, &req, namespace, true);
+            let JsValue::Object(mut call) = ectx.jev_cfg else {
+                panic!("judge config")
+            };
+            call.set("policy_request_id", JsValue::str(rid));
+            let document = ectx.document_override.unwrap();
+            let verdict = judge
+                .classify_prepared(&document, None, &JsValue::Object(call), None)
+                .await;
+            assert!(verdict.is_pass(), "{namespace}");
+            if namespace == "active-window-v4" {
+                assert_eq!(verdict.reviewed_document().map(lossy).as_deref(), Some(ask));
+            }
+            let payload = sent.0.lock().last().cloned().unwrap();
+            assert_eq!(payload["state"], ask, "{namespace}");
+            let wire = payload.to_string();
+            assert!(!wire.contains("policy_document"), "{namespace}");
+            assert!(!wire.contains(POLICY_SOURCE_INSTRUCTION), "{namespace}");
+        }
+
+        let document =
+            vm2_review::document::jev_model_document_with_tools(Some(&inbound), Some(&inbound));
+        let JsValue::Object(mut call) = cfg.jev_value.clone() else {
+            panic!("judge config")
+        };
+        call.set("policy_request_id", JsValue::str(rid));
+        call.set("policy_require_tool_evidence", JsValue::Bool(true));
+        judge
+            .classify_prepared(&document, None, &JsValue::Object(call), None)
+            .await;
+        let payload = sent.0.lock().last().cloned().unwrap();
+        let state: JsonValue = serde_json::from_str(payload["state"].as_str().unwrap()).unwrap();
+        assert_eq!(state["policy_document"], "vm2api-policy-v1");
+        assert_eq!(state["tool_evidence"], json!(["table"]));
+        assert!(payload.to_string().contains(POLICY_SOURCE_INSTRUCTION));
     }
 
     #[tokio::test]
@@ -2261,8 +2367,8 @@ mod tests {
             routing_raw: None,
             normalized_flat: None,
         };
-        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, Some(&ctx));
-        assert!(user_only_doc_has_no_user_text(&user_doc));
+        let user_doc = build_user_only_jev_texts(&inbound_js, &cfg, Some(&ctx));
+        assert!(user_doc.is_empty());
 
         let rid = "req-tool-only-fail-closed";
         let mut req = GateRequest::new(inbound_js, rid);

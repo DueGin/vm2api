@@ -399,3 +399,14 @@ pub fn prepare_intercept_text(text: &[u16], opts: PrepareOptions) -> JsString {
 pub fn prepare_policy_document(doc: &Object, opts: PrepareOptions) -> JsString {
     map_policy_document(doc, |v| prepare_one(v, true, opts))
 }
+
+/// The user's own texts prepared for the judge, blank ones dropped. As in a policy document only
+/// the reminder tags go and their content stays: whole blocks were already removed from each
+/// message, so what is left is unpaired, and removing "blocks" here could hide user text.
+pub fn prepare_user_texts(texts: &[JsString], opts: PrepareOptions) -> Vec<JsString> {
+    texts
+        .iter()
+        .map(|t| prepare_one(t, true, opts))
+        .filter(|t| !is_blank(t))
+        .collect()
+}

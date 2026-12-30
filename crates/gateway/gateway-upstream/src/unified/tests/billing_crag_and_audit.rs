@@ -4939,6 +4939,111 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
     srv_handle.abort();
 }
 
+/// Collects `via` / `final_state` of the block warnings logged on this thread.
+#[derive(Clone, Default)]
+struct BlockLogCapture(Arc<Mutex<Vec<(String, String)>>>);
+
+impl tracing::Subscriber for BlockLogCapture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "gateway_upstream::risk_block"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields(std::collections::HashMap<&'static str, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.insert(f.name(), format!("{v:?}"));
+            }
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push((fields.0["via"].clone(), fields.0["final_state"].clone()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn block_labels_come_from_the_gate_then_the_details_then_the_error_code() {
+    use super::super::billing_and_logging::pre_dispatch_block_labels as labels;
+    let named = |via: &str, state: &str| (Some(via.to_owned()), Some(state.to_owned()));
+    let details = |by: &str| json!({ "blocked_by": by });
+    let msg = "请求被协议拦截: distill";
+    let jev = named("jev", "policy_blocked");
+    let distill = named("distill-detect", "distill_blocked");
+    let unnamed = (None, None);
+    for (code, message, gate, blocked_by, via, state) in [
+        (
+            "policy_blocked",
+            msg,
+            Some(&jev),
+            None,
+            "jev",
+            "policy_blocked",
+        ),
+        (
+            "policy_blocked",
+            msg,
+            Some(&distill),
+            Some("jev"),
+            "distill-detect",
+            "distill_blocked",
+        ),
+        (
+            "policy_blocked",
+            msg,
+            None,
+            Some("jev"),
+            "jev",
+            "policy_blocked",
+        ),
+        (
+            "policy_blocked",
+            msg,
+            Some(&unnamed),
+            Some("jev"),
+            "jev",
+            "policy_blocked",
+        ),
+        (
+            "policy_blocked",
+            "请求被协议拦截: 决策模型不可用",
+            None,
+            None,
+            "jev",
+            "policy_blocked",
+        ),
+        (
+            "policy_blocked",
+            msg,
+            None,
+            Some("hard_rule"),
+            "hard-regex",
+            "policy_blocked",
+        ),
+        (
+            "rate_limit_exceeded",
+            "",
+            None,
+            Some("rpm_limit"),
+            "traffic-guard",
+            "rate_limit_exceeded",
+        ),
+    ] {
+        let details = blocked_by.map(details);
+        let (got_via, got_state, _) = labels(code, message, gate, details.as_ref());
+        assert_eq!((got_via, got_state), (via, state), "{code} {blocked_by:?}");
+    }
+}
+
 pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
@@ -4963,6 +5068,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
 
     struct ModeGate {
         block_mode: std::sync::atomic::AtomicBool,
+        labelled: std::sync::atomic::AtomicBool,
         downgrade_mode: std::sync::atomic::AtomicBool,
         out_of_scope: std::sync::atomic::AtomicBool,
         reviews: AtomicUsize,
@@ -5031,10 +5137,13 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
                     decision: PreDispatchDecision::Block {
                         http_status: 400,
                         code: CompactString::const_new("policy_blocked"),
-                        message: "请求被协议拦截: 决策模型判定违规".to_owned(),
+                        message: "请求被协议拦截: distill".to_owned(),
                     },
-                    block_labels: None,
-                    block_details: None,
+                    block_labels: self
+                        .labelled
+                        .load(Ordering::SeqCst)
+                        .then(|| (Some("jev".to_owned()), Some("policy_blocked".to_owned()))),
+                    block_details: Some(json!({ "blocked_by": "jev", "category": "distill" })),
                     intercept: Some(BLOCK_INTERCEPT.to_owned()),
                 })
             } else {
@@ -5164,6 +5273,7 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     let log_sink = Arc::new(CaptureLogSink::new());
     let gate = Arc::new(ModeGate {
         block_mode: std::sync::atomic::AtomicBool::new(false),
+        labelled: std::sync::atomic::AtomicBool::new(false),
         downgrade_mode: std::sync::atomic::AtomicBool::new(false),
         out_of_scope: std::sync::atomic::AtomicBool::new(false),
         reviews: AtomicUsize::new(0),
@@ -5376,15 +5486,34 @@ pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
     // 4. Post-selection block -> BLOCK_INTERCEPT, nothing dispatched, lease released
     let dispatched = hits.load(Ordering::SeqCst);
     gate.block_mode.store(true, Ordering::SeqCst);
-    let out_blk = runner
-        .execute_unified(make_anthropic_req("req-int-pre-block", false))
-        .await
-        .unwrap();
-    assert!(matches!(out_blk, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 400));
-    let rows_blk = wait_for_usage(Arc::clone(&log_sink)).await;
-    assert_eq!(rows_blk.len(), 1);
-    assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
-    assert_eq!(rows_blk[0].vm_id.as_deref(), Some("ant-int"));
+    let logged = BlockLogCapture::default();
+    let _log_guard = tracing::subscriber::set_default(logged.clone());
+    // The fused gate names itself in the labels, the standalone one only in the details.
+    for (req_id, labelled) in [("req-int-pre-block", true), ("req-int-pre-block-2", false)] {
+        gate.labelled.store(labelled, Ordering::SeqCst);
+        let out_blk = runner
+            .execute_unified(make_anthropic_req(req_id, false))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(out_blk) = out_blk else {
+            panic!("expected an immediate block");
+        };
+        assert_eq!(out_blk.status.as_u16(), 400);
+        assert_eq!(out_blk.headers["x-should-retry"], "false");
+        let rows_blk = wait_for_usage(Arc::clone(&log_sink)).await;
+        assert_eq!(rows_blk.len(), 1);
+        assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
+        assert_eq!(rows_blk[0].vm_id.as_deref(), Some("ant-int"));
+        // The log line and the usage row name the same source.
+        assert_eq!(rows_blk[0].via.as_deref(), Some("jev"), "{req_id}");
+        assert_eq!(rows_blk[0].final_state.as_deref(), Some("policy_blocked"));
+        let lines = std::mem::take(&mut *logged.0.lock().unwrap());
+        assert_eq!(
+            lines,
+            [("jev".to_owned(), "policy_blocked".to_owned())],
+            "{req_id}"
+        );
+    }
     assert_eq!(hits.load(Ordering::SeqCst), dispatched);
     assert_eq!(engine.node_inflight("api_endpoint:ant-int"), 0);
 

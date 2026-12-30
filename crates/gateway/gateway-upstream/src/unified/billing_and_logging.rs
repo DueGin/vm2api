@@ -22,6 +22,61 @@ use super::{
     summarize_schedule_error, with_no_retry_header, write_error_as,
 };
 
+/// `(via, final_state, stop_reason)` of a pre-dispatch block, for the log line and the usage row
+/// alike: what the gate named, else what the structured details and the error code tell.
+pub(super) fn pre_dispatch_block_labels<'a>(
+    err_code: &str,
+    err_message: &str,
+    labels: Option<&'a gateway_risk::BlockLabels>,
+    block_details: Option<&Value>,
+) -> (&'a str, &'a str, Option<&'static str>) {
+    let (via, final_state, stop_reason) = match err_code {
+        "refusal_guard" => {
+            let state = if is_session_block_refusal_message(err_message) {
+                "refusal_session"
+            } else if err_message.contains("该设备此前已被封禁") {
+                "refusal_device"
+            } else if err_message.contains("相似") {
+                "refusal_similar"
+            } else {
+                "refusal_guard"
+            };
+            ("refusal-guard", state, Some("refusal"))
+        }
+        "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
+        "session_verification_unavailable" => {
+            ("foreign-session", "session_verification_unavailable", None)
+        }
+        "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
+        "rate_limit_exceeded" => ("traffic-guard", "rate_limit_exceeded", None),
+        "concurrency_limit_exceeded" => ("traffic-guard", "concurrency_limit_exceeded", None),
+        "duplicate_request_blocked" => (
+            "traffic-guard",
+            "duplicate_request_blocked",
+            Some("refusal"),
+        ),
+        "policy_blocked" => {
+            let by_jev = block_details
+                .and_then(|d| d.get("blocked_by"))
+                .and_then(Value::as_str)
+                == Some("jev");
+            let via = if by_jev || err_message.contains("决策模型") {
+                "jev"
+            } else {
+                "hard-regex"
+            };
+            (via, "policy_blocked", Some("refusal"))
+        }
+        _ => ("pre-dispatch", "rejected", None),
+    };
+    let (gate_via, gate_state) = labels.map_or((None, None), |(v, s)| (v.as_deref(), s.as_deref()));
+    (
+        gate_via.unwrap_or(via),
+        gate_state.unwrap_or(final_state),
+        stop_reason,
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum BoundedRefusalRecordOutcome {
     /// Risk persistence completed before the pre-commit deadline and recorded a ban.
@@ -1392,41 +1447,9 @@ impl FailoverRunner {
         selected: Option<(&str, &str, i32, Option<&gateway_risk::BlockLabels>)>,
         block_details: Option<&Value>,
     ) {
-        let (via, final_state, stop_reason) = match err_code {
-            "refusal_guard" => {
-                let state = if is_session_block_refusal_message(err_message) {
-                    "refusal_session"
-                } else if err_message.contains("该设备此前已被封禁") {
-                    "refusal_device"
-                } else if err_message.contains("相似") {
-                    "refusal_similar"
-                } else {
-                    "refusal_guard"
-                };
-                ("refusal-guard", state, Some("refusal"))
-            }
-            "foreign_session_rejected" => ("foreign-session", "foreign_session_rejected", None),
-            "session_verification_unavailable" => {
-                ("foreign-session", "session_verification_unavailable", None)
-            }
-            "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
-            "rate_limit_exceeded" => ("traffic-guard", "rate_limit_exceeded", None),
-            "concurrency_limit_exceeded" => ("traffic-guard", "concurrency_limit_exceeded", None),
-            "duplicate_request_blocked" => (
-                "traffic-guard",
-                "duplicate_request_blocked",
-                Some("refusal"),
-            ),
-            "policy_blocked" => {
-                let via = if err_message.contains("决策模型") {
-                    "jev"
-                } else {
-                    "hard-regex"
-                };
-                (via, "policy_blocked", Some("refusal"))
-            }
-            _ => ("pre-dispatch", "rejected", None),
-        };
+        let labels = selected.and_then(|(_, _, _, labels)| labels);
+        let (via, final_state, stop_reason) =
+            pre_dispatch_block_labels(err_code, err_message, labels, block_details);
         let mut details_map = serde_json::Map::new();
         if let Some(obj) = block_details.and_then(Value::as_object) {
             for (k, v) in obj {
@@ -1523,15 +1546,11 @@ impl FailoverRunner {
             user_agent,
             ..UsageLogRow::default()
         };
-        if let Some((vm_id, account_id, hops, labels)) = selected {
+        if let Some((vm_id, account_id, hops, _)) = selected {
             row.vm_id = Some(vm_id.to_owned());
             row.account_id = Some(account_id.to_owned());
             row.final_account_id = row.account_id.clone();
             row.attempt_count = Some(hops);
-            if let Some((via, final_state)) = labels {
-                row.via = via.clone().or(row.via);
-                row.final_state = final_state.clone().or(row.final_state);
-            }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
             Some(inbound_body_json)
