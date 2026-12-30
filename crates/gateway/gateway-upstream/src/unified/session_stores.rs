@@ -1317,6 +1317,33 @@ impl GeminiToolContinuationStore {
     }
 }
 
+/// True for a raw Gemini `contents` entry that holds model output.
+///
+/// `agy`'s own client (`google-genai-sdk`) sends tool results as a separate `role: "model"` entry
+/// whose parts are exclusively `functionResponse` objects. The parsed IR always coerces
+/// `functionResponse` to `FlatRole::User`, so readers of the raw body must not mistake a
+/// result-only `role: "model"` entry for the end of the previous model turn.
+fn is_gemini_model_turn(turn: &Value) -> bool {
+    let holds_only_results = || {
+        turn.get("parts")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        part.get("functionResponse")
+                            .or_else(|| part.get("function_response"))
+                            .is_some_and(Value::is_object)
+                            && part
+                                .get("functionCall")
+                                .or_else(|| part.get("function_call"))
+                                .is_none_or(Value::is_null)
+                            && part.get("text").is_none_or(Value::is_null)
+                    })
+            })
+    };
+    turn.get("role").and_then(Value::as_str) == Some("model") && !holds_only_results()
+}
+
 /// Extracts trailing tool-result call IDs (after the last assistant/model turn) across all
 /// 4 client wire protocols, plus `trailing_result_count` (> 0 even when a Gemini
 /// `functionResponse` omits an explicit `id` so `by_conv_id` fallback still activates and
@@ -1408,7 +1435,7 @@ pub(super) fn extract_trailing_tool_result_call_ids(
         WireProtocol::Gemini => {
             if let Some(contents) = body.get("contents").and_then(Value::as_array) {
                 for turn in contents.iter().rev() {
-                    if turn.get("role").and_then(Value::as_str) == Some("model") {
+                    if is_gemini_model_turn(turn) {
                         break;
                     }
                     let mut chunk = Vec::new();
@@ -2018,18 +2045,9 @@ fn validate_raw_gemini_tool_history(body: &Value) -> DraftToolHistoryValidation 
     let mut pending_calls: HashMap<String, String> = HashMap::new();
     let mut cursor = 0usize;
     while cursor < contents.len() {
-        let is_model = contents[cursor]
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r == "model");
+        let is_model = is_gemini_model_turn(&contents[cursor]);
         let seg_start = cursor;
-        while cursor < contents.len()
-            && contents[cursor]
-                .get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r == "model")
-                == is_model
-        {
+        while cursor < contents.len() && is_gemini_model_turn(&contents[cursor]) == is_model {
             cursor += 1;
         }
         if is_model {
@@ -4034,6 +4052,59 @@ mod prev_response_store_memory_tests {
         assert!(r4.branched);
         assert!(r4.verified);
         drop(r4.inflight_guard);
+    }
+
+    #[test]
+    fn agy_client_tool_results_under_the_model_role_are_not_model_output() {
+        let call = |id: &str| {
+            serde_json::json!({"functionCall": {"id": id, "name": "run_command", "args": {}}})
+        };
+        let result = |id: &str| {
+            serde_json::json!({"functionResponse": {
+                "id": id, "name": "run_command", "response": {"output": "ok"}
+            }})
+        };
+        let model = |parts: &[Value]| serde_json::json!({"role": "model", "parts": parts});
+        let user = serde_json::json!({"role": "user", "parts": [{"text": "go"}]});
+        let check = |turns: &[Value]| {
+            let body = serde_json::json!({"contents": turns});
+            let (ids, count) = extract_trailing_tool_result_call_ids(WireProtocol::Gemini, &body);
+            (ids, count, validate_raw_gemini_tool_history(&body))
+        };
+        let ids = |raw: &[&str]| raw.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let paired = DraftToolHistoryValidation::StrictlyPairedWithExplicitIds;
+
+        // agy sends every result batch as its own `role: "model"` entry, history included.
+        let mut turns = vec![
+            user.clone(),
+            model(&[call("c1")]),
+            model(&[result("c1")]),
+            model(&[call("c2"), call("c3")]),
+            model(&[result("c2"), result("c3")]),
+        ];
+        assert_eq!(check(&turns), (ids(&["c2", "c3"]), 2, paired));
+
+        // Results that the model already answered are history.
+        turns.push(model(&[serde_json::json!({"text": "done"})]));
+        assert_eq!(check(&turns).1, 0);
+        turns.push(user.clone());
+        assert_eq!(check(&turns), (Vec::new(), 0, paired));
+
+        // A call and its result inside one entry stay malformed model output.
+        let mixed = [user.clone(), model(&[call("c1"), result("c1")])];
+        assert_eq!(
+            check(&mixed),
+            (Vec::new(), 0, DraftToolHistoryValidation::BrokenToolPairing)
+        );
+
+        // Null `functionResponse` alongside text/call must remain a model turn.
+        let null_fr = [
+            user,
+            model(&[call("c1")]),
+            model(&[result("c1")]),
+            model(&[serde_json::json!({"functionResponse": null, "text": "done"})]),
+        ];
+        assert_eq!(check(&null_fr).1, 0);
     }
 
     #[test]

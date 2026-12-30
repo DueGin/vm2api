@@ -719,6 +719,198 @@ pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_pro
         assert_eq!(merges[4].2.tools, vec!["lookup_next".to_owned()]);
     }
 
+    // --- 5. Gemini native stateless (`agy` client sends `functionResponse` under `role: "model"`) ---
+    // Verifies Turn 1 (billed tool_use) -> Turn 2 & Turn 3 (zero-token local_tool_drain with
+    // `reported_model`) -> Turn 4 (billed end_turn) keep one stable `conversation_id`, emit
+    // `x-vm2api-local-tool-drain: 1`, fold both drains into Turn 1, and produce zero 0/0 rows.
+    scripted.lock().unwrap().push_back(MockGemReply {
+        headers: vec![],
+        sse_body: concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_agy_1\",\"name\":\"lookup\",\"args\":{\"k\":\"1\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":20}}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"reported_model\":\"gemini-4-neon\",\"awaiting_tool_results\":true}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    });
+    scripted.lock().unwrap().push_back(MockGemReply {
+        headers: vec![(
+            "x-kin-provider-result",
+            r#"{"reported_model":"gemini-4-neon","awaiting_tool_results":true,"local_tool_drain":true}"#
+                .to_owned(),
+        )],
+        sse_body: concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_agy_2\",\"name\":\"lookup_next\",\"args\":{\"k\":\"2\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"reported_model\":\"gemini-4-neon\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    });
+    scripted.lock().unwrap().push_back(MockGemReply {
+        headers: vec![(
+            "x-kin-provider-result",
+            r#"{"reported_model":"gemini-4-neon","awaiting_tool_results":true,"local_tool_drain":true}"#
+                .to_owned(),
+        )],
+        sse_body: concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"call_agy_3\",\"name\":\"lookup\",\"args\":{\"k\":\"3\"}}}]},\"finishReason\":\"STOP\"}]}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"reported_model\":\"gemini-4-neon\",\"awaiting_tool_results\":true,\"local_tool_drain\":true}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    });
+    scripted.lock().unwrap().push_back(MockGemReply {
+        headers: vec![],
+        sse_body: concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"all done\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":160,\"candidatesTokenCount\":15,\"cachedContentTokenCount\":100}}\n\n",
+            "event: kin_provider_result\n",
+            "data: {\"reported_model\":\"gemini-4-neon\",\"awaiting_tool_results\":false}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned(),
+    });
+
+    let agy_tools = serde_json::json!([{"functionDeclarations": [
+        {"name": "lookup", "parameters": {"type": "object"}},
+        {"name": "lookup_next", "parameters": {"type": "object"}}
+    ]}]);
+    let agy_req = |req_id: &'static str, contents: serde_json::Value| UnifiedRequestContext {
+        request_id: CompactString::const_new(req_id),
+        endpoint_kind: InboundEndpointKind::Gemini {
+            path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".to_owned(),
+        },
+        method: "POST".to_owned(),
+        path: "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "tools": agy_tools,
+                "contents": contents
+            }))
+            .unwrap(),
+        ),
+        api_key: gem_api_key(),
+        client_ip: None,
+        device_id: None,
+    };
+
+    let mut agy_contents = vec![serde_json::json!({
+        "role": "user",
+        "parts": [{"text": "run three parallel lookups for agy role-model test"}]
+    })];
+    let a1 = runner
+        .execute_unified(agy_req("req-agy-1", serde_json::Value::Array(agy_contents.clone())))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(as1) = a1 else {
+        panic!("expected stream for req-agy-1");
+    };
+    assert!(as1.headers.get("x-vm2api-local-tool-drain").is_none());
+    let _ = collect_rx_bytes(as1.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionCall": {"id": "call_agy_1", "name": "lookup", "args": {"k": "1"}}}]
+    }));
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionResponse": {"id": "call_agy_1", "name": "lookup", "response": {"ok": 1}}}]
+    }));
+    let a2 = runner
+        .execute_unified(agy_req("req-agy-2", serde_json::Value::Array(agy_contents.clone())))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(as2) = a2 else {
+        panic!("expected stream for req-agy-2");
+    };
+    assert_eq!(
+        as2.headers
+            .get("x-vm2api-local-tool-drain")
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "role:model functionResponse drain #1 must emit x-vm2api-local-tool-drain: 1"
+    );
+    let _ = collect_rx_bytes(as2.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionCall": {"id": "call_agy_2", "name": "lookup_next", "args": {"k": "2"}}}]
+    }));
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionResponse": {"id": "call_agy_2", "name": "lookup_next", "response": {"ok": 2}}}]
+    }));
+    let a3 = runner
+        .execute_unified(agy_req("req-agy-3", serde_json::Value::Array(agy_contents.clone())))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(as3) = a3 else {
+        panic!("expected stream for req-agy-3");
+    };
+    assert_eq!(
+        as3.headers
+            .get("x-vm2api-local-tool-drain")
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "role:model functionResponse drain #2 must emit x-vm2api-local-tool-drain: 1"
+    );
+    let _ = collect_rx_bytes(as3.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionCall": {"id": "call_agy_3", "name": "lookup", "args": {"k": "3"}}}]
+    }));
+    agy_contents.push(serde_json::json!({
+        "role": "model",
+        "parts": [{"functionResponse": {"id": "call_agy_3", "name": "lookup", "response": {"ok": 3}}}]
+    }));
+    let a4 = runner
+        .execute_unified(agy_req("req-agy-4", serde_json::Value::Array(agy_contents)))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(as4) = a4 else {
+        panic!("expected stream for req-agy-4");
+    };
+    assert!(as4.headers.get("x-vm2api-local-tool-drain").is_none());
+    let _ = collect_rx_bytes(as4.body_rx).await;
+    wait_until_zero_leases(&engine, 500).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    {
+        let usage = log_sink.usage.lock().unwrap();
+        assert_eq!(
+            usage.len(),
+            7,
+            "only req-agy-1 and req-agy-4 may be logged as standalone usage rows"
+        );
+        assert_eq!(usage[5].request_id, "req-agy-1");
+        assert_eq!(usage[6].request_id, "req-agy-4");
+        assert!(usage[5].input_tokens > 0 && usage[6].input_tokens > 0);
+        assert_eq!(
+            usage[5].outbound_session_id, usage[6].outbound_session_id,
+            "agy role:model tool loop must keep one stable outbound_session_id"
+        );
+    }
+    {
+        let merges = log_sink.merges.lock().unwrap();
+        assert_eq!(merges.len(), 7);
+        assert_eq!(merges[5].0, "req-agy-1");
+        assert_eq!(merges[5].2.request_id, "req-agy-2");
+        assert_eq!(merges[5].2.tools, vec!["lookup_next".to_owned()]);
+        assert_eq!(merges[6].0, "req-agy-1");
+        assert_eq!(merges[6].2.request_id, "req-agy-3");
+        assert_eq!(merges[6].2.tools, vec!["lookup".to_owned()]);
+        assert_eq!(merges[5].2.conversation_id, merges[6].2.conversation_id);
+    }
+
     server.abort();
 }
 
