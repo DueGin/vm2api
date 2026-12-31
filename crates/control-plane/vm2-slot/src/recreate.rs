@@ -1046,9 +1046,14 @@ mod tests {
         );
 
         // 3. Container with valid read-only /opt/kin/store bind -> no recreate
+        let store = if cfg!(target_arch = "aarch64") {
+            "/opt/vm2api/store/arm64"
+        } else {
+            "/opt/vm2api/store"
+        };
         let valid_mount = from_serde(&json!([{
             "Type": "bind",
-            "Source": "/opt/vm2api/store",
+            "Source": store,
             "Destination": "/opt/kin/store",
             "RW": false,
         }]));
@@ -1067,7 +1072,7 @@ mod tests {
         // 4. Writable or wrong-source mount -> recreate
         let rw_mount = from_serde(&json!([{
             "Type": "bind",
-            "Source": "/opt/vm2api/store",
+            "Source": store,
             "Destination": "/opt/kin/store",
             "RW": true,
         }]));

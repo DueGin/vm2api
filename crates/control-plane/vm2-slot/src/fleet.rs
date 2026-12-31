@@ -98,9 +98,10 @@ pub fn fleet_status(lifecycle: &SlotLifecycle) -> Vec<JsObject> {
             };
             let mut o = JsObject::new();
             o.set("id", vm.get("id").cloned().unwrap_or(JsValue::Null));
+            let kind = runtime_kind(&JsValue::Object(vm.clone()));
             o.set(
                 "runtime_kind",
-                match runtime_kind(&JsValue::Object(vm.clone())) {
+                match kind {
                     RuntimeKind::Kvm => "kvm",
                     RuntimeKind::Host => "host",
                     RuntimeKind::Docker => "docker",
@@ -122,7 +123,11 @@ pub fn fleet_status(lifecycle: &SlotLifecycle) -> Vec<JsObject> {
             );
             o.set(
                 "kernel_release",
-                pick(&[fp.get("kernel_release"), rt.get("guest_kernel")]),
+                if kind == RuntimeKind::Docker {
+                    pick(&[rt.get("guest_kernel"), fp.get("kernel_release")])
+                } else {
+                    pick(&[fp.get("kernel_release"), rt.get("guest_kernel")])
+                },
             );
             o.set("worker_version", pick(&[fp.get("worker_version")]));
             o.set(

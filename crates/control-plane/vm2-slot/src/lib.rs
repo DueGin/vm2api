@@ -68,6 +68,7 @@
 //! Interfaces for the driver and store packages are in [`interfaces`].
 //! Deliberate differences from Node are listed in `DIFFERENCES.md`.
 
+pub mod boot_audit;
 pub mod capacity;
 pub mod claude_config_repair;
 pub mod credentials;

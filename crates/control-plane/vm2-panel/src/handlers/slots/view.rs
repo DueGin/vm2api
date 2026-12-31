@@ -1369,6 +1369,9 @@ pub fn public_physical_features(vm: &Value) -> Value {
     .set(
         "kernel_release",
         first_text(&[
+            runtime
+                .get("guest_kernel")
+                .filter(|_| runtime.get("type").and_then(Value::as_str) == Some("docker")),
             fp.get("guest_kernel_release"),
             fp.get("kernel_release"),
             mp.get("kernel_release"),

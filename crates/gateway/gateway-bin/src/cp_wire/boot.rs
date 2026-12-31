@@ -305,38 +305,6 @@ fn ensure_outer_socks(vm: &JsValue) -> Result<(), Value> {
     Ok(())
 }
 
-/// The three `system/etc` files `computerDockerArgs` mounts and that may be regular files.
-const ETC_TARGETS: [&str; 3] = ["os-release", "localtime", "timezone"];
-
-/// `REGULAR_ETC_TARGETS_LABEL` (vm-runtime.mjs:1503).
-pub const REGULAR_ETC_TARGETS_LABEL: &str = "org.vm2api.regular-etc-targets";
-
-/// `docker image inspect --format '{{index .Config.Labels "<label>"}}' <image>` (`None` when the
-/// image is unknown or the daemon fails, like Node's `res.ok === true` test).
-async fn image_label(engine: &Engine<UnixConnector>, image: &str, label: &str) -> Option<String> {
-    let path = format!(
-        "/images/{}/json",
-        vm2_slot::docker_engine::encode_uri_component(image)
-    );
-    let res = engine
-        .request("GET", &path, None, std::time::Duration::from_secs(5))
-        .await
-        .ok()?;
-    if res.status != 200 {
-        return None;
-    }
-    let doc = res.json()?;
-    Some(
-        doc.get("Config")
-            .and_then(|c| c.get("Labels"))
-            .and_then(|l| l.get(label))
-            .map(JsValue::to_js_string)
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-    )
-}
-
 /// `BASE_ID_FILE` of a legacy KVM runner image (`docker/kin-kvm/kin-kvm-entry:1118`).
 pub const KVM_BASE_ID_PATH: &str = "/opt/kin-kvm/base.id";
 
@@ -685,13 +653,14 @@ impl LocalSlots {
     }
 
     /// `runtimePatch(vm, info, extra)` (vm-runtime.mjs:832).
-    fn runtime_patch(
+    async fn runtime_patch(
         &self,
         vm: &mut Value,
-        info: Option<&vm2_slot::naming::InspectInfo>,
+        details: Option<&ContainerDetails>,
         mem: &str,
         extra: Value,
     ) {
+        let info = details.map(|d| &d.inspected.info);
         let js = from_serde(vm);
         let kernel = s(vm, "kernel");
         let os = vm2_slot::naming::os_spec_or_default(if kernel.is_empty() {
@@ -754,6 +723,15 @@ impl LocalSlots {
             for (k, v) in e {
                 r.insert(k, v);
             }
+        }
+        if !kvm {
+            let audit = vm2_slot::boot_audit::inspect(self.engine.as_ref(), details).await;
+            if audit["ok"] != true {
+                tracing::warn!(vm_id = %id, warnings = %audit["warnings"], "Docker guest boot audit failed");
+            }
+            rt["image_id"] = audit["image_id"].clone();
+            rt["guest_kernel"] = audit["guest_kernel"].clone();
+            rt["boot_audit"] = audit;
         }
         vm["runtime"] = rt;
     }
@@ -1203,12 +1181,8 @@ impl LocalSlots {
                 if let Err(e) = ensure_restart_policy(ex).await {
                     return refuse(e.to_string());
                 }
-                self.runtime_patch(
-                    vm,
-                    Some(&ex.inspected.info),
-                    &mem,
-                    merge(path_extra, accel_extra),
-                );
+                self.runtime_patch(vm, Some(ex), &mem, merge(path_extra, accel_extra))
+                    .await;
                 return json!({ "ok": true, "action": "already-running", "runtime": vm["runtime"] });
             }
         }
@@ -1390,16 +1364,11 @@ impl LocalSlots {
             if let Err(e) = self.start_container(&name, &id, kvm && !node).await {
                 return refuse(e);
             }
-            let info = self
-                .inspect(&name)
-                .await
-                .ok()
-                .flatten()
-                .map(|d| d.inspected.info);
+            let info = self.inspect(&name).await.ok().flatten();
             if let Err(r) = self.kvm_bind_chown(&name, vm).await {
                 return r;
             }
-            self.runtime_patch(vm, info.as_ref(), &mem, worker);
+            self.runtime_patch(vm, info.as_ref(), &mem, worker).await;
             return json!({ "ok": true, "action": "started", "runtime": vm["runtime"] });
         }
         // :2172 a new container: the slot's computer first.
@@ -1442,10 +1411,7 @@ impl LocalSlots {
         }
         // Validate the actual replacement (including inherited and pinned KVM IDs)
         // before removing the only running container. A pull must pass the same check.
-        let inspect_image = || {
-            self.engine
-                .image_id_for_platform(&choice.image, Some(guest_arch))
-        };
+        let inspect_image = || self.engine.image_metadata(&choice.image, Some(guest_arch));
         let mut local = inspect_image().await;
         if matches!(local, Ok(None))
             && !kvm
@@ -1467,14 +1433,21 @@ impl LocalSlots {
             }
             local = inspect_image().await;
         }
-        match local {
-            Ok(Some(now)) if verified_base_image.as_ref().is_some_and(|v| *v != now) => {
+        let regular_etc_targets = match local {
+            Ok(Some(now)) if verified_base_image.as_ref().is_some_and(|v| *v != now.id) => {
                 return fail(
                     "kvm_disk_rebuild_refused",
                     "refusing to start the KVM runner: the catalog image changed while its base.id was checked",
                 );
             }
-            Ok(Some(_)) => {}
+            Ok(Some(metadata)) if !kvm && !metadata.regular_etc_targets => {
+                tracing::error!(vm_id = %id, image_id = %metadata.id, "Docker guest image lacks regular /etc targets");
+                return fail(
+                    "slot_image_incompatible",
+                    vm2_slot::boot_audit::MISSING_LABEL,
+                );
+            }
+            Ok(Some(metadata)) => !kvm && metadata.regular_etc_targets,
             Ok(None) => {
                 return fail(
                     "slot_image_missing",
@@ -1485,7 +1458,7 @@ impl LocalSlots {
                 );
             }
             Err(e) => return fail("docker_unavailable", e.message),
-        }
+        };
         if let Some(ex) = existing {
             if let Err(e) = self.engine.remove(&ex.id, true).await {
                 return fail("slot_container_remove_failed", e.to_string());
@@ -1517,13 +1490,6 @@ impl LocalSlots {
             }
         }
         let etc_dir = Path::new(&computer.dir).join("system").join("etc");
-        let regular_etc_targets = if kvm {
-            false
-        } else {
-            image_label(&self.engine, &choice.image, REGULAR_ETC_TARGETS_LABEL)
-                .await
-                .is_some_and(|v| v == "1")
-        };
         let active_crag_caps = self.active_crag_caps(&js, &rjs, &home);
         let mode = vm2_slot::kind::ModeOpts::default();
         let custom_os = vm2_slot::kind::is_custom_os_slot(&js, &mode, &self.env);
@@ -1612,7 +1578,7 @@ impl LocalSlots {
             computer_hostname: computer.hostname.clone(),
             wrap_kernel: wrap_kernel.exists(),
             regular_etc_targets,
-            etc_regular_files: ETC_TARGETS
+            etc_regular_files: vm2_slot::boot_audit::ETC_TARGETS
                 .iter()
                 .filter(|f| {
                     std::fs::symlink_metadata(etc_dir.join(f))
@@ -1713,12 +1679,7 @@ impl LocalSlots {
         if let Err(e) = self.start_container(&cid, &id, kvm && !node).await {
             return refuse(e);
         }
-        let info = self
-            .inspect(&name)
-            .await
-            .ok()
-            .flatten()
-            .map(|d| d.inspected.info);
+        let info = self.inspect(&name).await.ok().flatten();
         if let Err(r) = self.kvm_bind_chown(&name, vm).await {
             return r;
         }
@@ -1727,7 +1688,8 @@ impl LocalSlots {
             info.as_ref(),
             &mem,
             merge(merge(json!({ "container_id": cid }), accel_extra), worker),
-        );
+        )
+        .await;
         json!({ "ok": true, "action": "created", "runtime": vm["runtime"] })
     }
 
@@ -1800,7 +1762,7 @@ impl LocalSlots {
             Err(r) => return r,
         };
         let mem = vm2_slot::capacity::slot_memory(&js, &rjs);
-        self.runtime_patch(vm, Some(&ex.inspected.info), &mem, worker);
+        self.runtime_patch(vm, Some(&ex), &mem, worker).await;
         json!({ "ok": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true })
     }
 }
@@ -2230,10 +2192,10 @@ mod tests {
                             &json!({
                                 "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
                                 "Os": "linux",
-                                "Architecture": if path_only.contains("wrong-arch") { "arm64" } else { "amd64" },
+                                "Architecture": if path_only.contains("-arm64") != path_only.contains("wrong-arch") { "arm64" } else { "amd64" },
                                 "Config": {
                                     "Labels": {
-                                        "org.vm2api.regular-etc-targets": "1"
+                                        "org.vm2api.regular-etc-targets": if path_only.contains("legacy-registry") { "0" } else { "1" }
                                     }
                                 }
                             })
@@ -2387,6 +2349,15 @@ mod tests {
         })
     }
 
+    fn test_store_dir(root: &Path) -> PathBuf {
+        let base = root.join("store");
+        if cfg!(target_arch = "aarch64") {
+            base.join("arm64")
+        } else {
+            base
+        }
+    }
+
     fn build_local_slots(
         root: &Path,
         env: SlotEnv,
@@ -2428,7 +2399,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fresh_crag_debian13_docker_slot_pulls_missing_amd64_image() {
+    async fn fresh_crag_debian13_docker_slot_pulls_missing_platform_image() {
         let root = uniq_temp_dir("pull");
         let vm_id = "slot-pull";
         seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
@@ -2440,14 +2411,28 @@ mod tests {
         let res = slots.start(&mut vm, false).await;
         assert_eq!(res["action"], "created", "{res}");
         assert_eq!(
+            res["runtime"]["boot_audit"]["ok"], false,
+            "mock guest cannot run exec"
+        );
+        assert!(
+            res["runtime"]["image_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("sha256:"))
+        );
+        let (suffix, arch) = if cfg!(target_arch = "aarch64") {
+            ("-arm64", "arm64")
+        } else {
+            ("", "amd64")
+        };
+        assert_eq!(
             mock.pulls.lock().unwrap().as_slice(),
-            &[
-                "/images/create?fromImage=cold-registry%2Fkin-os-debian%3A13-baked&platform=linux%2Famd64"
-            ]
+            &[format!(
+                "/images/create?fromImage=cold-registry%2Fkin-os-debian%3A13-baked{suffix}&platform=linux%2F{arch}"
+            )]
         );
         assert_eq!(
             mock.created_bodies.lock().unwrap()[0]["Image"],
-            "cold-registry/kin-os-debian:13-baked"
+            format!("cold-registry/kin-os-debian:13-baked{suffix}")
         );
         assert_eq!(mock.started_ids.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
@@ -2473,7 +2458,7 @@ mod tests {
 
         let syncs = host.sync_calls.lock().unwrap().clone();
         assert_eq!(syncs.len(), 1);
-        assert_eq!(syncs[0].store_dir, root.join("store"));
+        assert_eq!(syncs[0].store_dir, test_store_dir(&root));
         assert!(syncs[0].src_override.is_none());
         assert!(syncs[0].create_if_missing);
 
@@ -2484,7 +2469,7 @@ mod tests {
         assert_eq!(store_mount["Type"], "bind");
         assert_eq!(
             store_mount["Source"],
-            root.join("store").to_string_lossy().as_ref()
+            test_store_dir(&root).to_string_lossy().as_ref()
         );
         assert_eq!(store_mount["ReadOnly"], true);
 
@@ -2501,7 +2486,7 @@ mod tests {
         assert_eq!(mock.started_ids.lock().unwrap().len(), 1);
 
         // Exercise the exact panel shell launcher used when the user runs `claude` inside the slot.
-        let synced_claude = root.join("store").join("claude").join("current");
+        let synced_claude = test_store_dir(&root).join("claude").join("current");
         let ok_launch = vm2_hostports::shell::panel_shell_launch(
             &synced_claude.to_string_lossy(),
             Some(
@@ -2625,6 +2610,14 @@ mod tests {
             }),
         );
         let mock = start_mock_boot_docker(&sock, initial);
+        let legacy = SlotEnv::empty().with("KIN_OS_REGISTRY", "legacy-registry");
+        let (slots, _) = build_local_slots(&root, legacy, &sock);
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let failed = slots.start(&mut vm, true).await;
+        assert_eq!(failed["code"], "slot_image_incompatible", "{failed}");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+        assert!(mock.created_bodies.lock().unwrap().is_empty());
+
         let denied = SlotEnv::empty().with("KIN_OS_REGISTRY", "denied-registry");
         let (slots, _) = build_local_slots(&root, denied, &sock);
         let mut vm = crag_debian13_docker_vm(vm_id);
@@ -2773,7 +2766,10 @@ mod tests {
         let store_mount = find_mount(&bodies[0], "/opt/kin/store")
             .expect("crag-debian13 Docker slot must mount /opt/kin/store");
         assert_eq!(
-            store_mount["Source"], "/host-srv/vm2api/store",
+            store_mount["Source"],
+            test_store_dir(Path::new("/host-srv/vm2api"))
+                .to_string_lossy()
+                .as_ref(),
             "self-mount discovery must translate container store path to host path"
         );
         assert_eq!(store_mount["ReadOnly"], true);
@@ -2873,7 +2869,10 @@ mod tests {
         let store_mount = find_mount(&bodies[0], "/opt/kin/store")
             .expect("crag-debian13 Docker slot must mount /opt/kin/store");
         assert_eq!(
-            store_mount["Source"], "/host-srv/vm2api/store",
+            store_mount["Source"],
+            test_store_dir(Path::new("/host-srv/vm2api"))
+                .to_string_lossy()
+                .as_ref(),
             "self-mount discovery must recover after a transient Docker inspect error"
         );
 
@@ -3105,7 +3104,12 @@ mod tests {
         let store_mount = find_mount(&bodies[1], "/opt/kin/store").expect(
             "crag-debian13 must mount /opt/kin/store when VM2API_HOST_ROOT fallback applies",
         );
-        assert_eq!(store_mount["Source"], "/host-srv/vm2api/store");
+        assert_eq!(
+            store_mount["Source"],
+            test_store_dir(Path::new("/host-srv/vm2api"))
+                .to_string_lossy()
+                .as_ref()
+        );
 
         let ext_unmounted = uniq_temp_dir("ext-store-unmounted");
         let host_root_ext_unmounted = SlotEnv::empty()
@@ -3164,7 +3168,12 @@ mod tests {
         let ext_store_mount = find_mount(&ext_bodies[0], "/opt/kin/store")
             .expect("external KIN_SHARED_STORE_DIR must mount /opt/kin/store");
         assert_eq!(
-            ext_store_mount["Source"], "/host-ext/shared-store",
+            ext_store_mount["Source"],
+            if cfg!(target_arch = "aarch64") {
+                "/host-ext/shared-store/arm64"
+            } else {
+                "/host-ext/shared-store"
+            },
             "external KIN_SHARED_STORE_DIR must translate to its host bind source"
         );
         let _ = std::fs::remove_dir_all(&ext_store);
@@ -3514,8 +3523,7 @@ mod tests {
         .unwrap();
 
         // Seed a store/crag/current whose manifest exists but whose sync fails (simulating corrupt files).
-        let bad_store_ver = root
-            .join("store")
+        let bad_store_ver = test_store_dir(&root)
             .join("crag")
             .join("versions")
             .join("5.0.8");
@@ -3523,7 +3531,7 @@ mod tests {
         std::fs::write(bad_store_ver.join("manifest.json"), b"{}").unwrap();
         symlink(
             "versions/5.0.8",
-            root.join("store").join("crag").join("current"),
+            test_store_dir(&root).join("crag").join("current"),
         )
         .unwrap();
         let bad_store_canon = std::fs::canonicalize(&bad_store_ver).unwrap();

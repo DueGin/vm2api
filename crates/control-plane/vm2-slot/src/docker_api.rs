@@ -36,6 +36,7 @@ pub enum DockerError {
 pub struct ContainerDetails {
     /// Full 64-hex container ID.
     pub id: String,
+    pub regular_etc_targets: bool,
     pub inspected: InspectedContainer,
 }
 
@@ -227,6 +228,7 @@ impl DockerApi for MemoryDocker {
             let c = &s.containers[&key];
             Ok(ContainerDetails {
                 id: c.id.clone(),
+                regular_etc_targets: false,
                 inspected: InspectedContainer {
                     info: c.info.clone(),
                     env: Some(c.env.clone()),

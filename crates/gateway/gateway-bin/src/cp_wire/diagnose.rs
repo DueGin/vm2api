@@ -967,6 +967,32 @@ pub fn diagnose(vm: &Value, f: &Facts, ipv6_enabled: bool) -> Value {
             _ => container_check(&f.container, f.internal),
         });
     }
+    if let Some(audit) = f
+        .container
+        .get("boot_audit")
+        .or_else(|| vm.pointer("/runtime/boot_audit"))
+    {
+        let ok = audit["ok"] == true;
+        let warnings = audit["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        checks.push(check(
+            "boot_audit",
+            "容器镜像与挂载",
+            if ok { "ok" } else { "warn" },
+            (!ok).then_some("guest_boot_audit_failed"),
+            if ok {
+                "镜像、只读挂载与时区检查通过".into()
+            } else {
+                format!("容器自检异常：{warnings}")
+            },
+            audit.as_object().cloned(),
+        ));
+    }
     checks.push(kernel_check(
         &f.engine,
         f.has_credential,
@@ -1211,7 +1237,15 @@ pub async fn diagnose_slot(
         let name = vm2_slot::slot_exec::slot_exec_container(&js_vm);
         match slots.engine.inspect_container(&name).await {
             Ok(info) => {
-                f.container = container_state(info.map(|i| to_serde(&i)).as_ref());
+                f.container = container_state(info.as_ref().map(to_serde).as_ref());
+                if let Some(doc) = info.filter(|_| !vm2_slot::kind::is_kvm_runtime(&js_vm)) {
+                    let details = vm2_slot::docker_engine::container_details(&name, &doc, "");
+                    if details.inspected.info.running {
+                        f.container["boot_audit"] =
+                            vm2_slot::boot_audit::inspect(slots.engine.as_ref(), Some(&details))
+                                .await;
+                    }
+                }
             }
             Err(e) => {
                 let msg = if internal {
@@ -1459,6 +1493,18 @@ mod tests {
         let egress = check_local_egress_helper(runner, &root, &proxy, false).await;
         assert_eq!(egress, json!({ "ok": true }));
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn boot_audit_prefers_live_container_over_last_start() {
+        let vm = json!({"id":"vm-example", "status":"running", "runtime":{"type":"docker",
+            "boot_audit":{"ok":false,"warnings":["readonly_bind_missing:/etc/localtime"]}}});
+        let mut facts = Facts::default();
+        let stored = diagnose(&vm, &facts, false);
+        assert_eq!(find_check(&stored, "boot_audit")["status"], "warn");
+        facts.container = json!({"boot_audit":{"ok":true,"warnings":[]}});
+        let live = diagnose(&vm, &facts, false);
+        assert_eq!(find_check(&live, "boot_audit")["status"], "ok");
     }
 
     /// The full document: a per-slot fallback is not the first failure (#4550 repro).

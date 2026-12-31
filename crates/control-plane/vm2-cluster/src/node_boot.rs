@@ -1260,6 +1260,9 @@ async fn start_inner(
             .await
             .map_err(fail)?;
         apply(vm, existing.as_ref());
+        if computer_on {
+            audit_guest(bs.docker(), vm, &name, existing.as_ref()).await;
+        }
         return Ok(BootResult {
             ok: true,
             action: "already-running".into(),
@@ -1270,6 +1273,26 @@ async fn start_inner(
     }
     let mut previous_network: Option<String> = None;
     let env_broken = kvm && existing.as_ref().is_some_and(kvm_env_incomplete);
+    if computer_on && (!matches || env_broken) {
+        let metadata = bs
+            .docker()
+            .image_metadata(&image, None)
+            .await
+            .map_err(|e| fail(eng(e)))?;
+        let Some(metadata) = metadata else {
+            return Err(BootResult::fail(
+                "slot_image_missing",
+                "无法读取节点上的槽位镜像",
+            ));
+        };
+        if !metadata.regular_etc_targets {
+            tracing::error!(vm_id = %id, image_id = %metadata.id, "Node guest image lacks regular /etc targets");
+            return Err(BootResult::fail(
+                "slot_image_incompatible",
+                vm2_slot::boot_audit::MISSING_LABEL,
+            ));
+        }
+    }
     if let Some(ex) = existing.clone().filter(|_| !matches || env_broken) {
         previous_network = ex
             .pointer("/HostConfig/NetworkMode")
@@ -1402,7 +1425,7 @@ async fn start_inner(
         let custom_user = vm2_slot::kind::slot_user(vm, &ModeOpts::default(), env_ref)
             != vm2_slot::kind::DEFAULT_SLOT_USER;
         let regular = if !kvm && computer {
-            regular_etc_names(bs, env, vm, &image).await
+            regular_etc_names(env, vm)
         } else {
             Vec::new()
         };
@@ -1480,6 +1503,9 @@ async fn start_inner(
         .map_err(|e| fail(eng(e)))?
         .map(|v| to_serde(&v));
     apply(vm, info.as_ref());
+    if computer_on {
+        audit_guest(bs.docker(), vm, &name, info.as_ref()).await;
+    }
     if let Some((bname, ..)) = backup.take() {
         let _ = bs.docker().remove_container(&bname, true, true).await;
     }
@@ -1509,45 +1535,32 @@ fn runtime_etc(env: &dyn NodeBootEnv, vm: &JsValue, user: &str) -> Option<(Strin
     ))
 }
 
-async fn regular_etc_names(
-    bs: &BootSession<'_>,
-    env: &dyn NodeBootEnv,
-    vm: &JsValue,
-    image: &str,
-) -> Vec<String> {
+async fn audit_guest(engine: &NodeEngine, vm: &mut JsValue, name: &str, info: Option<&Value>) {
+    let details = info.map(|v| vm2_slot::docker_engine::container_details(name, &to_js(v), ""));
+    let audit = vm2_slot::boot_audit::inspect(engine, details.as_ref()).await;
+    if audit["ok"] != true {
+        tracing::warn!(container = name, warnings = %audit["warnings"], "Node guest boot audit failed");
+    }
+    if let JsValue::Object(record) = vm {
+        let mut runtime = record
+            .get("runtime")
+            .map(to_serde)
+            .unwrap_or_else(|| json!({}));
+        runtime["image_id"] = audit["image_id"].clone();
+        runtime["guest_kernel"] = audit["guest_kernel"].clone();
+        runtime["boot_audit"] = audit;
+        record.set("runtime", to_js(&runtime));
+    }
+}
+
+fn regular_etc_names(env: &dyn NodeBootEnv, vm: &JsValue) -> Vec<String> {
     let fp = env
         .project_root()
         .join("vms")
         .join(js_s(vm, "id"))
         .join("kvm")
         .join("fingerprint");
-    let candidates = files::local_regular_etc_names(&fp);
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    let path = format!(
-        "/images/{}/json",
-        vm2_slot::docker_engine::encode_uri_component(image)
-    );
-    let Ok(res) = bs
-        .docker()
-        .request("GET", &path, None, Duration::from_secs(30))
-        .await
-    else {
-        return Vec::new();
-    };
-    if res.status != 200 {
-        return Vec::new();
-    }
-    let ok = serde_json::from_slice::<Value>(&res.body)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/Config/Labels/org.vm2api.regular-etc-targets")
-                .and_then(Value::as_str)
-                .map(|s| s == "1")
-        })
-        .unwrap_or(false);
-    if ok { candidates } else { Vec::new() }
+    files::local_regular_etc_names(&fp)
 }
 
 fn backfill_machine(env: &dyn NodeBootEnv, vm: &mut JsValue, ex: &Value) {
@@ -1741,7 +1754,7 @@ async fn reload_inner(
         .map_err(|e| fail(eng(e)))?
         .map(|v| to_serde(&v));
     let env_ref = env.env();
-    let (_, computer_required) = cluster_computer_policy(env, vm);
+    let (computer_on, computer_required) = cluster_computer_policy(env, vm);
     let usable = existing.as_ref().is_some_and(|ex| {
         ex.pointer("/Config/Image").and_then(Value::as_str) == Some(image.as_str())
             && ex
@@ -1898,6 +1911,9 @@ async fn reload_inner(
             shared_ip: Some(eg.ip.as_str()),
         },
     );
+    if computer_on {
+        audit_guest(bs.docker(), vm, &name, info.as_ref()).await;
+    }
     Ok(BootResult {
         ok: true,
         action: if running { "reloaded" } else { "started" }.into(),

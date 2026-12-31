@@ -650,6 +650,25 @@ pub struct Engine<C> {
     public_ip: String,
 }
 
+/// Keep the ID and capabilities from the same image inspection.
+pub struct ImageMetadata {
+    pub id: String,
+    pub regular_etc_targets: bool,
+}
+
+fn regular_etc_targets(doc: &JsValue) -> bool {
+    path(
+        doc,
+        &[
+            "Config",
+            "Labels",
+            crate::boot_audit::REGULAR_ETC_TARGETS_LABEL,
+        ],
+    )
+    .and_then(JsValue::as_str)
+        == Some("1")
+}
+
 impl Engine<UnixConnector> {
     /// The local daemon (`/var/run/docker.sock`).
     pub fn local(public_ip: &str) -> Self {
@@ -1455,6 +1474,17 @@ impl<C: DockerConnector> Engine<C> {
         reference: &str,
         arch: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
+        Ok(self
+            .image_metadata(reference, arch)
+            .await?
+            .map(|image| image.id))
+    }
+
+    pub async fn image_metadata(
+        &self,
+        reference: &str,
+        arch: Option<&str>,
+    ) -> Result<Option<ImageMetadata>, EngineError> {
         let path = format!("/images/{}/json", encode_uri_component(reference));
         let res = self
             .request("GET", &path, None, Duration::from_secs(15))
@@ -1473,9 +1503,11 @@ impl<C: DockerConnector> Engine<C> {
                     return None;
                 }
             }
-            v.get("Id")
-                .filter(|i| i.truthy())
-                .map(JsValue::to_js_string)
+            let id = v.get("Id")?.as_str()?.trim();
+            (!id.is_empty()).then(|| ImageMetadata {
+                id: id.to_owned(),
+                regular_etc_targets: regular_etc_targets(&v),
+            })
         }))
     }
 
@@ -1828,6 +1860,7 @@ pub fn container_details(name: &str, doc: &JsValue, public_ip: &str) -> Containe
         _ => Some(Vec::new()),
     };
     ContainerDetails {
+        regular_etc_targets: regular_etc_targets(doc),
         id: doc
             .get("Id")
             .and_then(JsValue::as_str)
