@@ -28,6 +28,11 @@ import {
   formatGeminiPlatform,
   shortFingerprintValue,
 } from '@/features/import/gemini-identity-section'
+import {
+  bootAuditOf,
+  bootAuditSummaryText,
+  shortImageId,
+} from '@/features/vm/boot-audit-badge'
 import { Field } from '@/features/vm/detail-section-primitives'
 
 function dash(value: unknown, empty = '未采集') {
@@ -433,6 +438,8 @@ export function VmPhysicalFeaturesCard({
 
   const features = vm.physical_features || {}
   const dmi = features.dmi || {}
+  const bootAudit = bootAuditOf(vm)
+  const bootAuditImageId = shortImageId(bootAudit?.imageId)
   return (
     <Card>
       <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
@@ -457,6 +464,21 @@ export function VmPhysicalFeaturesCard({
         <Fact label='主机名' value={features.hostname} />
         <Fact label='系统' value={osLabel(features)} />
         <Fact label='内核' value={features.kernel_release} />
+        {bootAudit ? (
+          <Field label='容器自检'>
+            <span
+              className={
+                bootAudit.ok
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-amber-700 dark:text-amber-300'
+              }
+            >
+              {bootAudit.ok ? '通过' : '异常'} ·{' '}
+              {bootAuditSummaryText(bootAudit)}
+              {bootAuditImageId ? ` (${bootAuditImageId})` : ''}
+            </span>
+          </Field>
+        ) : null}
         <Fact label='架构' value={features.arch} />
         <Fact label='CPU' value={features.cpu_model} />
         <Fact label='核数' value={features.cpu_cores} />

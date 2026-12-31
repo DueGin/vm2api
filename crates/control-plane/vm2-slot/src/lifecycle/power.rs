@@ -128,6 +128,28 @@ fn runtime_keys(a: &JsObject, b: &JsObject) -> Vec<String> {
     keys
 }
 
+/// Merge a fresh `boot.runtime` snapshot onto the on-disk record's `runtime`, keeping any keys
+/// updated concurrently between `before` and `current`.
+pub(super) fn merge_runtime_snapshot(
+    before: &JsObject,
+    current: &JsObject,
+    boot: &JsObject,
+) -> JsObject {
+    let mut merged = boot.clone();
+    for k in runtime_keys(before, current) {
+        if current.get(&k) == before.get(&k) {
+            continue;
+        }
+        match current.get(&k) {
+            Some(v) => merged.set(k.as_str(), v.clone()),
+            None => {
+                merged.remove(&k);
+            }
+        }
+    }
+    merged
+}
+
 impl SlotLifecycle {
     /// `powerOnSlot({ projectRoot, id, proxyPool, routing, fillTimezone, by, runtimeOptions })`.
     pub async fn power_on(
@@ -277,19 +299,10 @@ impl SlotLifecycle {
                         .and_then(JsValue::as_object)
                         .cloned()
                         .unwrap_or_default();
-                    let mut merged = rt.clone();
-                    for k in runtime_keys(&runtime_before, &current) {
-                        if current.get(&k) == runtime_before.get(&k) {
-                            continue;
-                        }
-                        match current.get(&k) {
-                            Some(v) => merged.set(k.as_str(), v.clone()),
-                            None => {
-                                merged.remove(&k);
-                            }
-                        }
-                    }
-                    next.set("runtime", merged);
+                    next.set(
+                        "runtime",
+                        merge_runtime_snapshot(&runtime_before, &current, rt),
+                    );
                 }
                 Patch::Assign(next)
             })

@@ -1735,6 +1735,11 @@ impl SlotLifecycle {
         }
         let vm = self.read(id).unwrap_or(vm);
         if start_error.is_none() && spec.start_now && has_exit(&vm) {
+            let runtime_before = vm
+                .get("runtime")
+                .and_then(JsValue::as_object)
+                .cloned()
+                .unwrap_or_default();
             let boot = self
                 .deps
                 .runtime
@@ -1787,15 +1792,19 @@ impl SlotLifecycle {
                     );
                 }
             } else {
-                let rt = if spec.host_codex {
-                    boot.runtime.clone()
-                } else {
-                    None
-                };
+                let rt = boot.runtime.clone();
                 self.patch(id, |r| {
                     r.set("status", "running");
                     if let Some(ref rt) = rt {
-                        r.set("runtime", rt.clone());
+                        let current = r
+                            .get("runtime")
+                            .and_then(JsValue::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        r.set(
+                            "runtime",
+                            super::power::merge_runtime_snapshot(&runtime_before, &current, rt),
+                        );
                     }
                     Patch::Mutated
                 })
@@ -1955,6 +1964,9 @@ pub(crate) mod codex_lifecycle_tests {
         pub(crate) fail_seed: std::sync::atomic::AtomicBool,
         /// `start_ready` fails (a reset's boot after the rebuild).
         pub(crate) fail_start: std::sync::atomic::AtomicBool,
+        /// Optional custom `Boot.runtime` returned by `start_ready` (defaults to preserving the
+        /// record's `runtime.type` with `stopped: false`).
+        pub(crate) boot_runtime: Mutex<Option<JsObject>>,
         /// With `fail_start`: this record path becomes a directory, so writing the old record
         /// back fails (no chmod: tests may run as root).
         pub(crate) break_record_on_start: Mutex<Option<String>>,
@@ -1965,6 +1977,7 @@ pub(crate) mod codex_lifecycle_tests {
                 ops: Mutex::new(Vec::new()),
                 fail_seed: std::sync::atomic::AtomicBool::new(false),
                 fail_start: std::sync::atomic::AtomicBool::new(false),
+                boot_runtime: Mutex::new(None),
                 break_record_on_start: Mutex::new(None),
             }
         }
@@ -1973,9 +1986,19 @@ pub(crate) mod codex_lifecycle_tests {
         fn start_ready<'a>(&'a self, vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
             let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
             self.ops.lock().unwrap().push(format!("start:{id}"));
-            let mut rt = JsObject::new();
-            rt.set("type", "host");
-            rt.set("stopped", false);
+            let rt = if let Some(custom) = self.boot_runtime.lock().unwrap().clone() {
+                custom
+            } else {
+                let mut rt = JsObject::new();
+                let rt_type = vm
+                    .get("runtime")
+                    .and_then(|r| r.get("type"))
+                    .and_then(JsValue::as_str)
+                    .unwrap_or("host");
+                rt.set("type", rt_type);
+                rt.set("stopped", false);
+                rt
+            };
             let fail = self.fail_start.load(std::sync::atomic::Ordering::SeqCst);
             if fail {
                 if let Some(path) = self.break_record_on_start.lock().unwrap().as_deref() {
@@ -3758,6 +3781,86 @@ pub(crate) mod codex_lifecycle_tests {
             .expect("create slot skipping historic gap");
         let vm = done.vm.expect("vm record");
         assert_eq!(vm.get("id").and_then(JsValue::as_str), Some("vm-03"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_persists_docker_boot_runtime_and_boot_audit() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-create-boot-audit-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, rt, _) = make_lifecycle(&tmp);
+        let mut audit = JsObject::new();
+        audit.set("ok", true);
+        audit.set("warnings", JsValue::Array(Vec::new()));
+        audit.set("image_id", "sha256:309108dafbae");
+        audit.set("regular_etc_targets", true);
+        audit.set("guest_kernel", "6.8.0-151-generic");
+        let mut boot_rt = JsObject::new();
+        boot_rt.set("type", "docker");
+        boot_rt.set("container", "kin-01");
+        boot_rt.set("image", "ghcr.io/duegin/kin-os-ubuntu:24.04");
+        boot_rt.set("image_id", "sha256:309108dafbae");
+        boot_rt.set("guest_kernel", "6.8.0-151-generic");
+        boot_rt.set("boot_audit", audit);
+        *rt.boot_runtime.lock().unwrap() = Some(boot_rt);
+
+        let env = TestCreateEnv::new();
+        let mut body = JsObject::new();
+        body.set("platform", "anthropic");
+        body.set("runtime_type", "docker");
+        body.set("proxy_id", "px-ok");
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let done = lc
+            .create(CreateSpec::default(), &f)
+            .await
+            .expect("create docker slot");
+        let vm = done.vm.expect("vm record");
+        let id = vm.get("id").and_then(JsValue::as_str).expect("id");
+        let on_disk = lc.deps.store.read(id).unwrap().expect("stored vm");
+        for rec in [&vm, &on_disk] {
+            let runtime = rec
+                .get("runtime")
+                .and_then(JsValue::as_object)
+                .expect("runtime");
+            assert_eq!(
+                runtime.get("type").and_then(JsValue::as_str),
+                Some("docker")
+            );
+            assert_eq!(
+                runtime.get("image").and_then(JsValue::as_str),
+                Some("ghcr.io/duegin/kin-os-ubuntu:24.04")
+            );
+            assert_eq!(
+                runtime.get("image_id").and_then(JsValue::as_str),
+                Some("sha256:309108dafbae")
+            );
+            assert_eq!(
+                runtime.get("guest_kernel").and_then(JsValue::as_str),
+                Some("6.8.0-151-generic")
+            );
+            let stored_audit = runtime
+                .get("boot_audit")
+                .and_then(JsValue::as_object)
+                .expect("boot_audit persisted on create");
+            assert_eq!(stored_audit.get("ok"), Some(&JsValue::Bool(true)));
+            assert_eq!(
+                stored_audit.get("regular_etc_targets"),
+                Some(&JsValue::Bool(true))
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

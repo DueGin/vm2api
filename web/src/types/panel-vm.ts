@@ -739,6 +739,24 @@ export type CredentialLifecycleAggregate = {
   last_used_at?: string | null
 }
 
+export type VmBootAudit = {
+  ok?: boolean
+  warnings?: string[]
+  image_id?: string | null
+  regular_etc_targets?: boolean
+  guest_kernel?: string | null
+}
+
+export type VmRuntime = {
+  type?: string
+  container?: string
+  image?: string
+  image_id?: string | null
+  guest_kernel?: string | null
+  boot_audit?: VmBootAudit | null
+  [key: string]: unknown
+}
+
 export type Vm = {
   id: string
   /** 服务端隐藏了订阅类型（受限视图），档位一律不显示。 */
@@ -1075,7 +1093,7 @@ export type Vm = {
   /** 最近一次刷票失败的原因。与 `last_probe.error` 是两条独立的失效来源。 */
   refresh_error?: string
   extra_usage?: unknown
-  runtime?: Record<string, unknown>
+  runtime?: VmRuntime
   fingerprint?: Record<string, unknown>
   worker_credential?: Record<string, unknown>
   seed_policy?: Record<string, unknown>

@@ -35,6 +35,12 @@ import {
 } from '@/lib/wrap-health'
 import { StatusMark } from '@/components/status-mark'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
+import {
+  BootAuditBadge,
+  bootAuditOf,
+  bootAuditSummaryText,
+  shortImageId,
+} from '@/features/vm/boot-audit-badge'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CodexKernelHealthFields } from '@/features/vm/codex-kernel-health-card'
 import { kernelRouteLabel } from '@/features/vm/dataplane-contract'
@@ -49,6 +55,7 @@ import {
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { HealthScopePills } from '@/features/vm/health-status-badges'
 import { KernelFeatTags } from '@/features/vm/kernel-feat-tags'
+import { runtimeTypeOf } from '@/features/vm/machine-spec'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { OpenaiQuotaPanel } from '@/features/vm/openai-quota-panel'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
@@ -247,6 +254,9 @@ export function VmStatusBoard(props: Props) {
     kernel?.rust_health,
     vm.resolved_dataplane === 'crag' ? route : 'cli-hop'
   )
+  const isDocker = !isCodexVm(vm) && runtimeTypeOf(vm) === 'docker'
+  const bootAudit = bootAuditOf(vm)
+  const bootAuditImageId = shortImageId(bootAudit?.imageId)
 
   return (
     <section className='rounded-lg border bg-card'>
@@ -282,6 +292,7 @@ export function VmStatusBoard(props: Props) {
               canRecover={Boolean(perms.power || perms.admin)}
               canUnban={Boolean(perms.admin)}
             />
+            <BootAuditBadge vm={vm} />
           </div>
           <div className='mt-4 divide-y'>
             <Field label='邮箱' compact>
@@ -317,6 +328,33 @@ export function VmStatusBoard(props: Props) {
                     <KernelFeatTags kernel={vm.kernel} />
                   </div>
                 </Field>
+                {isDocker ? (
+                  <Field label='启动自检' compact>
+                    {bootAudit ? (
+                      <div className='space-y-0.5'>
+                        <div
+                          className={
+                            bootAudit.ok
+                              ? 'font-medium text-emerald-700 dark:text-emerald-300'
+                              : 'font-medium text-amber-700 dark:text-amber-300'
+                          }
+                        >
+                          {bootAudit.ok ? '通过' : '异常'} ·{' '}
+                          {bootAuditSummaryText(bootAudit)}
+                        </div>
+                        {bootAuditImageId ? (
+                          <div className='font-mono text-[11px] text-muted-foreground'>
+                            镜像 ID：{bootAuditImageId}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className='text-muted-foreground'>
+                        未记录（可在「恢复服务」实时诊断）
+                      </span>
+                    )}
+                  </Field>
+                ) : null}
                 <Field label='Worker' compact>
                   {workerLabel(
                     (vm.runtime as Record<string, unknown> | undefined)?.worker

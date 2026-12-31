@@ -74,6 +74,7 @@ import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveUsageAction } from './active-usage-action'
 import { ActiveVmBadge } from './active-vm-badge'
 import { AutoStopBadge } from './auto-stop-badge'
+import { BootAuditBadge } from './boot-audit-badge'
 import { ClaudeResetActions } from './claude-reset-actions'
 import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
 import { GeminiRowDetailQuota } from './gemini-account-quota'
@@ -1255,6 +1256,11 @@ export function VmDrawerHead({
           now={now}
           canRecover={canRecover}
           canUnban={!readOnly && perms.admin}
+        />
+        <BootAuditBadge
+          vm={vm}
+          canDiagnose={canRecover}
+          onDiagnose={canRecover ? () => actions.openRecovery(vm) : undefined}
         />
       </div>
     </>

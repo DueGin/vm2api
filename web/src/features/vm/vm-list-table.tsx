@@ -71,6 +71,7 @@ import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { vmProxyTone } from '@/features/proxies/proxy-tone'
 import { ActiveVmBadge } from './active-vm-badge'
 import { AutoStopBadge } from './auto-stop-badge'
+import { BootAuditBadge } from './boot-audit-badge'
 import {
   GeminiCreditsBadge,
   GeminiFamilyMiniStrip,
@@ -545,6 +546,21 @@ function SlotAutoStop({ vm }: { vm: Vm }) {
   )
 }
 
+/** Docker 槽位启动自检提醒（通过时弱展示，异常时显眼提醒并可点开诊断）。 */
+function SlotBootAudit({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  const canDiagnose = actions.readOnly !== true && (perms.power || perms.admin)
+  return (
+    <BootAuditBadge
+      vm={vm}
+      compact
+      canDiagnose={canDiagnose}
+      onDiagnose={canDiagnose ? () => actions.openRecovery(vm) : undefined}
+    />
+  )
+}
+
 function fullReason(vm: Vm, now: number): string | null {
   const base = slotReason(vm, now)
   return vmListState(vm) === 'unavailable' &&
@@ -569,6 +585,7 @@ function SchedCell({ vm, now }: { vm: Vm; now: number }) {
           {codex ? null : (
             <>
               <SlotHealth vm={vm} now={now} />
+              <SlotBootAudit vm={vm} />
               <SlotAutoStop vm={vm} />
             </>
           )}
