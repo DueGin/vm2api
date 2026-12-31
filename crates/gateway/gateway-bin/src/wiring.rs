@@ -699,7 +699,7 @@ const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 const DEFAULT_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 10_000;
 const MIN_GEMINI_HOST_LIST_TIMEOUT_MS: u64 = 500;
 /// A kernel health answer older than this no longer describes a Docker Gemini slot.
-const DOCKER_GEMINI_HEALTH_MAX_AGE_MS: f64 = 60_000.0;
+pub(crate) const DOCKER_GEMINI_HEALTH_MAX_AGE_MS: f64 = 60_000.0;
 /// Cap max `/list` timeout at 15s (combined with freshness reuse + 5s promotion budget,
 /// concurrent background tick + `SIGUSR2` promotion always finishes well inside `bg-deploy.sh`'s
 /// 40s activation window).
@@ -2126,6 +2126,7 @@ impl RustTopologyController {
                         proxy_ready,
                         socket_exists: *socket_exists,
                         health: health.as_ref().map(|h| &h.value),
+                        routing: Some(&routing),
                         memory_pressure: live
                             .is_some_and(|live| live.host_memory_critical_for_value(vm)),
                         now_ms: now_f64,

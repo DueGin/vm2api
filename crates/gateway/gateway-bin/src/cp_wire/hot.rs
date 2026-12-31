@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use vm2_gemini_admin::host_api::HostApi;
+use vm2_gemini_admin::prefs::{GEMINI_CONFIG_KEY, SettingsKv};
 use vm2_panel::routing::{RoutingHooks, RoutingRuntime, TelemetryChange};
 use vm2_sched_helpers::dataplane::envelope::gateway_policy_ready;
 use vm2_sched_helpers::dataplane::uds::KernelClient;
@@ -53,7 +53,8 @@ pub struct HotDeps {
     pub host: Arc<HostPlane>,
     pub p6r: Arc<P6Runtime>,
     pub retention: Arc<Retention>,
-    pub gemini_host: Arc<dyn HostApi>,
+    pub gemini: Arc<super::gemini::GeminiPlane>,
+    pub gemini_host_configured: bool,
     pub routing: Arc<RoutingRuntime>,
 }
 
@@ -103,6 +104,146 @@ impl ProcessRoutingHooks {
     }
 }
 
+// The maintenance panel also uses share/gemini as the install marker. Unknown
+// (including a permissions error) must never turn a missing socket into success.
+fn gemini_host_absent(root: &std::path::Path, configured: bool) -> bool {
+    !configured && matches!(root.join("share/gemini").try_exists(), Ok(false))
+}
+
+#[derive(Default)]
+struct GoogleCapacity {
+    updated: usize,
+    skipped: usize,
+    failed: usize,
+    kernel_sync: usize,
+}
+
+impl GoogleCapacity {
+    async fn docker_slots(
+        &mut self,
+        lifecycle: &Arc<vm2_slot::lifecycle::SlotLifecycle>,
+        health: &Arc<super::telemetry::WorkerHealthCache>,
+        slots: std::collections::HashMap<String, Value>,
+        routing: &Value,
+        apply: bool,
+    ) {
+        use super::gemini_docker::{
+            kernel_needs_sync, reconcile_kernel_concurrency, sync_inherited_policy,
+        };
+        use futures_util::{StreamExt, stream};
+        use vm2_core::routing::capacity::Capacity;
+        use vm2_schedcfg::gemini_docker::is_docker_gemini_slot;
+        use vm2_slot::vm_file::Patch;
+
+        let root = std::path::Path::new(&lifecycle.deps.project_root);
+        let mut pending = Vec::new();
+        for (id, vm) in slots {
+            if !apply {
+                let limits = Capacity::resolve_gemini(routing, &vm);
+                let custom = limits.concurrency.is_some() && limits.sessions.is_some();
+                self.updated += usize::from(!custom);
+                self.skipped += usize::from(custom);
+                self.kernel_sync += usize::from(
+                    kernel_needs_sync(
+                        root,
+                        &vm,
+                        limits.gemini_kernel_max_concurrency().into(),
+                        health,
+                    )
+                    .await,
+                );
+                continue;
+            }
+            let result = lifecycle
+                .patch_record(&id, |record| {
+                    if !is_docker_gemini_slot(&to_serde(&JsValue::Object(record.clone()))) {
+                        return Patch::Skip;
+                    }
+                    let agy = record
+                        .get("open_agy")
+                        .and_then(JsValue::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    if sync_inherited_policy(routing, record, &agy) {
+                        Patch::Mutated
+                    } else {
+                        Patch::Skip
+                    }
+                })
+                .await;
+            if matches!(result, Ok(Some(_))) {
+                pending.push(id);
+            } else {
+                self.failed += 1;
+            }
+        }
+        // Re-read on the slot queue so a concurrent reset, PATCH or sign-in wins
+        // over the scan's snapshot. Keep the number of slow UDS calls bounded.
+        let routing = Arc::new(routing.clone());
+        let jobs = stream::iter(pending)
+            .map(|id| {
+                let lc = lifecycle.clone();
+                let cache = health.clone();
+                let routing = routing.clone();
+                async move {
+                    let slot_id = id.clone();
+                    let result = lifecycle
+                        .exec
+                        .run(&id, move || async move {
+                            let raw = lc
+                                .deps
+                                .store
+                                .read(&slot_id)
+                                .map_err(|e| e.to_string())?
+                                .ok_or("slot removed")?;
+                            let js = JsValue::Object(raw);
+                            let vm = to_serde(&js);
+                            if !is_docker_gemini_slot(&vm) {
+                                return Err("slot provider changed".to_owned());
+                            }
+                            let root = std::path::Path::new(&lc.deps.project_root);
+                            let limits = Capacity::resolve_gemini(&routing, &vm);
+                            let custom = limits.concurrency.is_some() && limits.sessions.is_some();
+                            let needed = kernel_needs_sync(
+                                root,
+                                &vm,
+                                limits.gemini_kernel_max_concurrency().into(),
+                                &cache,
+                            )
+                            .await;
+                            vm2_slot::kernel_config::write_open_agy_kernel_config(
+                                &lc.deps.project_root,
+                                &js,
+                                Some(&from_serde(&routing)),
+                                &lc.deps.env,
+                            )?;
+                            reconcile_kernel_concurrency(root, &vm, None, Some(&cache)).await?;
+                            Ok((custom, needed))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|result| result);
+                    (id, result)
+                }
+            })
+            .buffer_unordered(8);
+        futures_util::pin_mut!(jobs);
+        while let Some((id, result)) = jobs.next().await {
+            match result {
+                Ok((custom, needed)) => {
+                    self.updated += usize::from(!custom);
+                    self.skipped += usize::from(custom);
+                    self.kernel_sync += usize::from(needed);
+                }
+                Err(error) => {
+                    tracing::warn!(vm = %id, %error, "could not synchronize Open AGY capacity");
+                    self.failed += 1;
+                }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
     fn routing_version(&self) -> Option<u64> {
@@ -125,16 +266,76 @@ impl RoutingHooks for ProcessRoutingHooks {
         runtime.scheduler_routing()
     }
     async fn capacity_slots(&self, routing: &Value, vendor: &str, apply: bool) -> Value {
-        use vm2_core::routing::capacity::{Capacity, table};
+        use vm2_core::routing::capacity::Capacity;
         use vm2_slot::vm_file::{Patch, scan_vm_records};
         let Some(d) = self.deps.get() else {
             return json!({"updated":0,"skipped":0,"failed":1});
         };
-        let (records, unreadable) = if vendor == "google" {
-            Default::default()
-        } else {
-            scan_vm_records(&d.slots.vm_store.vms_dir())
-        };
+        let (records, unreadable) = scan_vm_records(&d.slots.vm_store.vms_dir());
+        if vendor == "google" {
+            use vm2_slot::vm_file::SkippedRecord;
+            let mut slots = std::collections::HashMap::new();
+            let mut has_host_record = false;
+            for (id, raw) in records {
+                let vm = to_serde(&JsValue::Object(raw));
+                if vm2_schedcfg::gemini_docker::is_docker_gemini_slot(&vm) {
+                    slots.insert(id, vm);
+                } else if vm2_schedcfg::gemini_docker::is_gemini_vm(&vm)
+                    || vm["gemini"].is_object()
+                    || vm["node_type"] == "gemini_env"
+                {
+                    has_host_record = true;
+                }
+            }
+            // Unreadable JSON without an identifiable provider cannot be attributed to Google.
+            let mut stats = GoogleCapacity {
+                failed: unreadable
+                    .iter()
+                    .filter(|entry| matches!(entry, SkippedRecord::DirectoryRead))
+                    .count(),
+                ..Default::default()
+            };
+            if !unreadable.is_empty() {
+                tracing::warn!(
+                    count = unreadable.len(),
+                    "skipped unreadable records during Google capacity scan"
+                );
+            }
+            let plane = &d.gemini;
+            let payload = json!({"policy":{"capacity_defaults":vm2_core::routing::capacity::table(routing)}, "apply_capacity":apply});
+            let host = plane.host.call("apply-policy", payload).await;
+            let gemini_synced = match host {
+                Ok(res) if res["capacity_updated"].is_number() => {
+                    stats.updated += res["capacity_updated"].as_u64().unwrap_or_default() as usize;
+                    stats.skipped += res["capacity_skipped"].as_u64().unwrap_or_default() as usize;
+                    stats.failed += res["capacity_failed"].as_u64().unwrap_or_default() as usize;
+                    true
+                }
+                Err(e) if e.code() == "gemini_host_socket_missing" => {
+                    let host_configured = has_host_record
+                        || d.gemini_host_configured
+                        || !plane.owners_cache.read().is_empty()
+                        || !plane.prefs.all().is_empty()
+                        || plane
+                            .kv
+                            .as_ref()
+                            .is_none_or(|kv| kv.get(GEMINI_CONFIG_KEY).is_some())
+                        || self.engine.live_snapshot().nodes.iter().any(|node| {
+                            node.node_key
+                                .as_str()
+                                .strip_prefix("gemini_env:")
+                                .is_some_and(|id| !slots.contains_key(id))
+                        });
+                    gemini_host_absent(&d.host.project_root, host_configured)
+                }
+                _ => false,
+            };
+            stats
+                .docker_slots(&d.slots.lifecycle, &d.host.health, slots, routing, apply)
+                .await;
+            return json!({"updated":stats.updated,"skipped":stats.skipped,"failed":stats.failed,
+                "kernel_sync":stats.kernel_sync,"gemini_synced":gemini_synced});
+        }
         let kernel = vm2_hostports::execution::HostInstallOps {
             deps: d.host.exec_deps.clone(),
             bind: false,
@@ -233,22 +434,7 @@ impl RoutingHooks for ProcessRoutingHooks {
                 .reload_shared_request_limit(routing)
                 .await;
         }
-        if vendor != "google" {
-            return json!({"updated":updated,"skipped":skipped,"failed":failed});
-        }
-        let payload =
-            json!({"policy":{"capacity_defaults":table(routing)}, "apply_capacity": apply});
-        let host = d.gemini_host.call("apply-policy", payload).await;
-        let gemini_synced = match host {
-            Ok(res) if res["capacity_updated"].is_number() => {
-                updated += res["capacity_updated"].as_u64().unwrap_or_default() as usize;
-                skipped += res["capacity_skipped"].as_u64().unwrap_or_default() as usize;
-                failed += res["capacity_failed"].as_u64().unwrap_or_default() as usize;
-                true
-            }
-            _ => false,
-        };
-        json!({"updated":updated,"skipped":skipped,"failed":failed,"gemini_synced":gemini_synced})
+        json!({"updated":updated,"skipped":skipped,"failed":failed})
     }
 
     fn health_probe(&self, cfg: &Value) {
@@ -333,7 +519,8 @@ impl RoutingHooks for ProcessRoutingHooks {
             return Err("gemini_host_unavailable".into());
         };
         match d
-            .gemini_host
+            .gemini
+            .host
             .call("apply-policy", json!({ "policy": policy }))
             .await
         {
@@ -353,7 +540,7 @@ impl RoutingHooks for ProcessRoutingHooks {
         let Some(d) = self.deps.get() else {
             return;
         };
-        let host = Arc::clone(&d.gemini_host);
+        let host = Arc::clone(&d.gemini.host);
         let mode_owned = mode.to_owned();
         let policy = gemini_policy.clone();
         tokio::spawn(async move {
@@ -1395,5 +1582,90 @@ mod tier_skip_tests {
             world.saved.lock().unwrap().is_empty(),
             "accounts linked to an unpatched VM must stay skipped without tier overwrite"
         );
+    }
+}
+
+#[cfg(test)]
+mod google_capacity_tests {
+    use super::super::gemini_docker::scale_tests::Fixture;
+    use super::*;
+
+    async fn sync(f: &Fixture, routing: &Value, apply: bool) -> GoogleCapacity {
+        let mut stats = GoogleCapacity::default();
+        stats
+            .docker_slots(
+                &f.cx.lifecycle,
+                f.cx.health.as_ref().unwrap(),
+                [("vm-7".to_owned(), f.vm.clone())].into(),
+                routing,
+                apply,
+            )
+            .await;
+        stats
+    }
+
+    #[tokio::test]
+    async fn running_slot_before_sign_in_only_needs_file_updates() {
+        let f = Fixture::with_auth(false, "unverified");
+        let mut routing = (f.cx.routing)();
+        assert_eq!(sync(&f, &routing, false).await.kernel_sync, 0);
+        routing["capacity_defaults"]["gemini_pro"]["max_concurrency"] = json!(11);
+        assert_eq!(sync(&f, &routing, false).await.kernel_sync, 1);
+        for expected in [1, 0] {
+            let applied = sync(&f, &routing, true).await;
+            assert_eq!(
+                (applied.updated, applied.failed, applied.kernel_sync),
+                (1, 0, expected)
+            );
+            assert_eq!(f.config_json()["accounts"][0]["max_concurrency"], 14);
+            assert_eq!(sync(&f, &routing, false).await.kernel_sync, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn double_override_still_syncs_overflow_on_queue_and_retries_missing_socket() {
+        let f = Fixture::new(true);
+        let mut routing = (f.cx.routing)();
+        routing["capacity_defaults"]["gemini_pro"]["sticky_overflow"] = json!(5);
+        let run = |apply| sync(&f, &routing, apply);
+        let preview = run(false).await;
+        assert_eq!(
+            (preview.updated, preview.skipped, preview.kernel_sync),
+            (0, 1, 1)
+        );
+        let guard = f.cx.lifecycle.exec.acquire_exclusive("vm-7").await.unwrap();
+        assert_eq!(run(true).await.failed, 1);
+        assert_eq!(f.config_json()["accounts"][0]["max_concurrency"], 12);
+        drop(guard);
+        // Dropping the guard signals the queue worker, which releases the permit asynchronously.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while f.cx.lifecycle.exec.exclusive_active("vm-7") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = run(true).await;
+        assert_eq!((failed.failed, failed.kernel_sync), (1, 0));
+        assert_eq!(f.config_json()["accounts"][0]["max_concurrency"], 14);
+        let server = f.serve(14, false);
+        assert_eq!(run(false).await.kernel_sync, 1);
+        let applied = run(true).await;
+        assert_eq!(
+            (applied.failed, applied.kernel_sync, applied.skipped),
+            (0, 1, 1)
+        );
+        server.await.unwrap();
+        assert_eq!(run(false).await.kernel_sync, 0);
+    }
+
+    #[test]
+    fn docker_slots_do_not_mask_a_configured_or_installed_host() {
+        let f = Fixture::new(false);
+        let root = &f.cx.project_root;
+        assert!(gemini_host_absent(root, false));
+        assert!(!gemini_host_absent(root, true));
+        std::fs::create_dir_all(root.join("share/gemini")).unwrap();
+        assert!(!gemini_host_absent(root, false));
     }
 }

@@ -1102,7 +1102,10 @@ impl ControlPlaneRuntime {
             host: Arc::clone(&host_plane),
             p6r: Arc::clone(&p6_runtime),
             retention: Arc::clone(&retention),
-            gemini_host: Arc::clone(&gemini_plane.host),
+            gemini: Arc::clone(&gemini_plane),
+            gemini_host_configured: ["KIN_GEMINI_HOST_SOCKET", "KIN_GEMINI_MAINTENANCE_SOCKET"]
+                .iter()
+                .any(|key| env_map.get(key).is_some_and(|v| !v.trim().is_empty())),
             routing: Arc::clone(&routing),
         });
         *slot_plane.panel_port.schedule.write() = Some(Arc::clone(&monitors.schedule));

@@ -1,6 +1,6 @@
 import type { Vm, VmQuotaOverride, VmQuotaView } from '@/types/panel-vm'
 import type { VmPatch } from '@/lib/api'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import { DAILY_SESSION_LIMIT_MAX } from '@/features/settings/quota-values'
 import capacityDefaults from '../../../../config/capacity-defaults.json'
 
@@ -135,6 +135,25 @@ export function quotaFieldsOf(vm: Vm) {
     : QUOTA_FIELDS.filter(({ key }) => key !== 'daily_image_limit')
 }
 
+/** 旧接口只能从非默认值推断。新接口能区分手动指定的 10。 */
+export function slotWeight(vm: Vm): Knob<number> {
+  const value = Number(vm.weight)
+  if (
+    !Number.isInteger(value) ||
+    value < SLOT_WEIGHT_MIN ||
+    value > SLOT_WEIGHT_MAX
+  ) {
+    return { own: false, value: DEFAULT_SLOT_WEIGHT }
+  }
+  return {
+    own:
+      typeof vm.weight_override === 'boolean'
+        ? vm.weight_override
+        : value !== DEFAULT_SLOT_WEIGHT,
+    value,
+  }
+}
+
 export function draftOf(vm: Vm): Draft {
   const inherited = vm.scheduling_inherited
   const override = vm.quota_override || {}
@@ -188,35 +207,33 @@ export function draftOf(vm: Vm): Draft {
       value: Number(
         vm.max_concurrency ??
           inherited?.max_concurrency ??
-          (isCodexVm(vm)
-            ? capacityDefaults.openai_plus
-            : capacityDefaults.anthropic_pro
+          (isDockerGeminiVm(vm)
+            ? capacityDefaults.gemini_starter
+            : isCodexVm(vm)
+              ? capacityDefaults.openai_plus
+              : capacityDefaults.anthropic_pro
           ).max_concurrency
       ),
     },
     rpm: {
-      own: vm.rpm_override === true,
+      own: !isDockerGeminiVm(vm) && vm.rpm_override === true,
       value: Number(vm.max_rpm ?? inherited?.max_rpm ?? 0),
     },
     sessions: {
       own: vm.max_sessions_override === true,
-      value: Number(vm.max_sessions ?? inherited?.max_sessions ?? 0),
+      value: Number(
+        vm.max_sessions ??
+          inherited?.max_sessions ??
+          (isDockerGeminiVm(vm)
+            ? capacityDefaults.gemini_starter.max_sessions
+            : 0)
+      ),
     },
     level:
       vm.schedule_level_mode === 'manual' && Number(vm.schedule_level) >= 1
         ? Number(vm.schedule_level)
         : 'auto',
-    weight: (() => {
-      const raw = Number(vm.weight)
-      const valid =
-        Number.isInteger(raw) &&
-        raw >= SLOT_WEIGHT_MIN &&
-        raw <= SLOT_WEIGHT_MAX
-      return {
-        own: valid && raw !== DEFAULT_SLOT_WEIGHT,
-        value: valid ? raw : DEFAULT_SLOT_WEIGHT,
-      }
-    })(),
+    weight: slotWeight(vm),
     quota,
     hours: {
       own: !!vm.active_hours,
@@ -274,14 +291,20 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
       body[key] = null
     }
   }
-  if (!isCodexVm(vm)) {
+  const codex = isCodexVm(vm)
+  const dockerGemini = isDockerGeminiVm(vm)
+  if (!codex && !dockerGemini) {
     knob('session_slots', draft.seats, before.seats)
   }
-  knob('max_primary_sessions', draft.primary, before.primary)
-  knob('max_subagents_per_session', draft.subagents, before.subagents)
+  if (!dockerGemini) {
+    knob('max_primary_sessions', draft.primary, before.primary)
+    knob('max_subagents_per_session', draft.subagents, before.subagents)
+  }
   knob('max_concurrency', draft.conc, before.conc)
-  knob('max_rpm', draft.rpm, before.rpm)
-  if (isCodexVm(vm)) knob('max_sessions', draft.sessions, before.sessions)
+  if (!dockerGemini) knob('max_rpm', draft.rpm, before.rpm)
+  if (codex || dockerGemini) {
+    knob('max_sessions', draft.sessions, before.sessions)
+  }
   if (draft.level !== before.level) {
     body.schedule_level = draft.level === 'auto' ? null : draft.level
   }
@@ -311,7 +334,7 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
         }
       : null
   }
-  if (!isCodexVm(vm) || vm.openai_quota_inherited) {
+  if (!dockerGemini && (!codex || vm.openai_quota_inherited)) {
     const next: VmQuotaOverride = {}
     for (const { key, kind } of quotaFieldsOf(vm)) {
       const k = draft.quota[key]
@@ -336,24 +359,25 @@ export function patchOf(vm: Vm, draft: Draft): VmPatch {
 }
 
 export function overrideCount(vm: Vm): number {
-  const quota = Object.values(vm.quota_override || {}).filter(
-    (v) => v != null
-  ).length
+  const dockerGemini = isDockerGeminiVm(vm)
+  const quota = dockerGemini
+    ? 0
+    : Object.values(vm.quota_override || {}).filter((v) => v != null).length
   return (
     quota +
-    Number(vm.session_slots_override === true) +
-    Number(vm.max_primary_sessions_override === true) +
-    Number(vm.max_subagents_per_session_override === true) +
+    (dockerGemini
+      ? 0
+      : Number(vm.session_slots_override === true) +
+        Number(vm.max_primary_sessions_override === true) +
+        Number(vm.max_subagents_per_session_override === true)) +
     Number(vm.concurrency_override === true) +
-    Number(vm.rpm_override === true) +
-    Number(vm.max_sessions_override === true) +
     Number(
-      typeof vm.weight === 'number' &&
-        Number.isInteger(vm.weight) &&
-        vm.weight >= SLOT_WEIGHT_MIN &&
-        vm.weight <= SLOT_WEIGHT_MAX &&
-        vm.weight !== DEFAULT_SLOT_WEIGHT
+      dockerGemini
+        ? vm.schedule_level_mode === 'manual'
+        : vm.rpm_override === true
     ) +
+    Number(vm.max_sessions_override === true) +
+    Number(slotWeight(vm).own) +
     Number(!!vm.active_hours)
   )
 }

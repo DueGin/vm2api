@@ -10,10 +10,10 @@ use vm2_core::jscompat_local::string::js_trim;
 use vm2_sched_helpers::slot::{json_bridge::from_serde, kind};
 
 /// Bounds the kernel itself applies to `accounts[].max_concurrency`.
-const KERNEL_MAX_CONCURRENCY: f64 = 8.0;
+const KERNEL_MAX_CONCURRENCY: f64 = 64.0;
 const DEFAULT_CONCURRENCY: f64 = 2.0;
 const DEFAULT_SESSIONS: f64 = 2.0;
-/// The scheduler's ceiling for a Gemini node, used for "no session limit" (`0`).
+/// Largest finite window. The scheduler itself uses zero for unlimited sessions.
 const MAX_SESSIONS: f64 = 256.0;
 
 /// `isGeminiVm(vm)`.
@@ -67,6 +67,8 @@ pub struct DockerFacts<'a> {
     pub socket_exists: bool,
     /// The kernel's last `/internal/health` answer, unless it is out of date.
     pub health: Option<&'a Value>,
+    /// Current `routing.json` document so inherited capacity resolves before `build_gemini_node`.
+    pub routing: Option<&'a Value>,
     pub memory_pressure: bool,
     pub now_ms: f64,
 }
@@ -112,7 +114,7 @@ fn nonempty(v: Js<'_>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn limit(v: Js<'_>, default: f64, zero: f64, max: f64) -> Value {
+fn limit(v: Js<'_>, default: f64, min: f64, max: f64) -> Value {
     let x = if is_nullish(v) {
         f64::NAN
     } else {
@@ -120,12 +122,10 @@ fn limit(v: Js<'_>, default: f64, zero: f64, max: f64) -> Value {
     };
     let x = if !x.is_finite() || x < 0.0 {
         default
-    } else if x == 0.0 {
-        zero
     } else {
         x
     };
-    crate::js::n(x.round().clamp(1.0, max))
+    crate::js::n(x.round().clamp(min, max))
 }
 
 /// The `gemini_envs` entry of one Docker Gemini slot; `None` for any other record.
@@ -212,6 +212,10 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         "data_at": nonempty(prop(agy, "data_at")),
         "checked_at": nonempty(prop(agy, "last_checked_at")),
     });
+    let limits = vm2_core::routing::capacity::Capacity::resolve_gemini(
+        facts.routing.unwrap_or(&Value::Null),
+        vm,
+    );
     let mut env = json!({
         "id": id,
         "name": nonempty(prop(v, "name")),
@@ -233,21 +237,20 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         "unschedulable_reason": reason,
         "models": models,
         "models_discovered": discovered,
-        // The kernel enforces the slot's own numbers, so the scheduler must use the same ones.
         "max_concurrency": limit(
-            path(v, &["policy", "maxConcurrency"]),
+            Some(limits.max_concurrency()),
             DEFAULT_CONCURRENCY,
-            DEFAULT_CONCURRENCY,
+            1.0,
             KERNEL_MAX_CONCURRENCY,
         ),
-        "concurrency_override": true,
+        "concurrency_override": limits.concurrency.is_some(),
         "max_sessions": limit(
-            path(v, &["policy", "maxSessions"]),
+            Some(limits.max_sessions()),
             DEFAULT_SESSIONS,
-            MAX_SESSIONS,
+            0.0,
             MAX_SESSIONS,
         ),
-        "max_sessions_override": true,
+        "max_sessions_override": limits.sessions.is_some(),
         "schedule_level": level.cloned().unwrap_or(Value::Null),
         "schedule_level_mode": if level.is_some_and(|l| !l.is_null()) { "manual" } else { "auto" },
         "email": email,
@@ -259,7 +262,12 @@ pub fn docker_gemini_env(vm: &Value, facts: DockerFacts<'_>) -> Option<Value> {
         "account": account,
     });
     if let Some(weight) = path(v, &["policy", "weight"]).filter(|w| !w.is_null()) {
-        env["weight"] = weight.clone();
+        // Legacy policy.weight=1 is the unpinned default, as in the panel.
+        env["weight"] = if weight == 1 && vm["policy"]["weightPinned"] != true {
+            json!(10)
+        } else {
+            weight.clone()
+        };
     }
     // An opaque string everywhere a generation is read.
     if let Some(generation) = prop(agy, "credential_generation").filter(|g| !g.is_null()) {
@@ -298,7 +306,7 @@ mod tests {
             "dataplane": "open_agy", "status": "running", "schedulable": true,
             "slot_code": "g-01", "slot_seq": 1, "owner_user_id": "u-1",
             "runtime": {"type": "docker"}, "proxy": {"id": "px-1"},
-            "policy": {"maxConcurrency": 3, "concurrencyOverride": false, "maxSessions": 0, "weight": 20},
+            "policy": {"maxConcurrency": 3, "concurrencyOverride": true, "maxSessions": 0, "weight": 20},
             "open_agy": {
                 "auth_state": "authorized", "email": "a@example.org", "models": [],
                 "models_discovered": false, "credential_generation": 4
@@ -310,9 +318,37 @@ mod tests {
         proxy_ready: true,
         socket_exists: true,
         health: None,
+        routing: None,
         memory_pressure: false,
         now_ms: 0.0,
     };
+
+    #[test]
+    fn docker_policy_wins_over_same_id_host_prefs_including_unlimited_sessions() {
+        let mut vm = slot();
+        let mut input = TopologyInput::default();
+        input.gemini_prefs.insert(
+            "vm-7".into(),
+            json!({"schedule_level":4,"weight":42,"max_sessions":5}),
+        );
+        for level in [1, 10] {
+            vm["policy"]["priority"] = json!(level);
+            vm["policy"]["weight"] = json!(1);
+            vm["policy"]["weightPinned"] = json!(true);
+            vm["policy"]["active_hours"] = json!({"start":"11:00","end":"12:00","timezone":"UTC"});
+            let env = docker_gemini_env(&vm, UP).unwrap();
+            assert_eq!(env["active_hours_ok"], false);
+            input.gemini_envs = vec![env];
+            let out = build_config_snapshot(&input);
+            let node = &out.snapshot["nodes"][0];
+            assert_eq!(node["capacity"]["max_sessions"], 0);
+            assert_eq!(node["weight_tier"], level);
+            assert_eq!(node["sub_weight"], 1);
+            out.config_snapshot().unwrap();
+        }
+        vm["policy"]["weightPinned"] = json!(false);
+        assert_eq!(docker_gemini_env(&vm, UP).unwrap()["weight"], 10);
+    }
 
     #[test]
     fn docker_slot_becomes_a_gemini_env_node_and_never_a_claude_node() {
@@ -321,7 +357,7 @@ mod tests {
         assert_eq!(env["unschedulable_reason"], Value::Null);
         assert_eq!(env["runtime_ready"], true);
         assert_eq!(env["credential_generation"], "4");
-        assert_eq!(env["max_sessions"], 256);
+        assert_eq!(env["max_sessions"], 0);
         assert_eq!(env["crag_license"]["valid"], true);
         let input = TopologyInput {
             // A slot that slips into the Claude/Codex list must not turn into a second node.
@@ -518,7 +554,10 @@ mod tests {
         let env = docker_gemini_env(&vm, UP).unwrap();
         let account = &env["account"];
         assert_eq!(account["plan_id"], "g1-ultra-tier");
-        assert_eq!(account["credits"], json!([{"type": "PRO", "amount": "2500"}]));
+        assert_eq!(
+            account["credits"],
+            json!([{"type": "PRO", "amount": "2500"}])
+        );
         assert_eq!(
             account["model_catalog"][1],
             json!({"id": "gemini-3.1-flash-image", "provider": "google", "quota_group": "gemini"})
@@ -532,7 +571,13 @@ mod tests {
         assert_eq!(account["data_at"], "2026-12-29T00:00:00Z");
         assert_eq!(account["checked_at"], "2026-12-29T00:00:00Z");
         assert!(!env.to_string().contains("secret-"));
-        assert!(env["models"].as_array().unwrap().iter().any(|m| m == "gemini-3.1-flash-image"));
+        assert!(
+            env["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m == "gemini-3.1-flash-image")
+        );
 
         // Scheduler telemetry sees the shared 5h/7d utilization and per-group quotas.
         let input = TopologyInput {
@@ -564,5 +609,72 @@ mod tests {
         assert!((u7 - 10.0).abs() < 1e-6, "{u7}");
         assert!(update["model_group_quotas"].is_object());
         assert!(!update["model_group_quotas"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn docker_slot_inherits_routing_plan_capacity_and_honors_overrides_up_to_64() {
+        let mut table = vm2_core::routing::capacity::STANDARD.clone();
+        table["gemini_pro"]["max_concurrency"] = json!(12);
+        table["gemini_pro"]["max_sessions"] = json!(15);
+        table["gemini_pro"]["sticky_overflow"] = json!(4);
+        let routing = json!({"capacity_defaults": table});
+
+        // Inherited Pro slot ignores stale policy numbers and follows routing.capacity_defaults.
+        let mut inherited = slot();
+        inherited["id"] = json!("vm-pro");
+        inherited["policy"] = json!({
+            "maxConcurrency": 2,
+            "concurrencyOverride": false,
+            "maxSessions": 2,
+            "sessionsOverride": false,
+            "weight": 10
+        });
+        inherited["open_agy"]["plan"] = json!("Google AI Pro");
+        inherited["open_agy"]["plan_id"] = json!("g1-pro-tier");
+
+        // Overridden slot keeps custom concurrency (> 8, up to 64) and unlimited max_sessions=0.
+        let mut overridden = slot();
+        overridden["id"] = json!("vm-custom");
+        overridden["policy"] = json!({
+            "maxConcurrency": 25,
+            "concurrencyOverride": true,
+            "maxSessions": 0,
+            "sessionsOverride": true,
+            "weight": 10
+        });
+        overridden["open_agy"]["plan"] = json!("Google AI Pro");
+        overridden["open_agy"]["plan_id"] = json!("g1-pro-tier");
+
+        let facts = DockerFacts {
+            routing: Some(&routing),
+            ..UP
+        };
+        let env_pro = docker_gemini_env(&inherited, facts).unwrap();
+        let env_custom = docker_gemini_env(&overridden, facts).unwrap();
+        assert_eq!(env_pro["concurrency_override"], false);
+        assert_eq!(env_pro["max_sessions_override"], false);
+        assert_eq!(env_pro["max_concurrency"], 12);
+        assert_eq!(env_pro["max_sessions"], 15);
+        assert_eq!(env_custom["concurrency_override"], true);
+        assert_eq!(env_custom["max_sessions_override"], true);
+        assert_eq!(env_custom["max_concurrency"], 25);
+        assert_eq!(env_custom["max_sessions"], 0);
+
+        let input = TopologyInput {
+            routing: routing.clone(),
+            gemini_envs: vec![env_pro, env_custom],
+            ..Default::default()
+        };
+        let out = build_config_snapshot(&input);
+        let nodes = out.snapshot["nodes"].as_array().unwrap();
+        let by_key = |k: &str| nodes.iter().find(|n| n["node_key"] == k).unwrap();
+        let pro = by_key("gemini_env:vm-pro");
+        assert_eq!(pro["capacity"]["max_concurrency"], 12);
+        assert_eq!(pro["capacity"]["max_sessions"], 15);
+        assert_eq!(pro["capacity"]["sticky_overflow"], 4);
+        let custom = by_key("gemini_env:vm-custom");
+        assert_eq!(custom["capacity"]["max_concurrency"], 25);
+        assert_eq!(custom["capacity"]["max_sessions"], 0);
+        assert_eq!(custom["capacity"]["sticky_overflow"], 4);
     }
 }

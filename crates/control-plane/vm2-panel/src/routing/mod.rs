@@ -137,6 +137,8 @@ pub struct RoutingRuntime {
     pub hooks: Arc<dyn RoutingHooks>,
     /// `persistQueue`: saves run one at a time.
     queue: tokio::sync::Mutex<()>,
+    /// Serialize capacity actions independently while Open AGY waits for slot turns.
+    capacity_queue: tokio::sync::Mutex<()>,
     /// `requestLog.setConfig` / muted classes (P4's live log state).
     pub usage: Option<Arc<crate::usage::UsageDeps>>,
     /// Notify monitor (`getNotify()?.setConfig`).
@@ -179,6 +181,7 @@ impl RoutingRuntime {
             doc: parking_lot::RwLock::new(Self::panel_document(doc)),
             hooks,
             queue: tokio::sync::Mutex::new(()),
+            capacity_queue: tokio::sync::Mutex::new(()),
             usage: None,
             notify: None,
             max_body_bytes: 32.0 * 1024.0 * 1024.0,
@@ -400,8 +403,12 @@ impl RoutingRuntime {
     }
 
     /// The save response previews the affected slots. Apply rechecks the table under `queue`.
-    async fn capacity_action(&self, cur: &Value, body: &Value) -> Result<Value, Rejected> {
+    async fn capacity_action(&self, body: &Value) -> Result<Value, Rejected> {
         use vm2_core::routing::capacity::{STANDARD, table, validate};
+        let _capacity = self.capacity_queue.lock().await;
+        let turn = self.queue.lock().await;
+        let current = self.current();
+        let cur = current.as_ref();
         let reject = |status, code: &str, message: &str| Rejected {
             status,
             body: json!({"ok":false,"error":{"code":code,"message":message}}),
@@ -449,10 +456,15 @@ impl RoutingRuntime {
         let doc = self.current();
         self.hooks
             .scheduler_reload(&doc, &pool_scheduler_config(&doc));
+        // Only capacity_action can change the capacity table. Keep the ordering
+        // of other vendors' kernel writes with their regular settings hooks.
+        if vendor == "google" && apply {
+            drop(turn);
+        }
         let stats = self.hooks.capacity_slots(&doc, vendor, apply).await;
         self.hooks.scheduler_telemetry();
         let mut data = json!({"capacity_defaults":next,"capacity_stats":stats});
-        self.receipt(&mut data, &doc, true).await;
+        self.receipt(&mut data, &self.current(), true).await;
         Ok(data)
     }
 
@@ -469,11 +481,11 @@ impl RoutingRuntime {
                 );
             }
         }
+        if body.get("capacity_action").is_some() {
+            return self.capacity_action(&body).await;
+        }
         let _turn = self.queue.lock().await;
         let cur = self.current();
-        if body.get("capacity_action").is_some() {
-            return self.capacity_action(&cur, &body).await;
-        }
         let reject400 = |b: Bad| Rejected {
             status: 400,
             body: json!({ "ok": false, "error": { "type": "invalid_request_error", "code": b.code, "message": b.message } }),
@@ -1445,6 +1457,34 @@ mod vendor_tests;
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn google_apply_releases_settings_queue_while_serializing_capacity_actions() {
+        #[derive(Default)]
+        struct Waiting {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl RoutingHooks for Waiting {
+            async fn capacity_slots(&self, _: &Value, _: &str, _: bool) -> Value {
+                self.entered.notify_one();
+                self.release.notified().await;
+                json!({"kernel_sync":1})
+            }
+        }
+        let hooks = Arc::new(Waiting::default());
+        let rt = RoutingRuntime::new(PathBuf::new(), json!({}), hooks.clone());
+        let apply = rt.put(json!({"capacity_action":"apply","capacity_vendor":"google"}));
+        let inspect = async {
+            hooks.entered.notified().await;
+            assert!(rt.queue.try_lock().is_ok());
+            assert!(rt.capacity_queue.try_lock().is_err());
+            hooks.release.notify_one();
+        };
+        let (receipt, ()) = tokio::join!(apply, inspect);
+        assert_eq!(receipt.unwrap()["capacity_stats"]["kernel_sync"], 1);
+    }
 
     #[tokio::test]
     async fn capacity_defaults_survive_reload_and_reject_stale_apply() {

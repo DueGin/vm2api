@@ -29,6 +29,8 @@ import { VmPersonaEditor } from '@/features/vm/persona-editor'
 import { codexWindowMode } from '@/features/vm/vm-rack-model'
 import { GeminiQuotaOverviewPanel } from './gemini-account-quota'
 import { RuntimeChip } from './runtime-chip'
+import { VmMemoryBlock } from './vm-memory-block'
+import { VmSchedulingBlock } from './vm-scheduling'
 
 type VmOverviewTabProps = {
   vm: Vm
@@ -127,31 +129,40 @@ export function VmOverviewTab(props: VmOverviewTabProps) {
     const info = vm.open_agy
     return (
       <TabsContent value='overview' className='space-y-3 pt-3'>
-        <Card>
-          <CardHeader className='flex flex-row items-center gap-2'>
-            <PlatformChip kind='gemini' />
-            <RuntimeChip vm={vm} />
-            <CardTitle className='text-sm'>
-              {vmRunning(vm) ? '运行中' : '已停止'}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className='divide-y pt-0'>
-            <Field label='Open AGY 内核'>
-              {info?.runtime_ready ? '已就绪' : '未就绪'}
-            </Field>
-            <Field label='账号'>
-              {credentialStatus(vm).text} · {slotRawEmail(vm) || '未绑定邮箱'}
-            </Field>
-            <Field label='已发现模型'>
-              {info?.models_discovered ? info.models.length : '尚未拉取'}
-            </Field>
-            <Field label='出口代理'>
-              {board.proxy.host || board.proxy.id
-                ? proxyNamedLabel(board.proxy)
-                : vm.proxy_id || '未绑定'}
-            </Field>
-          </CardContent>
-        </Card>
+        <div className='grid items-start gap-3 xl:grid-cols-2'>
+          <div className='min-w-0 space-y-3'>
+            <Card>
+              <CardHeader className='flex flex-row items-center gap-2'>
+                <PlatformChip kind='gemini' />
+                <RuntimeChip vm={vm} />
+                <CardTitle className='text-sm'>
+                  {vmRunning(vm) ? '运行中' : '已停止'}
+                </CardTitle>
+              </CardHeader>
+              <CardContent className='divide-y pt-0'>
+                <Field label='Open AGY 内核'>
+                  {info?.runtime_ready ? '已就绪' : '未就绪'}
+                </Field>
+                <Field label='账号'>
+                  {credentialStatus(vm).text} ·{' '}
+                  {slotRawEmail(vm) || '未绑定邮箱'}
+                </Field>
+                <Field label='已发现模型'>
+                  {info?.models_discovered ? info.models.length : '尚未拉取'}
+                </Field>
+                <Field label='出口代理'>
+                  {board.proxy.host || board.proxy.id
+                    ? proxyNamedLabel(board.proxy)
+                    : vm.proxy_id || '未绑定'}
+                </Field>
+              </CardContent>
+            </Card>
+            <VmMemoryBlock vm={vm} />
+          </div>
+          <div className='min-w-0'>
+            <VmSchedulingBlock vm={vm} conc={board.conc} rpm={board.rpm} />
+          </div>
+        </div>
         {vm.has_token ? (
           <Card>
             <CardHeader className='pb-2'>

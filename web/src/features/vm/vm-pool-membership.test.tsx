@@ -93,6 +93,30 @@ describe('分组池归属', () => {
       }
     }
   })
+  it('Docker Gemini 加入 Google 池时使用 gemini_env 节点', async () => {
+    const slot = {
+      id: 'vm-7',
+      platform: 'google',
+      runtime_type: 'docker',
+    } as const
+    const p = pool('google', { provider_scope: 'google' })
+    const rows = membershipRows(
+      slot,
+      [pool('claude', { provider_scope: 'anthropic' }), p],
+      new Map([['google', true]])
+    )
+    expect(rows.map((row) => row.pool.id)).toEqual(['google'])
+    request
+      .mockResolvedValueOnce({ pool: p })
+      .mockResolvedValueOnce({
+        pool: { ...p, members: [member('gemini_env', slot.id)] },
+      })
+    await saveMemberships(slot, rows, warn)
+    expect(
+      JSON.parse(String(request.mock.calls[1][1]?.body)).members[0]
+    ).toMatchObject({ node_type: 'gemini_env', node_id: slot.id })
+  })
+
   it('冷启动和后台刷新不把未操作的成员算作移出，按节点类型和池范围过滤', () => {
     const edits = new Map<string, boolean>()
     expect(membershipRows(vm, [], edits)).toEqual([])

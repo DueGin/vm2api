@@ -55,6 +55,7 @@ pub struct HostPlane {
     pub node_runtime: OnceLock<Arc<vm2_cluster::node_runtime::NodeSlotRuntime>>,
     pub fetch: Arc<dyn vm2_crag::fetch::Fetch>,
     pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub health: Arc<WorkerHealthCache>,
     pub project_root: PathBuf,
     pub env: vm2_slot::env::SlotEnv,
     /// The supervisor's hooks (the node `run/` push is attached in [`attach`]).
@@ -768,6 +769,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         node_runtime: OnceLock::new(),
         fetch,
         routing,
+        health: i.health,
         project_root: root,
         env: senv,
     }

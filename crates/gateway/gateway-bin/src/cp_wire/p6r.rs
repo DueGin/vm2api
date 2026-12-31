@@ -2837,6 +2837,8 @@ impl P6Runtime {
             }),
             project_root: self.host.project_root.clone(),
             env: self.host.env.clone(),
+            routing: self.host.routing.clone(),
+            health: Some(self.host.health.clone()),
             on_resync: self.on_resync.clone(),
             now_ms: Arc::new(now_ms),
         }

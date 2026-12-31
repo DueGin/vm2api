@@ -34,6 +34,7 @@ export function applySummary(
   ].filter(Boolean)
   const done = [
     `已同步 ${stats.updated} 个 ${SCOPE_LABELS[vendor]} 账号`,
+    !!stats.kernel_sync && `已同步 ${stats.kernel_sync} 个 Open AGY 内核`,
     stats.skipped > 0 && `${stats.skipped} 个单独改过的保留自己的上限`,
     ...problems,
   ].filter(Boolean)
@@ -53,9 +54,14 @@ export function CapacityApply({
   onClose: () => void
 }) {
   const qc = useQueryClient()
-  const count = preview?.receipt.capacity_stats?.updated
-  // 没有跟随默认值的账号，就没有什么要问的。
-  const nothing = count === 0
+  const stats = preview?.receipt.capacity_stats
+  const count = stats?.updated
+  const kernels = stats?.kernel_sync ?? 0
+  const nothing =
+    count === 0 &&
+    kernels === 0 &&
+    !stats?.failed &&
+    stats?.gemini_synced !== false
   useEffect(() => {
     if (nothing) onClose()
   }, [nothing, onClose])
@@ -93,11 +99,13 @@ export function CapacityApply({
       onOpenChange={(open) => !open && onClose()}
       className='set-ed'
       title={
-        count === undefined
-          ? `同步到现有 ${label} 账号？`
-          : `同步到现有 ${count} 个 ${label} 账号？`
+        count === 0 && kernels > 0
+          ? `同步 ${kernels} 个 Open AGY 内核？`
+          : count === undefined || count === 0
+            ? `同步到现有 ${label} 账号？`
+            : `同步到现有 ${count} 个 ${label} 账号？`
       }
-      desc={`跟随默认值的账号已改用新上限，${SYNC_NOTE[vendor]}。单独改过的账号保留自己的上限。`}
+      desc={`跟随默认值的账号已改用新上限，${SYNC_NOTE[vendor]}。单独改过的账号保留自己的上限。${kernels > 0 ? `${kernels} 个 Open AGY 内核需要同步并发和老会话额外额度。` : ''}`}
       cancelBtnText='先不同步'
       confirmText={apply.error ? '重试' : '立即同步'}
       isLoading={apply.isPending}

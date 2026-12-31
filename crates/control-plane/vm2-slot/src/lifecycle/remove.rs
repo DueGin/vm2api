@@ -518,6 +518,28 @@ pub fn build_recreated_vm_record(
     next.set("proxy", truthy(prev.get("proxy")).unwrap_or(JsValue::Null));
     let mut pol = JsObject::new();
     pol.set("maxConcurrency", max_conc);
+    if is_gemini {
+        let raw = crate::json_bridge::to_serde(&prev_val);
+        let limits =
+            vm2_core::routing::capacity::Capacity::resolve_gemini(&serde_json::Value::Null, &raw);
+        for (field, marker, pinned) in [
+            ("maxConcurrency", "concurrencyOverride", limits.concurrency),
+            ("maxSessions", "sessionsOverride", limits.sessions),
+        ] {
+            let custom = match policy.get(marker) {
+                Some(JsValue::Bool(value)) => *value,
+                _ => pinned.is_some(),
+            };
+            pol.set(marker, custom);
+            pol.set(
+                field,
+                pinned
+                    .map(crate::json_bridge::from_serde)
+                    .or_else(|| policy.get(field).cloned())
+                    .unwrap_or_else(|| JsValue::from(2.0)),
+            );
+        }
+    }
     pol.set("maxRpm", max_rpm);
     if policy.get("rpmOverride") == Some(&JsValue::Bool(true)) {
         pol.set("rpmOverride", true);
@@ -729,11 +751,6 @@ pub fn build_recreated_vm_record(
         }
     }
     if is_gemini {
-        if let Some(sessions) = policy.get("maxSessions").cloned()
-            && let Some(JsValue::Object(pol)) = next.get_mut("policy")
-        {
-            pol.set("maxSessions", sessions);
-        }
         if keep {
             let kept = [
                 "open_agy",
@@ -1720,6 +1737,62 @@ mod tests {
         vm.set("runtime", rt);
         vm.set("fingerprint", fp);
         vm
+    }
+
+    #[test]
+    fn gemini_keep_and_recreate_preserve_plan_inheritance_and_custom_limits() {
+        use crate::json_bridge::{object_from_serde, to_serde};
+        use serde_json::{Value, json};
+        use vm2_core::routing::capacity::Capacity;
+
+        let ids = ToggleIdentity {
+            fail_pack: AtomicBool::new(false),
+        };
+        for keep in [true, false] {
+            for (policy, custom, concurrency, sessions) in [
+                (
+                    json!({"maxConcurrency":2,"maxSessions":2,"concurrencyOverride":false,"sessionsOverride":false}),
+                    false,
+                    10,
+                    10,
+                ),
+                (json!({"maxConcurrency":2,"maxSessions":2}), false, 10, 10),
+                (json!({}), false, 10, 10),
+                (
+                    json!({"maxConcurrency":2,"maxSessions":2,"concurrencyOverride":true,"sessionsOverride":true}),
+                    true,
+                    2,
+                    2,
+                ),
+                (
+                    json!({"maxConcurrency":7,"maxSessions":0,"concurrencyOverride":true,"sessionsOverride":true}),
+                    true,
+                    7,
+                    0,
+                ),
+                (json!({"maxConcurrency":6,"maxSessions":12}), true, 6, 12),
+            ] {
+                let prev = object_from_serde(&json!({
+                    "id":"vm-7", "platform":"google", "runtime":{"type":"docker"}, "policy":policy,
+                    "open_agy":{"auth_state":"authorized","plan_id":"g1-ultra-lite-tier"}
+                }))
+                .unwrap();
+                let record = super::build_recreated_vm_record(&prev, keep, None, 0, &ids);
+                let mut vm = to_serde(&JsValue::Object(record));
+                assert_eq!(vm["policy"]["concurrencyOverride"], custom);
+                assert_eq!(vm["policy"]["sessionsOverride"], custom);
+                if !keep {
+                    // Recreate clears the identity until the next sign-in.
+                    let c = Capacity::resolve_gemini(&Value::Null, &vm);
+                    assert_eq!(c.max_concurrency(), if custom { concurrency } else { 2 });
+                    assert_eq!(c.max_sessions(), if custom { sessions } else { 2 });
+                    vm["open_agy"] = json!({"plan_id":"g1-ultra-lite-tier"});
+                }
+                let c = Capacity::resolve_gemini(&Value::Null, &vm);
+                assert_eq!(c.max_concurrency(), concurrency);
+                assert_eq!(c.max_sessions(), sessions);
+            }
+        }
     }
 
     #[tokio::test]

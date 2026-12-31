@@ -11,10 +11,11 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 const vm = { id: 'vm-01', today_cost: 1.25, today_requests: 3 } as Vm
 
-function renderDrawer(slot: Vm) {
+function renderDrawer(slot: Vm, admin = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  if (admin) client.setQueryData(['panel', 'me'], { role: 'admin' })
   client.setQueryData(['panel', 'vm', 'vm-01', 'health', '24h'], {
     range: '24h',
     slot_min: 30,
@@ -30,6 +31,24 @@ function renderDrawer(slot: Vm) {
 }
 
 describe('抽屉里的成本口径', () => {
+  it('offers scheduling in the Open AGY drawer without the Claude reset card', () => {
+    const html = renderDrawer(
+      {
+        ...vm,
+        platform: 'google',
+        family: 'gemini',
+        dataplane: 'open_agy',
+        runtime_type: 'docker',
+      },
+      true
+    )
+    expect(html).toContain('调度配置')
+    expect(html).toContain('活跃对话窗口上限')
+    expect(html).not.toContain('限额重置卡')
+    expect(html).not.toContain('Anthropic 连通')
+    expect(html).not.toContain('每分钟请求数')
+  })
+
   it('names Shanghai-calendar spend as Beijing time', () => {
     const html = renderDrawer(vm)
     expect(html).toContain('今日 · 北京时间')

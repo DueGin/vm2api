@@ -5052,3 +5052,6 @@ while running:
 
 #[cfg(test)]
 mod cli_contract_tests;
+
+#[cfg(test)]
+pub(crate) use cli_contract_tests::test_slot_lifecycle;

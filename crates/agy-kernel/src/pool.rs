@@ -766,7 +766,7 @@ impl AccountPool {
     }
 
     pub async fn park_continuation(&self, cont: ParkedContinuation, max_live: usize) {
-        let max_parked = (self.max_concurrency() * 2).clamp(2, 16);
+        let max_parked = (self.max_concurrency() * 2).clamp(2, 128);
         let mut evicted_parked = Vec::new();
         let parked_len = {
             let mut map = self.parked.lock().await;
@@ -861,9 +861,7 @@ impl AccountPool {
             let mut map = self.warm_sessions.lock().await;
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, s)| {
-                    s.generation != generation || idle_expired(s.last_used, ttl_secs)
-                })
+                .filter(|(_, s)| s.generation != generation || idle_expired(s.last_used, ttl_secs))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
@@ -921,6 +919,35 @@ impl AccountPool {
 
     pub async fn parked_count(&self) -> usize {
         self.parked.lock().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn parked_tools_survive_two_full_waves_after_scaling() {
+        for limit in [1, 25, 64] {
+            let pool = AccountPool::new(AccountConfig::default());
+            pool.scale(limit);
+            let now = Instant::now();
+            for i in 0..=limit * 2 {
+                let cont = ParkedContinuation {
+                    account_id: pool.account_id(),
+                    scoped_conversation_id: i.to_string(),
+                    model: String::new(),
+                    expires_at: now + Duration::from_secs(60 + i as u64),
+                    parts: None,
+                    abandon_task: None,
+                };
+                pool.park_continuation(cont, 4).await;
+                assert_eq!(pool.parked_count().await, (i + 1).min(limit * 2));
+            }
+            let parked = pool.parked.lock().await;
+            assert!(!parked.contains_key("0"));
+            assert!(parked.contains_key("1"));
+        }
     }
 }
 

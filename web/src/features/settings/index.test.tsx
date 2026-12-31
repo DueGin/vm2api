@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
+import { CapacityApply, applySummary } from './capacity-apply'
 import { SettingsPage } from './index'
 import {
   backupConfigQueryOptions,
@@ -385,6 +386,34 @@ describe('SettingsPage', () => {
     expect(dialog()).toMatchObject({ title: '关闭 Google 清洗？' })
     dialog()?.handleConfirm()
     expect(render()).toContain('Google · 改了 1 项')
+  })
+
+  it('仍提示双自定义 Open AGY 内核同步并允许重试', () => {
+    const stats = {
+      updated: 0,
+      skipped: 1,
+      kernel_sync: 1,
+      failed: 0,
+      gemini_synced: true,
+    }
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <CapacityApply
+          vendor='google'
+          docs={{ routing: SERVER }}
+          preview={{ submitted: {}, receipt: { capacity_stats: stats } }}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+    expect(dialog()?.title).toBe('同步 1 个 Open AGY 内核？')
+    expect(dialog()?.desc).toContain('老会话额外额度')
+    expect(applySummary('google', stats).text).toContain(
+      '已同步 1 个 Open AGY 内核'
+    )
+    expect(
+      applySummary('google', { ...stats, kernel_sync: 0, failed: 1 }).ok
+    ).toBe(false)
   })
 
   it('fills in a capacity preset, saves it alone and then offers to apply it', async () => {

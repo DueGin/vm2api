@@ -104,6 +104,32 @@ impl WorkerHealthCache {
         self.health.lock().remove(id);
     }
 
+    /// Reflect an in-place Open AGY `/scale` update in the cached health entry so the next
+    /// topology/telemetry tick sees the new `runtime_max_concurrency` immediately without
+    /// waiting for the next background health probe.
+    pub fn update_open_agy_max_concurrency(&self, id: &str, max_concurrency: u64) {
+        let mut g = self.health.lock();
+        let Some(entry) = g.get_mut(id) else {
+            return;
+        };
+        if let Some(pool) = entry.value.get_mut("pool").and_then(Value::as_object_mut) {
+            pool.insert("max_concurrency".into(), Value::from(max_concurrency));
+        }
+        if let Some(accounts) = entry
+            .value
+            .get_mut("accounts")
+            .and_then(Value::as_array_mut)
+        {
+            for acc in accounts {
+                if acc.get("account_id").and_then(Value::as_str) == Some(id)
+                    && let Some(obj) = acc.as_object_mut()
+                {
+                    obj.insert("max_concurrency".into(), Value::from(max_concurrency));
+                }
+            }
+        }
+    }
+
     /// Record one probe's answer (`refreshWorkerHealth` after the probe, :846-920).
     /// `started_ms` / `timeout_ms` feed `_holdHealthThroughMiss`. Returns the reading the
     /// scheduler keeps.

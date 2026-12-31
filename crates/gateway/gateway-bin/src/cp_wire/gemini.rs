@@ -1879,6 +1879,8 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
         }),
         project_root: i.project_root.clone(),
         env: i.host.env.clone(),
+        routing: Arc::clone(&i.routing),
+        health: Some(Arc::clone(&i.host.health)),
         on_resync: Arc::clone(&i.on_resync),
         now_ms: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
     };

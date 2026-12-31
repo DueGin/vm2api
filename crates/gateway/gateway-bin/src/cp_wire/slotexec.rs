@@ -344,6 +344,9 @@ impl crate::cp_wire::inference::InferenceHost for HostInference<'_> {
     fn health<'b>(&'b self, vm: &'b Value, timeout_ms: u64) -> vm2_hostports::BoxFut<'b, Value> {
         Box::pin(self.host.supervisor.health(vm, timeout_ms))
     }
+    fn health_cache(&self) -> Option<&WorkerHealthCache> {
+        Some(&self.host.health)
+    }
     /// The kernel's own `/health` counters decide `occupied`.
     fn hop_inflight(&self, _vm: &Value) -> f64 {
         0.0
@@ -490,12 +493,14 @@ impl EngineSlotRuntime {
             return out;
         }
         let js = from_serde(vm);
+        let routing = (host.routing)();
         if vm2_slot::kind::is_gemini_vm(&js) {
             let rust = crate::cp_wire::inference::ensure_open_agy_kernel(
                 &HostInference { host, rt: self },
                 &self.project_root,
                 &self.env,
                 vm,
+                &routing,
                 attach,
                 true,
             )
@@ -505,7 +510,6 @@ impl EngineSlotRuntime {
             out["rust"] = rust;
             return out;
         }
-        let routing = (host.routing)();
         let rjs = from_serde(&routing);
         let lic = host.license.check_license(
             vm,

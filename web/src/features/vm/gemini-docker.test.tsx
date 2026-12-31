@@ -13,12 +13,14 @@ import {
   vmKindOf,
 } from '@/lib/vm-kind'
 import { accountStatus, availabilityStateOf, mainPoolOf } from '@/lib/vm-status'
+import { Tabs } from '@/components/ui/tabs'
 import { parseGeminiAccountImportText } from '@/features/import/gemini-account-import'
 import {
   resolveCreateVmDefaults,
   resolveCreateVmRuntime,
 } from './create-vm-form'
 import { slotKernel } from './dataplane-contract'
+import { VmOverviewTab } from './detail-overview-tab'
 import { VmTestPanel } from './detail-test-tab'
 import {
   GeminiFamilyMiniStrip,
@@ -33,6 +35,8 @@ import { DockerGeminiChips } from './vm-account-identity'
 import { allowedAction, slotAction, slotQuota } from './vm-brief-model'
 import { vmDetailTabs, vmPermsFor } from './vm-perms'
 import { rackCapacity, vmWindows } from './vm-rack-model'
+import { VmSchedulingBlock } from './vm-scheduling'
+import { draftOf, overrideCount, patchOf } from './vm-scheduling-model'
 import { filterVms } from './vm-table'
 
 const info: VmOpenAgyInfo = {
@@ -452,5 +456,144 @@ describe('Docker Open AGY slots', () => {
     expect(overview).toContain('Gemini')
     expect(overview).toContain('Banana')
     expect(overview).toContain('proj-docker-123')
+  })
+
+  it('shows admin scheduling, membership and memory on the Docker overview', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'me'], { role: 'admin' })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <Tabs defaultValue='overview'>
+          <VmOverviewTab
+            vm={docker}
+            acc={{}}
+            proxy={{}}
+            now={0}
+            cost={{ today: 0, w: 0, tok: 0, total: 0, req: 0 }}
+            split={null}
+            conc={{ max: 7, inf: 1, cooling: false, title: '' }}
+            rpm={null}
+            today={{ requests: 0, input: 0, output: 0 }}
+          />
+        </Tabs>
+      </QueryClientProvider>
+    )
+    for (const label of [
+      '调度配置',
+      '同时请求数',
+      '1/7',
+      '内存',
+      '活跃对话窗口上限',
+      '调度优先级',
+      '同级权重',
+      '工作时段',
+      '把本槽加入或移出分组池',
+    ]) {
+      expect(html).toContain(label)
+    }
+    expect(html).not.toContain('每分钟请求数')
+  })
+
+  it('serializes all five Open AGY knobs and clears even a manual weight of 10', () => {
+    const vm = { ...docker, rpm_override: true, max_rpm: 90 }
+    const draft = draftOf(vm)
+    expect(overrideCount(vm)).toBe(0)
+    const hours = { start: '09:30', end: '17:00', days: [1, 2, 3, 4, 5] }
+    const values = {
+      max_concurrency: 37,
+      max_sessions: 0,
+      schedule_level: 10,
+      weight: 10,
+      active_hours: hours,
+    }
+    expect(
+      patchOf(vm, {
+        ...draft,
+        conc: { own: true, value: 37 },
+        sessions: { own: true, value: 0 },
+        level: 10,
+        weight: { own: true, value: 10 },
+        hours: { own: true, ...hours },
+        rpm: { own: true, value: 50 },
+      })
+    ).toEqual(values)
+    const manual: Vm = {
+      ...vm,
+      ...values,
+      concurrency_override: true,
+      max_sessions_override: true,
+      schedule_level_mode: 'manual',
+      weight_override: true,
+    }
+    expect(overrideCount(manual)).toBe(5)
+    expect(patchOf(manual, draft)).toEqual({
+      max_concurrency: null,
+      max_sessions: null,
+      schedule_level: null,
+      weight: null,
+      active_hours: null,
+    })
+  })
+
+  it('shows Gemini scheduling limits and omits Claude-only fields in scheduling block and patch', () => {
+    const slot: Vm = {
+      ...docker,
+      max_concurrency: 7,
+      concurrency_override: false,
+      max_sessions: 9,
+      max_sessions_override: false,
+      scheduling_inherited: {
+        max_concurrency: 7,
+        max_rpm: 0,
+        max_sessions: 9,
+        session_slots: null,
+      },
+      quota_policy: null,
+      quota_inherited: null,
+    }
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <VmSchedulingBlock vm={slot} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('同时请求数')
+    expect(html).toContain('活跃对话窗口上限')
+    expect(html).not.toContain('会话占位上限')
+    expect(html).not.toContain('主会话上限')
+    expect(html).not.toContain('每个主会话的子代理上限')
+    expect(html).not.toContain('开始预热')
+
+    expect(overrideCount(slot)).toBe(0)
+    const draft = draftOf(slot)
+    expect(draft.conc).toEqual({ own: false, value: 7 })
+    expect(draft.sessions).toEqual({ own: false, value: 9 })
+
+    // Editing concurrency & sessions emits only Gemini-supported fields.
+    const edited = patchOf(slot, {
+      ...draft,
+      conc: { own: true, value: 16 },
+      sessions: { own: true, value: 0 },
+      seats: { own: true, value: 5 },
+      primary: { own: true, value: 5 },
+      subagents: { own: true, value: 2 },
+    })
+    expect(edited).toEqual({ max_concurrency: 16, max_sessions: 0 })
+
+    // Returning overrides to inherit emits explicit nulls.
+    const overridden: Vm = {
+      ...slot,
+      max_concurrency: 16,
+      concurrency_override: true,
+      max_sessions: 0,
+      max_sessions_override: true,
+    }
+    expect(overrideCount(overridden)).toBe(2)
+    const cleared = patchOf(overridden, {
+      ...draftOf(overridden),
+      conc: { own: false, value: 16 },
+      sessions: { own: false, value: 0 },
+    })
+    expect(cleared).toEqual({ max_concurrency: null, max_sessions: null })
   })
 })

@@ -54,6 +54,8 @@ pub trait SlotPatchRuntime: Send + Sync {
     async fn sync_auth_scheme(&self, vm: &Value, scheme: &str) -> Result<(), String>;
     /// `projectSlotKernelConfig(vm)` after a timezone change → `changed` (kernel hot-reloads it).
     async fn project_kernel_config(&self, vm: &Value) -> bool;
+    /// A shared Codex supervisor reads all records on each reload.
+    async fn reload_codex_limits(&self) {}
     /// `pushLiveSlotTimezoneSync` for a running KVM slot.
     async fn push_live_timezone(&self, vm: &Value);
     /// `syncVmTimezoneFromProxy(..., { force: true, persist })` → `Ok(zone)` / `Err(reason)`.
@@ -329,6 +331,78 @@ fn obj_value(o: &JsObject) -> Value {
 }
 
 /// Patch the record's `policy` with `f` (`patchVmRecord(..., (record) => ({ policy: ... }))`).
+/// A missing field leaves the slot alone, an explicit null clears its override.
+#[derive(Clone, Default)]
+pub(super) struct SchedulingPatch {
+    pub concurrency: Option<Option<f64>>,
+    pub sessions: Option<Option<f64>>,
+    pub weight: Option<Option<f64>>,
+    pub level: Option<Value>,
+    pub hours: Option<Value>,
+}
+
+impl SchedulingPatch {
+    pub fn apply(&self, policy: &mut JsObject, routing: &Value, vm: &Value) {
+        let gemini = super::gemini::is_gemini_vm_val(vm);
+        if gemini && (self.concurrency.is_some() || self.sessions.is_some()) {
+            // Resolve both markers before editing either half of a legacy starter pair.
+            let before = vm2_core::routing::capacity::Capacity::resolve_gemini(routing, vm);
+            policy.set("concurrencyOverride", before.concurrency.is_some());
+            policy.set("sessionsOverride", before.sessions.is_some());
+        }
+        if let Some(limit) = self.concurrency {
+            policy.set(
+                "maxConcurrency",
+                limit.unwrap_or_else(|| resolve_inherit(routing, vm).0),
+            );
+            policy.set("concurrencyOverride", limit.is_some());
+        }
+        match self.sessions {
+            Some(Some(limit)) => {
+                policy.set("maxSessions", limit);
+                policy.set("sessionsOverride", true);
+            }
+            Some(None) if gemini || super::summary::is_codex_vm_val(vm) => {
+                inherit_sessions(policy, routing, vm);
+            }
+            _ => {}
+        }
+        for (field, value) in [("priority", &self.level), ("active_hours", &self.hours)] {
+            if let Some(value) = value {
+                if value.is_null() {
+                    policy.remove(field);
+                } else {
+                    policy.set(field, from_serde(value));
+                }
+            }
+        }
+        if let Some(weight) = self.weight {
+            policy.set("weight", weight.unwrap_or(10.0));
+            if weight.is_some() {
+                policy.set("weightPinned", true);
+            } else {
+                policy.remove("weightPinned");
+            }
+        }
+    }
+}
+
+fn inherit_sessions(policy: &mut JsObject, routing: &Value, vm: &Value) {
+    let defaults = if super::gemini::is_gemini_vm_val(vm) {
+        vm2_core::routing::capacity::row(routing, vm2_core::routing::capacity::gemini_key(vm))
+            .into_owned()
+    } else {
+        super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]))
+    };
+    policy.set("sessionsOverride", false);
+    match defaults.get("max_sessions") {
+        Some(value) if !value.is_null() => policy.set("maxSessions", from_serde(value)),
+        _ => {
+            policy.remove("maxSessions");
+        }
+    }
+}
+
 fn policy_patch(lc: &SlotLifecycle, id: &str, f: impl FnOnce(&mut JsObject)) -> Option<JsObject> {
     lc.deps
         .store
@@ -533,9 +607,7 @@ async fn run_patch(
     {
         return bad(REQUIRED_MSG);
     }
-    if is_gemini
-        && let Some(field) = super::gemini::unsupported_patch_field(&b)
-    {
+    if is_gemini && let Some(field) = super::gemini::unsupported_patch_field(&b) {
         return fail(
             StatusCode::BAD_REQUEST,
             json!({ "ok": false, "error": { "code": "gemini_slot_unsupported", "message": format!("Gemini 槽位不支持设置 {field}"), "param": field } }),
@@ -573,8 +645,8 @@ async fn run_patch(
             has_conc && !next_conc.is_null(),
             &next_conc,
             1.0,
-            // The Open AGY kernel runs at most eight turns per account.
-            if is_gemini { 8.0 } else { 256.0 },
+            // The Open AGY kernel accepts 1..=64 concurrent turns per account.
+            if is_gemini { 64.0 } else { 256.0 },
             "max_concurrency",
         ),
         (
@@ -745,7 +817,49 @@ async fn run_patch(
         }
     };
     let tiers = resolve_inherit(&routing, &cur);
-    if has_conc || has_slots || has_sub || has_primary {
+    // All five Docker scheduling fields belong to one policy. Commit them together so
+    // GET, the scheduler and kernel projection always observe the same revision.
+    let gemini_policy =
+        is_gemini && (has_conc || has_max_sessions || has_level || has_hours || has_weight);
+    if gemini_policy {
+        let limit = |v: &Value| (!v.is_null()).then(|| number(Some(v)));
+        let scheduling = SchedulingPatch {
+            concurrency: has_conc.then(|| limit(&next_conc)),
+            sessions: b.get("max_sessions").map(limit),
+            weight: b.get("weight").map(limit),
+            level: level.clone(),
+            hours: hours.clone(),
+        };
+        let record = lc
+            .patch_record(id, |vm| {
+                let mut policy = vm
+                    .get("policy")
+                    .and_then(JsValue::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                scheduling.apply(&mut policy, &routing, &obj_value(vm));
+                vm.set("policy", policy);
+                Patch::Mutated
+            })
+            .await;
+        let Ok(Some(record)) = record else {
+            return fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"ok":false,"error":{"code":"slot_policy_write_failed","message":"保存槽位调度配置失败"}}),
+            );
+        };
+        if let Some(runtime) = rt {
+            let synced = !has_conc || runtime.project_kernel_config(&obj_value(&record)).await;
+            runtime.scheduler_changed();
+            if !synced {
+                return fail(
+                    StatusCode::BAD_GATEWAY,
+                    json!({"ok":false,"error":{"code":"kernel_sync_failed","message":"调度配置已保存，内核并发同步失败，请重试"}}),
+                );
+            }
+        }
+    }
+    if !is_gemini && (has_conc || has_slots || has_sub || has_primary) {
         let Some(record) = policy_patch(lc, id, |p| {
             if has_conc {
                 p.set(
@@ -784,14 +898,12 @@ async fn run_patch(
         };
         if has_conc
             && !is_codex
-            && !is_gemini
             && let Some(ops) = &svc.ops_runtime
         {
             ops.account_limits(&obj_value(&record), true, false);
         }
         if let Some(runtime) = rt {
-            // The Codex and Open AGY kernels enforce the account's request limit themselves.
-            if has_slots || (has_conc && (is_codex || is_gemini)) {
+            if has_slots || (has_conc && is_codex) {
                 runtime.project_kernel_config(&obj_value(&record)).await;
             }
             runtime.scheduler_changed();
@@ -811,25 +923,14 @@ async fn run_patch(
             p.set("rpmOverride", false);
         });
     }
-    if has_conc || has_rpm {
+    if (!is_gemini && has_conc) || has_rpm {
         notify(rt, lc);
     }
-    if has_max_sessions && (is_codex || is_gemini) {
+    if has_max_sessions && is_codex {
         let raw_ms = b.get("max_sessions").cloned().unwrap_or(Value::Null);
-        let openai_pol = if is_gemini {
-            json!({ "max_sessions": super::gemini::DEFAULT_SESSIONS })
-        } else {
-            super::summary::normalize_openai_quota_policy(path_v(&routing, &["codex", "quota"]))
-        };
         policy_patch(lc, id, |p| {
             if raw_ms.is_null() {
-                p.set("sessionsOverride", false);
-                match openai_pol.get("max_sessions") {
-                    Some(v) if !v.is_null() => p.set("maxSessions", from_serde(v)),
-                    _ => {
-                        p.remove("maxSessions");
-                    }
-                }
+                inherit_sessions(p, &routing, &cur);
             } else {
                 let v = number(Some(&raw_ms)).clamp(0.0, 256.0);
                 p.set("maxSessions", v);
@@ -973,7 +1074,7 @@ async fn run_patch(
             r.scheduler_changed();
         }
     }
-    if let Some(l) = level {
+    if let Some(l) = level.filter(|_| !is_gemini) {
         policy_patch(lc, id, |p| {
             if l.is_null() {
                 p.remove("priority");
@@ -985,7 +1086,7 @@ async fn run_patch(
             r.scheduler_changed();
         }
     }
-    if let Some(h) = hours {
+    if let Some(h) = hours.filter(|_| !is_gemini) {
         policy_patch(lc, id, |p| {
             if h.is_null() {
                 p.remove("active_hours");
@@ -1075,12 +1176,14 @@ async fn run_patch(
         }
     }
     // name + weight: vm2-slot's PATCH command (same queue; we already hold it, so run the body).
+    let has_weight = has_weight && !is_gemini;
     if has_name || has_weight {
         let mut sub = JsObject::new();
-        for k in ["name", "weight"] {
-            if let Some(v) = b.get(k) {
-                sub.set(k, from_serde(v));
-            }
+        if has_name {
+            sub.set("name", from_serde(&b["name"]));
+        }
+        if has_weight {
+            sub.set("weight", from_serde(&b["weight"]));
         }
         if let Err(e) = lc.run(id, SlotCmd::Patch { body: sub }).await {
             return step_error(&e);
@@ -1260,7 +1363,9 @@ fn path_v<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
 /// Tier defaults a PATCH `null` returns the slot to (`inheritVmScheduling`): `(maxConcurrency, maxRpm)`.
 pub(crate) fn resolve_inherit(routing: &Value, vm: &Value) -> (f64, f64) {
     if super::gemini::is_gemini_vm_val(vm) {
-        return (f64::from(super::gemini::DEFAULT_CONCURRENCY), 0.0);
+        let row =
+            vm2_core::routing::capacity::row(routing, vm2_core::routing::capacity::gemini_key(vm));
+        return (number(row.get("max_concurrency")).clamp(1.0, 64.0), 0.0);
     }
     if super::summary::is_codex_vm_val(vm) {
         let p = super::summary::normalize_openai_quota_policy(path_v(routing, &["codex", "quota"]));
@@ -1650,4 +1755,293 @@ async fn apply_afo(
 /// (vm2d's warm-up graduation, S9c).
 pub fn inherit_tier_limits(routing: &Value, vm: &Value) -> (f64, f64) {
     resolve_inherit(routing, vm)
+}
+
+#[cfg(test)]
+pub(super) mod scheduling_tests {
+    use super::*;
+    use crate::handlers::slots::{
+        ListInputs, SlotDataSource, SlotsService,
+        credw::refresh::admin_refresh_tests::test_lifecycle,
+    };
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub struct Runtime {
+        pub root: std::path::PathBuf,
+        pub projections: AtomicUsize,
+        pub reloads: AtomicUsize,
+        scheduler: AtomicUsize,
+        projection_ok: bool,
+    }
+
+    impl Runtime {
+        pub fn new() -> Arc<Self> {
+            Self::with_projection(true)
+        }
+
+        fn with_projection(projection_ok: bool) -> Arc<Self> {
+            let root = std::env::temp_dir().join(vm2_slot::lifecycle::power::uuid_v4());
+            fs::create_dir_all(root.join("vms")).unwrap();
+            let rt = Arc::new(Self {
+                root,
+                projections: AtomicUsize::new(0),
+                reloads: AtomicUsize::new(0),
+                scheduler: AtomicUsize::new(0),
+                projection_ok,
+            });
+            rt.add("vm-7", "google");
+            rt
+        }
+        pub fn add(&self, id: &str, platform: &str) {
+            let mut vm = json!({"id":id,"platform":platform,"runtime":{"type":"docker"},"status":"running",
+                "policy":{"maxConcurrency":2,"maxSessions":2,"concurrencyOverride":false,"sessionsOverride":false}});
+            if platform == "google" {
+                vm["open_agy"] = json!({"auth_state":"authorized","plan_id":"g1-pro-tier"});
+            }
+            fs::write(self.root.join(format!("vms/{id}.json")), vm.to_string()).unwrap();
+        }
+        pub fn lifecycle(&self) -> Arc<SlotLifecycle> {
+            test_lifecycle(&self.root)
+        }
+        pub fn read(&self, id: &str) -> Value {
+            serde_json::from_slice(&fs::read(self.root.join(format!("vms/{id}.json"))).unwrap())
+                .unwrap()
+        }
+        fn kernel_limit(&self) -> Value {
+            let config: Value = serde_json::from_slice(
+                &fs::read(self.root.join("vms/vm-7/run/kernel.json")).unwrap(),
+            )
+            .unwrap();
+            config["accounts"][0]["max_concurrency"].clone()
+        }
+    }
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    #[async_trait]
+    impl SlotDataSource for Runtime {
+        async fn records(&self) -> Vec<Value> {
+            vec![self.read("vm-7")]
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            ListInputs {
+                routing: SlotPatchRuntime::routing(self),
+                ..Default::default()
+            }
+        }
+    }
+    #[async_trait]
+    impl SlotPatchRuntime for Runtime {
+        fn routing(&self) -> Value {
+            let mut table = vm2_core::routing::capacity::STANDARD.clone();
+            table["gemini_pro"]["max_concurrency"] = json!(9);
+            table["gemini_pro"]["max_sessions"] = json!(11);
+            table["gemini_pro"]["sticky_overflow"] = json!(3);
+            json!({"capacity_defaults":table})
+        }
+        async fn project_kernel_config(&self, vm: &Value) -> bool {
+            assert_eq!(vm["platform"], "google");
+            self.projections.fetch_add(1, Ordering::SeqCst);
+            vm2_slot::kernel_config::write_open_agy_kernel_config(
+                self.root.to_str().unwrap(),
+                &from_serde(vm),
+                Some(&from_serde(&SlotPatchRuntime::routing(self))),
+                &vm2_slot::env::SlotEnv::empty(),
+            )
+            .unwrap();
+            self.projection_ok
+        }
+        async fn reload_codex_limits(&self) {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+        }
+        fn scheduler_changed(&self) {
+            self.scheduler.fetch_add(1, Ordering::SeqCst);
+        }
+        fn account_limits_changed(&self, _: &Value) {}
+        fn resolve_model(&self, _: &str) -> Option<String> {
+            None
+        }
+        async fn sync_auth_scheme(&self, _: &Value, _: &str) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn push_live_timezone(&self, _: &Value) {
+            unreachable!()
+        }
+        async fn timezone_from_exit(&self, _: &str, _: bool) -> Result<(String, bool), String> {
+            unreachable!()
+        }
+        async fn raise_memory(&self, _: &Value, _: &Value) -> Value {
+            unreachable!()
+        }
+        fn proxy_row(&self, _: &str) -> Option<Value> {
+            None
+        }
+        async fn rebind_exit(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+            unreachable!()
+        }
+        fn user_exists(&self, _: &str) -> bool {
+            true
+        }
+        fn afo_config(&self) -> Value {
+            json!({})
+        }
+        fn apply_supplier(&self, _: &str, _: &Value, _: Option<&str>) {
+            unreachable!()
+        }
+    }
+    async fn request(state: &PanelState, body: Option<Value>, status: StatusCode) -> Value {
+        let path = "/api/panel/vms/vm-7".to_owned();
+        let meta = Extension(RequestMeta {
+            method: if body.is_some() { "PATCH" } else { "GET" }.into(),
+            raw_url: path.clone(),
+            path,
+            search: String::new(),
+            headers: crate::node_headers::NodeHeaders::from_header_map(
+                &axum::http::HeaderMap::new(),
+            ),
+            remote_addr: None,
+            encrypted: false,
+        });
+        let auth = Extension(AuthContext::master());
+        let response = match body {
+            Some(payload) => {
+                patch_vm(
+                    State(state.clone()),
+                    meta,
+                    auth,
+                    Body::from(payload.to_string()),
+                )
+                .await
+            }
+            None => super::super::list::get_vm(State(state.clone()), meta, auth).await,
+        };
+        let code = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let detail: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(code, status, "{detail}");
+        if code.is_success() {
+            detail["data"]["vm"].clone()
+        } else {
+            detail["error"].clone()
+        }
+    }
+
+    fn panel_state(rt: &Arc<Runtime>) -> PanelState {
+        let svc = SlotsService::new(rt.clone(), Arc::new(|| 1_770_000_000_000))
+            .with_lifecycle(rt.lifecycle())
+            .with_patch_runtime(rt.clone());
+        crate::state::PanelStateBuilder::new(
+            crate::config::PanelConfig::from_env(crate::config::Env::from_pairs([(
+                "VM2API_ADMIN_USER",
+                "admin",
+            )])),
+            Arc::new(crate::store::MemorySettings::new()),
+            Arc::new(crate::store::MemoryUsers::new()),
+            Arc::new(crate::store::MemorySessions::new()),
+        )
+        .slots(Arc::new(svc))
+        .build()
+    }
+
+    #[tokio::test]
+    async fn docker_gemini_failed_live_sync_returns_502_after_persisting_concurrency() {
+        let rt = Runtime::with_projection(false);
+        let state = panel_state(&rt);
+        let error = request(
+            &state,
+            Some(json!({"max_concurrency": 7})),
+            StatusCode::BAD_GATEWAY,
+        )
+        .await;
+        assert_eq!(error["code"], "kernel_sync_failed");
+        assert_eq!(rt.read("vm-7")["policy"]["maxConcurrency"], 7);
+        assert_eq!(rt.kernel_limit(), 10);
+        assert_eq!(rt.scheduler.load(Ordering::SeqCst), 1);
+        let vm = request(&state, None, StatusCode::OK).await;
+        assert_eq!(vm["max_concurrency"], 7);
+        assert_eq!(vm["concurrency_override"], true);
+    }
+
+    #[tokio::test]
+    async fn docker_gemini_can_patch_concurrency_before_sign_in() {
+        let rt = Runtime::new();
+        let mut vm = rt.read("vm-7");
+        vm["open_agy"]["auth_state"] = json!("unverified");
+        fs::write(rt.root.join("vms/vm-7.json"), vm.to_string()).unwrap();
+        let saved = request(
+            &panel_state(&rt),
+            Some(json!({"max_concurrency": 7})),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(saved["max_concurrency"], 7);
+        assert_eq!(rt.kernel_limit(), 10);
+    }
+
+    #[tokio::test]
+    async fn docker_gemini_patch_and_get_round_trip_all_scheduling_fields() {
+        let rt = Runtime::new();
+        let state = panel_state(&rt);
+        for bad in [
+            json!({"max_concurrency":65}),
+            json!({"max_sessions":257}),
+            json!({"weight":101}),
+            json!({"schedule_level":11}),
+        ] {
+            request(&state, Some(bad), StatusCode::BAD_REQUEST).await;
+        }
+        let hours = json!({"start":"09:00","end":"18:00","days":[1,2,3],"timezone":"UTC"});
+        let set = json!({"max_concurrency":64,"max_sessions":0,"schedule_level":10,"weight":100,"active_hours":hours});
+        for payload in [Some(set), None] {
+            let vm = request(&state, payload, StatusCode::OK).await;
+            assert_eq!(vm["max_concurrency"], 64, "{vm}");
+            assert_eq!(vm["concurrency_override"], true);
+            assert_eq!(vm["max_sessions"], 0);
+            assert_eq!(vm["max_sessions_override"], true);
+            assert_eq!(vm["scheduling_inherited"]["max_concurrency"], 9);
+            assert_eq!(vm["scheduling_inherited"]["max_sessions"], 11);
+            assert_eq!(vm["schedule_level_mode"], "manual");
+            assert_eq!(vm["schedule_level"], 10);
+            assert_eq!(vm["weight"], 100);
+            assert_eq!(vm["weight_override"], true);
+            assert_eq!(vm["active_hours"], hours);
+            assert!(vm["active_hours_active"].is_boolean());
+        }
+        assert_eq!(rt.kernel_limit(), 64);
+        assert_eq!(rt.scheduler.load(Ordering::SeqCst), 1);
+        let weighted = request(&state, Some(json!({"weight":10})), StatusCode::OK).await;
+        assert_eq!(weighted["weight_override"], true);
+        assert_eq!(rt.scheduler.load(Ordering::SeqCst), 2);
+        let sessions = request(&state, Some(json!({"max_sessions":256})), StatusCode::OK).await;
+        assert_eq!(sessions["max_sessions"], 256);
+        assert_eq!(sessions["schedule_level"], 10);
+        assert_eq!(rt.projections.load(Ordering::SeqCst), 1);
+        let reset = json!({"max_concurrency":null,"max_sessions":null,"schedule_level":null,"weight":null,"active_hours":null});
+        for payload in [Some(reset), None] {
+            let vm = request(&state, payload, StatusCode::OK).await;
+            assert_eq!(vm["max_concurrency"], 9);
+            assert_eq!(vm["concurrency_override"], false);
+            assert_eq!(vm["max_sessions"], 11);
+            assert_eq!(vm["max_sessions_override"], false);
+            assert_eq!(vm["schedule_level_mode"], "auto");
+            assert_eq!(vm["weight"], 10);
+            assert_eq!(vm["weight_override"], false);
+            assert_eq!(vm["active_hours"], Value::Null);
+            assert_eq!(vm["active_hours_active"], Value::Null);
+        }
+        assert_eq!(rt.scheduler.load(Ordering::SeqCst), 4);
+        assert_eq!(rt.kernel_limit(), 12);
+        let mut legacy = rt.read("vm-7");
+        legacy["policy"] = json!({"maxConcurrency":2,"maxSessions":2});
+        fs::write(rt.root.join("vms/vm-7.json"), legacy.to_string()).unwrap();
+        let partial = request(&state, Some(json!({"max_concurrency":3})), StatusCode::OK).await;
+        assert_eq!(partial["max_sessions_override"], false);
+        assert_eq!(partial["max_sessions"], 11);
+        assert_eq!(rt.kernel_limit(), 6);
+    }
 }

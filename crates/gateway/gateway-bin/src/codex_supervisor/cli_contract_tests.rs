@@ -1481,7 +1481,11 @@ async fn per_slot_start_normalizes_socks5_proxy_url_in_codex_kernel_json() {
         .unwrap();
 }
 
-/// A real `SlotLifecycle` over `root` whose runtime drives `sup`.
+/// A local slot store and executor for Open AGY tests.
+pub(crate) fn test_slot_lifecycle(root: &Path) -> Arc<vm2_slot::lifecycle::SlotLifecycle> {
+    codex_lifecycle::build(root, Arc::new(CodexKernelSupervisor::new(root.to_owned())))
+}
+
 mod codex_lifecycle {
     use super::*;
     use vm2_slot::jscompat_local::json::{JsObject, JsValue};

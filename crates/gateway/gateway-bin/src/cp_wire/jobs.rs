@@ -224,7 +224,7 @@ impl UdsKernel {
             if let Err(error) = vm2_slot::kernel_config::write_open_agy_kernel_config(
                 &self.plane.project_root.to_string_lossy(),
                 &vm2_slot::json_bridge::from_serde(vm),
-                None,
+                Some(&routing),
                 &self.env,
             ) {
                 return serde_json::json!({

@@ -976,7 +976,7 @@ function ProxySection({ vm }: { vm: Vm }) {
             {vm.node_name || <NodeChip nodeId={vm.node_id} />}
           </Item>
         ) : null}
-        {vm.gemini || isCodexVm(vm) ? null : (
+        {vm.gemini || isDockerGeminiVm(vm) || isCodexVm(vm) ? null : (
           <Item label='Anthropic 连通' title={reach?.error ?? undefined}>
             {!reach ? (
               '未检测'
@@ -1354,7 +1354,7 @@ export function VmDrawerBody({
       {!readOnly && lead ? <HealthSection vm={vm} /> : null}
       {vm.gemini ? (
         <GeminiSection vm={vm} now={now} />
-      ) : vm.siwc ? null : isCodexVm(vm) ? (
+      ) : vm.siwc || isDockerGeminiVm(vm) ? null : isCodexVm(vm) ? (
         <OpenAiSection vm={vm} now={now} />
       ) : (
         <ClaudeSection vm={vm} now={now} />

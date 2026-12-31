@@ -276,12 +276,16 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         self.credentials.sync_slot_credentials(id, &slot_dir).await
     }
 
+    async fn reload_codex_limits(&self) {
+        self.host
+            .codex_supervisor
+            .reload_shared_request_limit(&(self.host.routing)())
+            .await;
+    }
+
     async fn project_kernel_config(&self, vm: &Value) -> bool {
         if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
-            self.host
-                .codex_supervisor
-                .reload_shared_request_limit(&(self.host.routing)())
-                .await;
+            self.reload_codex_limits().await;
         }
         let ops = vm2_hostports::execution::HostInstallOps {
             deps: self.host.exec_deps.clone(),
@@ -289,7 +293,17 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         };
         let written = vm2_kernelops::install::InstallOps::write_kernel_config(&ops, vm).is_ok();
         if written && vm2_slot::kind::is_gemini_vm(&from_serde(vm)) {
-            crate::cp_wire::gemini_docker::scale_kernel(&self.host.project_root, vm).await;
+            if let Err(error) = crate::cp_wire::gemini_docker::reconcile_kernel_concurrency(
+                &self.host.project_root,
+                vm,
+                None,
+                Some(&self.host.health),
+            )
+            .await
+            {
+                tracing::warn!(vm = ?vm.get("id"), %error, "could not scale the Open AGY kernel");
+                return false;
+            }
         }
         written
     }

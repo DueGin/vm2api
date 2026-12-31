@@ -1821,9 +1821,33 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         (Err(r), _) | (_, Err(r)) => return r,
     };
     let body = read_json_body_or_empty(body, 64 * 1024).await;
+    let patch_rt = state.slots.as_ref().and_then(|s| s.patch_runtime.clone());
+    let ops = rt.clone();
+    match apply_pool_policy(lc, rt.routing(), patch_rt, body, move |vm, conc, rpm| {
+        ops.account_limits(vm, conc, rpm)
+    })
+    .await
+    {
+        Ok(result) => {
+            if result["updated"].as_u64().unwrap_or_default() > 0 {
+                rt.scheduler_config_changed("pool_policy");
+            }
+            ok(result)
+        }
+        Err(response) => response,
+    }
+}
+
+async fn apply_pool_policy(
+    lc: Arc<SlotLifecycle>,
+    routing: Value,
+    patch_rt: Option<Arc<dyn super::patch::SlotPatchRuntime>>,
+    body: Value,
+    account_limits: impl Fn(&Value, bool, bool) + Clone + Send + Sync + 'static,
+) -> Result<Value, Response> {
     let targets = match super::fleet::slot_policy_targets(&body) {
         Ok(t) => t,
-        Err(m) => return msg(400, m),
+        Err(m) => return Err(msg(400, m)),
     };
     let has = |k: &str| body.get(k).is_some();
     let (hw, hl, hc, hr, hs) = (
@@ -1834,57 +1858,36 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
         has("max_sessions"),
     );
     if !hw && !hl && !hc && !hr && !hs {
-        return msg(
+        return Err(msg(
             400,
             "weight, schedule_level, max_concurrency, max_rpm or max_sessions required",
-        );
+        ));
     }
     let parse = |k: &str, min: f64, max: f64, code: &str| -> Result<Option<f64>, Response> {
         read_int_or_null(&body[k], min, max, k).map_err(|m| err(400, code, &m))
     };
-    let weight = if hw {
-        match parse("weight", 1.0, 100.0, "invalid_weight") {
-            Ok(v) => Some(v.unwrap_or(10.0)),
-            Err(r) => return r,
-        }
-    } else {
-        None
+    let scheduling = super::patch::SchedulingPatch {
+        weight: hw
+            .then(|| parse("weight", 1.0, 100.0, "invalid_weight"))
+            .transpose()?,
+        level: hl
+            .then(|| {
+                super::patch::parse_schedule_level(&body["schedule_level"])
+                    .map_err(|m| msg(400, &m))
+            })
+            .transpose()?,
+        concurrency: hc
+            .then(|| parse("max_concurrency", 1.0, 256.0, "invalid_concurrency"))
+            .transpose()?,
+        sessions: hs
+            .then(|| parse("max_sessions", 0.0, 256.0, "invalid_sessions"))
+            .transpose()?,
+        hours: None,
     };
-    let level = if hl {
-        match super::patch::parse_schedule_level(&body["schedule_level"]) {
-            Ok(v) => Some(v),
-            Err(m) => return msg(400, &m),
-        }
-    } else {
-        None
-    };
-    let conc = if hc {
-        match parse("max_concurrency", 1.0, 256.0, "invalid_concurrency") {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
-    } else {
-        None
-    };
-    let rpm = if hr {
-        match parse("max_rpm", 0.0, 1_000_000.0, "invalid_rpm") {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
-    } else {
-        None
-    };
-    let sessions = if hs {
-        match parse("max_sessions", 0.0, 256.0, "invalid_sessions") {
-            Ok(v) => v,
-            Err(r) => return r,
-        }
-    } else {
-        None
-    };
-    let weight_unpin = hw
-        && (body["weight"].is_null()
-            || matches!(&body["weight"], Value::String(s) if s.is_empty()));
+    let rpm = hr
+        .then(|| parse("max_rpm", 0.0, 1_000_000.0, "invalid_rpm"))
+        .transpose()?
+        .flatten();
     let ids: Vec<String> = match targets {
         Some(ids) => ids,
         None => vm2_slot::vm_file::scan_vm_records(&lc.deps.store.vms_dir())
@@ -1893,147 +1896,119 @@ pub async fn pool_policy(State(state): State<PanelState>, body: Body) -> Respons
             .map(|(id, _)| id)
             .collect(),
     };
-    let routing = rt.routing();
-    let (mut missing, mut items) = (Vec::new(), Vec::new());
-    let failed: Vec<Value> = Vec::new();
+    // Validate the entire selection before mutating even the first non-Gemini slot.
+    let exceeds_gemini_limit = scheduling.concurrency.flatten().is_some_and(|c| c > 64.0);
+    let invalid_concurrency = || {
+        err(
+            400,
+            "invalid_concurrency",
+            "Gemini max_concurrency must be 1..64",
+        )
+    };
+    if exceeds_gemini_limit
+        && ids.iter().any(|id| {
+            read_vm(&lc, id)
+                .as_ref()
+                .is_some_and(super::gemini::is_gemini_vm_val)
+        })
+    {
+        return Err(invalid_concurrency());
+    }
+    let (mut missing, mut items, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut reload_codex = false;
+    let routing = Arc::new(routing);
     for id in ids {
-        let (lc2, id2, rt2, routing2, level2) = (
-            lc.clone(),
-            id.clone(),
-            rt.clone(),
-            routing.clone(),
-            level.clone(),
-        );
-        let r = lc
+        let lc2 = lc.clone();
+        let id2 = id.clone();
+        let account_limits = account_limits.clone();
+        let routing = routing.clone();
+        let scheduling = scheduling.clone();
+        let patch_rt = patch_rt.clone();
+        let result = lc
             .exec
             .run(&id, move || async move {
-                let record = if hw || hl {
-                    lc2.deps
-                        .store
-                        .patch(&id2, |cur| {
-                            let mut p = cur
-                                .get("policy")
-                                .and_then(JsValue::as_object)
-                                .cloned()
-                                .unwrap_or_default();
-                            if let Some(w) = weight {
-                                p.set("weight", w);
-                                if weight_unpin {
-                                    p.remove("weightPinned");
-                                } else {
-                                    p.set("weightPinned", true);
-                                }
-                            }
-                            if let Some(l) = &level2 {
-                                if l.is_null() {
-                                    p.remove("priority");
-                                } else {
-                                    p.set("priority", from_serde(l));
-                                }
-                            }
-                            cur.set("policy", p);
-                            Patch::Mutated
-                        })
-                        .ok()
-                        .flatten()
+                let mut invalid = false;
+                let record = lc2
+                    .patch_record(&id2, |cur| {
+                        let vm = obj_value(cur);
+                        let gemini = super::gemini::is_gemini_vm_val(&vm);
+                        if gemini && exceeds_gemini_limit {
+                            invalid = true;
+                            return Patch::Skip;
+                        }
+                        let mut p = cur
+                            .get("policy")
+                            .and_then(JsValue::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        scheduling.apply(&mut p, &routing, &vm);
+                        if hr {
+                            let inherited = || {
+                                super::patch::resolve_inherit(&routing, &vm)
+                                    .1
+                                    .clamp(0.0, 1e6)
+                            };
+                            p.set("maxRpm", rpm.unwrap_or_else(inherited));
+                            p.set("rpmOverride", rpm.is_some());
+                        }
+                        cur.set("policy", p);
+                        Patch::Mutated
+                    })
+                    .await;
+                if invalid {
+                    return Err("invalid_concurrency");
+                }
+                let Some(record) = record.map_err(|_| "slot_policy_write_failed")? else {
+                    return Ok(None);
+                };
+                let fresh = obj_value(&record);
+                let gemini = super::gemini::is_gemini_vm_val(&fresh);
+                let codex = super::summary::is_codex_vm_val(&fresh);
+                if !gemini && !codex && (hc || hr) {
+                    account_limits(&fresh, hc, hr);
+                }
+                let synced = if hc
+                    && gemini
+                    && let Some(pr) = &patch_rt
+                {
+                    pr.project_kernel_config(&fresh).await
                 } else {
-                    lc2.deps.store.read(&id2).ok().flatten()
+                    true
                 };
-                let record = record?;
-                let set = |k: &str, flag: &str, v: f64| {
-                    let _ = lc2.deps.store.patch(&id2, |cur| {
-                        let mut p = cur
-                            .get("policy")
-                            .and_then(JsValue::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        p.set(k, v);
-                        p.set(flag, true);
-                        cur.set("policy", p);
-                        Patch::Mutated
-                    });
-                };
-                if let Some(c) = conc {
-                    set("maxConcurrency", "concurrencyOverride", c.clamp(0.0, 256.0));
-                }
-                if let Some(r) = rpm {
-                    set("maxRpm", "rpmOverride", r.clamp(0.0, 1e6));
-                }
-                if let Some(s) = sessions {
-                    set("maxSessions", "sessionsOverride", s);
-                }
-                let (tier_conc, tier_rpm) =
-                    super::patch::resolve_inherit(&routing2, &obj_value(&record));
-                let inherit_c = hc && conc.is_none();
-                let inherit_r = hr && rpm.is_none();
-                if inherit_c || inherit_r {
-                    let _ = lc2.deps.store.patch(&id2, |cur| {
-                        let mut p = cur
-                            .get("policy")
-                            .and_then(JsValue::as_object)
-                            .cloned()
-                            .unwrap_or_default();
-                        if inherit_c {
-                            p.set(
-                                "maxConcurrency",
-                                if tier_conc.is_finite() {
-                                    tier_conc.clamp(0.0, 256.0)
-                                } else {
-                                    2.0
-                                },
-                            );
-                            p.set("concurrencyOverride", false);
-                        }
-                        if inherit_r {
-                            p.set(
-                                "maxRpm",
-                                if tier_rpm.is_finite() {
-                                    tier_rpm.clamp(0.0, 1e6)
-                                } else {
-                                    0.0
-                                },
-                            );
-                            p.set("rpmOverride", false);
-                        }
-                        cur.set("policy", p);
-                        Patch::Mutated
-                    });
-                }
-                let fresh = read_vm(&lc2, &id2).unwrap_or_else(|| obj_value(&record));
-                // applyVmConcurrency / applyVmRpm account sync, pins first, then inherited values.
-                if conc.is_some() || rpm.is_some() {
-                    rt2.account_limits(&fresh, conc.is_some(), rpm.is_some());
-                }
-                if inherit_c || inherit_r {
-                    rt2.account_limits(&fresh, inherit_c, inherit_r);
-                }
-                let policy = fresh.get("policy").cloned().unwrap_or(json!({}));
+                let policy = &fresh["policy"];
                 let level = super::quota::manual_schedule_level_of(Some(&fresh));
-                Some(json!({
+                let item = json!({
                     "id": id2,
-                    "weight": super::summary::effective_slot_weight(Some(&policy)),
+                    "weight": super::summary::effective_slot_weight(Some(policy)),
                     "schedule_level": level.map(super::js::num).unwrap_or(json!("auto")),
-                    "max_concurrency": super::js::coalesce_null(&[policy.get("maxConcurrency")]),
+                    "max_concurrency": policy["maxConcurrency"],
                     "concurrency_override": truthy(policy.get("concurrencyOverride")),
-                    "max_rpm": super::js::coalesce_null(&[policy.get("maxRpm")]),
-                    "max_sessions": super::js::coalesce_null(&[policy.get("maxSessions")]),
-                }))
+                    "max_rpm": policy["maxRpm"],
+                    "max_sessions": policy["maxSessions"],
+                    "max_sessions_override": truthy(policy.get("sessionsOverride")),
+                });
+                Ok(Some((item, codex, synced)))
             })
             .await;
-        match r {
-            Ok(Some(item)) => items.push(item),
-            Ok(None) => missing.push(Value::String(id)),
-            Err(e) => {
-                let _ = e;
-                missing.push(Value::String(id));
+        match result {
+            Ok(Ok(Some((item, codex, synced)))) => {
+                reload_codex |= codex && hc;
+                items.push(item);
+                if !synced {
+                    failed.push(json!({"id": id, "code":"kernel_sync_failed"}));
+                }
             }
+            Ok(Ok(None)) => missing.push(id),
+            Ok(Err("invalid_concurrency")) => return Err(invalid_concurrency()),
+            Ok(Err(code)) => failed.push(json!({"id": id, "code":code})),
+            Err(_) => failed.push(json!({"id": id, "code":"slot_busy"})),
         }
     }
-    let n = items.len();
-    if n > 0 && (hw || hl || sessions.is_some()) {
-        rt.scheduler_config_changed("pool_policy");
+    // Shared Codex resolves the entire fleet in a single reload after all writes.
+    if reload_codex && let Some(pr) = patch_rt {
+        pr.reload_codex_limits().await;
     }
-    ok(json!({ "updated": n, "missing": missing, "failed": failed, "items": items }))
+    Ok(json!({ "updated": items.len(), "missing": missing, "failed": failed, "items": items }))
 }
 
 // ---------------------------------------------------------------------------- test chat / count tokens / desktop
@@ -2228,6 +2203,50 @@ pub async fn desktop_post(
 mod tests {
     use super::is_count_tokens_enabled;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn pool_policy_validates_gemini_before_writes_and_reloads_codex_once() {
+        use super::super::patch::{SlotPatchRuntime, scheduling_tests::Runtime};
+        use std::sync::atomic::Ordering;
+        let rt = Runtime::new();
+        rt.add("vm-8", "google");
+        rt.add("cx-a", "openai");
+        rt.add("cx-b", "openai");
+        let ids = ["cx-a", "vm-7", "vm-8", "cx-b"];
+        let lc = rt.lifecycle();
+        let apply = |body| {
+            super::apply_pool_policy(
+                lc.clone(),
+                rt.routing(),
+                Some(rt.clone()),
+                body,
+                |_, _, _| {},
+            )
+        };
+        for too_many in [65, 256] {
+            let error = apply(json!({"ids":ids,"max_concurrency":too_many}))
+                .await
+                .unwrap_err();
+            assert_eq!(error.status(), 400);
+            assert_eq!(rt.read("cx-a")["policy"]["maxConcurrency"], 2);
+        }
+        let set = apply(json!({"ids":ids,"max_concurrency":64,"max_sessions":0}))
+            .await
+            .unwrap();
+        assert_eq!(set["updated"], 4);
+        assert_eq!(rt.reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(rt.projections.load(Ordering::SeqCst), 2);
+        assert_eq!(rt.read("vm-8")["policy"]["maxSessions"], 0);
+        let reset = apply(json!({"ids":ids,"max_concurrency":null,"max_sessions":null}))
+            .await
+            .unwrap();
+        assert_eq!(reset["items"][1]["max_concurrency"], 9);
+        assert_eq!(reset["items"][1]["concurrency_override"], false);
+        assert_eq!(reset["items"][1]["max_sessions"], 11);
+        assert_eq!(reset["items"][1]["max_sessions_override"], false);
+        assert_eq!(rt.reloads.load(Ordering::SeqCst), 2);
+        assert_eq!(rt.projections.load(Ordering::SeqCst), 4);
+    }
 
     #[tokio::test]
     async fn delegated_supplier_catalog_excludes_endpoint_only_and_overlapping_sources() {

@@ -51,6 +51,9 @@ pub trait InferenceHost: Send + Sync {
     ) -> BoxFut<'a, ()>;
     /// `rustKernelHealth(exec, { timeoutMs })`.
     fn health<'a>(&'a self, vm: &'a Value, timeout_ms: u64) -> BoxFut<'a, Value>;
+    fn health_cache(&self) -> Option<&super::telemetry::WorkerHealthCache> {
+        None
+    }
     /// `wrapHopInflight(exec)`.
     fn hop_inflight(&self, vm: &Value) -> f64;
     /// `isOverlap()` (blue/green handover overlap).
@@ -523,15 +526,17 @@ pub async fn ensure_open_agy_kernel(
     root: &Path,
     env: &SlotEnv,
     vm: &Value,
+    routing: &Value,
     opts: &AttachOpts,
     force_restart: bool,
 ) -> Value {
     // The record on disk can be newer than the caller's copy (a sign-in that just finished).
     let current = kernel_vm(root, vm);
+    let routing_js = from_serde(routing);
     if let Err(error) = vm2_slot::kernel_config::write_open_agy_kernel_config(
         &root.to_string_lossy(),
         &from_serde(&current),
-        None,
+        Some(&routing_js),
         env,
     ) {
         return json!({ "ok": false, "code": "open_agy_config_failed", "error": error,
@@ -544,6 +549,16 @@ pub async fn ensure_open_agy_kernel(
     if !force_restart {
         let health = host.health(vm, 800).await;
         if runtime_ready(&health, opts.allow_missing_credential) {
+            if let Err(error) = super::gemini_docker::reconcile_kernel_concurrency(
+                root,
+                &current,
+                Some(&health),
+                host.health_cache(),
+            )
+            .await
+            {
+                tracing::warn!(vm = ?current["id"], %error, "could not reconcile already-running Open AGY kernel");
+            }
             return json!({ "ok": true, "engine": "open_agy", "action": "already-running" });
         }
     }
@@ -586,7 +601,7 @@ pub async fn ensure_slot_inference_runtime(
 ) -> Value {
     let js = from_serde(vm);
     if vm2_slot::kind::is_gemini_vm(&js) {
-        return ensure_open_agy_kernel(host, root, env, vm, opts, false).await;
+        return ensure_open_agy_kernel(host, root, env, vm, routing, opts, false).await;
     }
     let rjs = from_serde(routing);
     let dataplane = vm2_slot::engine::resolve_kernel_dataplane(&js, &rjs);
@@ -733,6 +748,29 @@ pub async fn attach_inference_runtime(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn open_agy_already_running_reconciles_even_when_config_is_current() {
+        use crate::cp_wire::gemini_docker::scale_tests::{Fixture, health};
+        let f = Fixture::new(false);
+        let host = StubCodexInferenceHost {
+            health: health(2),
+            ..Default::default()
+        };
+        let server = f.serve(12, false);
+        let result = ensure_open_agy_kernel(
+            &host,
+            &f.cx.project_root,
+            &f.cx.env,
+            &f.vm,
+            &(f.cx.routing)(),
+            &AttachOpts::default(),
+            false,
+        )
+        .await;
+        assert_eq!(result["action"], "already-running", "{result}");
+        server.await.unwrap();
+    }
 
     #[derive(Default)]
     struct StubCodexInferenceHost {

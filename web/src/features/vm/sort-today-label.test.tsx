@@ -2707,6 +2707,133 @@ describe('VM destructive action confirmations', () => {
     }
   })
 
+  it('Docker Gemini 调度弹窗提交自定义数字、优先级、工作日和权重，再全部恢复跟随', async () => {
+    const h = await setupStatefulQueryHarness()
+    const patchVm = vi.fn().mockResolvedValue({ ok: true })
+    vi.doMock('@/lib/api', async (original) => ({
+      ...(await original<typeof import('@/lib/api')>()),
+      patchVm,
+    }))
+    const { VmSchedulingEditor } = await import('./vm-scheduling')
+    const vm = {
+      id: 'vm-7',
+      platform: 'google',
+      runtime_type: 'docker',
+    } as const
+    const editor = () => h.render(VmSchedulingEditor, { vm })
+    const change = (label: string, value: unknown) => {
+      const input = findAll(
+        editor(),
+        (el) =>
+          el.props['aria-label'] === label ||
+          (el.props.label === label && 'options' in el.props)
+      )[0]
+      ;(input.props.onChange as (v: unknown) => void)(value)
+    }
+    try {
+      ;(
+        findAll(editor(), (el) => 'onClick' in el.props)[0].props
+          .onClick as () => void
+      )()
+      expect(
+        findAll(editor(), (el) => el.props.label === '每分钟请求数上限')
+      ).toHaveLength(0)
+      change('同时请求数自定义值', { target: { valueAsNumber: 37 } })
+      change('活跃对话窗口上限自定义值', { target: { valueAsNumber: 0 } })
+      change('调度优先级', 10)
+      change('同优先级权重常用值', 50)
+      const hours = findAll(editor(), (el) => el.props.label === '工作时段')[0]
+      ;(hours.props.onOwnChange as (v: boolean) => void)(true)
+      change('开工时间', { target: { value: '09:30' } })
+      change('工作日预设', 'weekday')
+      findByText(editor(), '保存').props.onClick()
+      const values = {
+        max_concurrency: 37,
+        max_sessions: 0,
+        schedule_level: 10,
+        weight: 50,
+        active_hours: { start: '09:30', end: '22:00', days: [1, 2, 3, 4, 5] },
+      }
+      await vi.waitFor(() =>
+        expect(patchVm).toHaveBeenCalledWith(vm.id, values)
+      )
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      const reopen = () =>
+        h.render(VmSchedulingEditor, {
+          vm: {
+            ...vm,
+            ...values,
+            concurrency_override: true,
+            max_sessions_override: true,
+            schedule_level_mode: 'manual',
+          },
+        })
+      ;(
+        findAll(reopen(), (el) => 'onClick' in el.props)[0].props
+          .onClick as () => void
+      )()
+      findByText(reopen(), '全部改回跟随').props.onClick()
+      findByText(reopen(), '保存').props.onClick()
+      await vi.waitFor(() =>
+        expect(patchVm).toHaveBeenLastCalledWith(vm.id, {
+          max_concurrency: null,
+          max_sessions: null,
+          schedule_level: null,
+          weight: null,
+          active_hours: null,
+        })
+      )
+    } finally {
+      h.unmount()
+    }
+  })
+
+  it('Docker Gemini 调度保存返回 502 时刷新列表、详情和仪表盘，并保留弹窗供重试', async () => {
+    const h = await setupStatefulQueryHarness()
+    const message = '调度配置已保存，内核并发同步失败，请重试'
+    const patchVm = vi.fn().mockRejectedValue(new ApiError(message, 502))
+    vi.doMock('@/lib/api', async (original) => ({
+      ...(await original<typeof import('@/lib/api')>()),
+      patchVm,
+    }))
+    const { VmSchedulingEditor } = await import('./vm-scheduling')
+    const vm = {
+      id: 'vm-7',
+      platform: 'google',
+      runtime_type: 'docker',
+      max_concurrency: 2,
+      concurrency_override: true,
+    } as const
+    const editor = () => h.render(VmSchedulingEditor, { vm })
+    const keys = [
+      ['panel', 'vms'],
+      ['panel', 'vm', vm.id],
+      ['panel', 'dashboard'],
+    ]
+    for (const key of keys) h.client.setQueryData(key, {})
+    try {
+      const open = findAll(editor(), (el) => 'onClick' in el.props)[0]
+      ;(open.props.onClick as () => void)()
+      const control = findAll(
+        editor(),
+        (el) => el.props.label === '同时请求数' && 'options' in el.props
+      )[0]
+      ;(control.props.onChange as (value: number) => void)(7)
+      findByText(editor(), '保存').props.onClick()
+      await vi.waitFor(() =>
+        expect(h.toastMock.error).toHaveBeenCalledWith(message)
+      )
+      await vi.waitFor(() => expect(h.client.isMutating()).toBe(0))
+      expect(patchVm).toHaveBeenCalledWith(vm.id, { max_concurrency: 7 })
+      for (const key of keys) {
+        expect(h.client.getQueryState(key)?.isInvalidated).toBe(true)
+      }
+      expect(findAll(editor(), (el) => el.props.open === true)).toHaveLength(1)
+    } finally {
+      h.unmount()
+    }
+  })
+
   it('调度配置开着时别处改过的设置，保存时不会写回旧值', async () => {
     const h = await setupStatefulQueryHarness()
     const patchVm = vi.fn().mockResolvedValue({ ok: true })

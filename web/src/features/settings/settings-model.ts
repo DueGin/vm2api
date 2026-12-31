@@ -634,6 +634,8 @@ export type CapacityStats = {
   failed: number
   /** 只有 Google 返回。 */
   gemini_synced?: boolean
+  /** Google 预览中待同步、应用后已同步的 Open AGY 内核数。 */
+  kernel_sync?: number
 }
 /** PUT 的回执。gemini_sync、kernel_persona、telemetry_sync 在 GET 里没有。 */
 export type RoutingReceipt = Obj & {

@@ -808,7 +808,7 @@ impl BodyFactory<'_> {
         // Every check that can refuse the create runs before anything is pinned or built
         // (Codex round 1 P1-4): a refusal leaves no spec copy and no computer behind.
         let schedule_bad = if gemini_create {
-            (has_conc && invalid(raw_conc, 1.0, 8.0))
+            (has_conc && invalid(raw_conc, 1.0, 64.0))
                 || (has_rpm && invalid(raw_rpm, 0.0, 1e6))
                 || (has_sess && invalid(raw_sess, 0.0, 256.0))
         } else if codex_create {
@@ -1118,7 +1118,13 @@ impl BodyFactory<'_> {
         }
         if !claude_create {
             let (def_conc, def_rpm, def_sess) = if gemini_create {
-                (2.0, 0.0, 2.0)
+                let routing_serde = crate::json_bridge::to_serde(&self.routing);
+                let row = vm2_core::routing::capacity::row(&routing_serde, "gemini_starter");
+                (
+                    row["max_concurrency"].as_f64().unwrap_or(2.0),
+                    0.0,
+                    row["max_sessions"].as_f64().unwrap_or(2.0),
+                )
             } else {
                 openai_quota_defaults(&self.routing)
             };

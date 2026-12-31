@@ -11,7 +11,7 @@ import {
 } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isDockerGeminiVm } from '@/lib/vm-kind'
 import {
   requestLimit,
   requestLimitNote,
@@ -74,6 +74,7 @@ import {
   overrideCount,
   patchOf,
   sortedDays,
+  slotWeight,
   type Draft,
   type Knob,
   type QuotaKey,
@@ -163,6 +164,7 @@ export function VmSchedulingBlock({
   rpm?: { n: number; max: number } | null
 }) {
   const codex = isCodexVm(vm)
+  const dockerGemini = isDockerGeminiVm(vm)
   const inherited = vm.scheduling_inherited
   const inf = conc?.inf ?? (Number(vm.inflight) || 0)
   const concMax = conc?.max ?? requestLimit(vm)
@@ -174,9 +176,15 @@ export function VmSchedulingBlock({
     : (vm.seats_max ?? vm.session_slots ?? '—')
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
-  const policy = codex
-    ? vm.openai_quota_inherited && { ...quotaBaseOf(vm), ...vm.quota_override }
-    : vm.quota_policy
+  const weight = slotWeight(vm)
+  const policy = dockerGemini
+    ? null
+    : codex
+      ? vm.openai_quota_inherited && {
+          ...quotaBaseOf(vm),
+          ...vm.quota_override,
+        }
+      : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
   const hasLevel = Number.isInteger(level) && level >= 1 && level <= 10
@@ -198,7 +206,7 @@ export function VmSchedulingBlock({
 
   return (
     <div className='space-y-2 rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2'>
-      {!codex && vm.warmup ? (
+      {!codex && !dockerGemini && vm.warmup ? (
         <div className='flex items-center justify-between gap-2 rounded-sm bg-sky-100 px-1.5 py-1 dark:bg-sky-400/10'>
           <div className='min-w-0 text-xs text-sky-900 dark:text-sky-300'>
             <strong>{warmupPhaseLabel[vm.warmup.phase]}</strong>
@@ -240,7 +248,7 @@ export function VmSchedulingBlock({
           >
             {custom ? `已自定义 ${custom} 项` : '全部跟随默认'}
           </div>
-          {!codex && canEdit && !vm.warmup ? (
+          {!codex && !dockerGemini && canEdit && !vm.warmup ? (
             <button
               type='button'
               className='shrink-0 rounded-[3px] border border-sky-400/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-300 dark:hover:bg-sky-400/10'
@@ -295,19 +303,21 @@ export function VmSchedulingBlock({
             .filter(Boolean)
             .join('；')}
         />
-        <Tile
-          label='每分钟请求数'
-          value={rpmMax ? `${rpmNow}/${rpmMax}` : '不限'}
-          own={vm.rpm_override}
-          title={
-            vm.rpm_override
-              ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
-              : codex
-                ? '跟随 OpenAI 全局默认'
-                : '跟随分档'
-          }
-        />
-        {codex ? null : (
+        {!dockerGemini && (
+          <Tile
+            label='每分钟请求数'
+            value={rpmMax ? `${rpmNow}/${rpmMax}` : '不限'}
+            own={vm.rpm_override}
+            title={
+              vm.rpm_override
+                ? `当前实例单独指定；${codex ? 'OpenAI 全局' : '分档'}值 ${inherited?.max_rpm || '不限'}`
+                : codex
+                  ? '跟随 OpenAI 全局默认'
+                  : '跟随分档'
+            }
+          />
+        )}
+        {codex || dockerGemini ? null : (
           <Tile
             label='会话占位上限'
             value={vm.session_slots ?? '—'}
@@ -320,40 +330,46 @@ export function VmSchedulingBlock({
           />
         )}
 
-        <Tile
-          label='主会话上限'
-          value={vm.max_primary_sessions ?? seatsMax}
-          own={vm.max_primary_sessions_override}
-          title={
-            vm.max_primary_sessions_override
-              ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
-              : '跟随全局；未设置全局时等于会话占位上限'
-          }
-        />
-
-        <div className='col-span-2'>
+        {dockerGemini ? null : (
           <Tile
-            label='每个主会话的子代理上限'
-            value={vm.max_subagents_per_session ?? '不限（共享主会话占位）'}
-            own={vm.max_subagents_per_session_override}
+            label='主会话上限'
+            value={vm.max_primary_sessions ?? seatsMax}
+            own={vm.max_primary_sessions_override}
             title={
-              vm.max_subagents_per_session_override
-                ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '不限'}`
-                : vm.max_subagents_per_session == null
-                  ? '跟随全局，留空时子代理并发仅受实例容量限制'
-                  : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
+              vm.max_primary_sessions_override
+                ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
+                : '跟随全局；未设置全局时等于会话占位上限'
             }
           />
-        </div>
-        {codex ? (
+        )}
+
+        {dockerGemini ? null : (
+          <div className='col-span-2'>
+            <Tile
+              label='每个主会话的子代理上限'
+              value={vm.max_subagents_per_session ?? '不限（共享主会话占位）'}
+              own={vm.max_subagents_per_session_override}
+              title={
+                vm.max_subagents_per_session_override
+                  ? `当前实例单独指定；全局 ${inherited?.max_subagents_per_session ?? '不限'}`
+                  : vm.max_subagents_per_session == null
+                    ? '跟随全局，留空时子代理并发仅受实例容量限制'
+                    : `跟随全局；每个主会话最多 ${vm.max_subagents_per_session} 个`
+              }
+            />
+          </div>
+        )}
+        {codex || dockerGemini ? (
           <Tile
             label='活跃对话窗口上限'
             value={vm.max_sessions ? vm.max_sessions : '不限'}
             own={vm.max_sessions_override}
             title={
               vm.max_sessions_override
-                ? `当前实例单独指定；全局 ${inherited?.max_sessions ?? '不限'}`
-                : '跟随 OpenAI 全局默认'
+                ? `当前实例单独指定；${dockerGemini ? '套餐默认值' : '全局'} ${inherited?.max_sessions || '不限'}`
+                : dockerGemini
+                  ? '跟随套餐默认值'
+                  : '跟随 OpenAI 全局默认'
             }
           />
         ) : null}
@@ -369,17 +385,8 @@ export function VmSchedulingBlock({
         />
         <Tile
           label='同级权重'
-          value={
-            typeof vm.weight === 'number' &&
-            Number.isInteger(vm.weight) &&
-            vm.weight >= SLOT_WEIGHT_MIN &&
-            vm.weight <= SLOT_WEIGHT_MAX
-              ? vm.weight
-              : DEFAULT_SLOT_WEIGHT
-          }
-          own={
-            typeof vm.weight === 'number' && vm.weight !== DEFAULT_SLOT_WEIGHT
-          }
+          value={weight.value}
+          own={weight.own}
           title='同优先级内按权重分配（1–100，默认 10）；不跨优先级倒挂'
         />
         <Tile
@@ -540,25 +547,54 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const [base, setBase] = useState(vm)
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
+  const dockerGemini = isDockerGeminiVm(vm)
+  const concSteps = dockerGemini
+    ? withCurrent(
+        CONC_STEPS.filter(([v]) => v >= 1),
+        10
+      )
+    : CONC_STEPS
+  const sessionsSteps = (
+    dockerGemini
+      ? [0, 1, 2, 4, 8, 10, 16, 20, 32, 64, 128, 256]
+      : [0, 1, 2, 4, 8, 16, 32, 64, 128, 256]
+  ).map((n): [number, string] => [n, n === 0 ? '不限' : String(n)])
   const inherited = vm.scheduling_inherited
-  const quotaBase = quotaBaseOf(vm)
+  const quotaBase = dockerGemini ? null : quotaBaseOf(vm)
 
   const save = useMutation({
     meta: { vmWrite: true },
     mutationFn: (body: VmPatch) => patchVm(vm.id, body),
-    onSuccess: async () => {
-      toast.success('调度配置已热更新')
+    onSuccess: () => toast.success('调度配置已热更新'),
+    onError: (error: Error) => toast.error(error.message || '更新失败'),
+    onSettled: async (_, error) => {
+      // 内核同步失败时，调度配置可能已经落盘。
       await Promise.all([
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
-      setOpen(false)
+      if (error === null) setOpen(false)
     },
-    onError: (error: Error) => toast.error(error.message || '更新失败'),
   })
 
   const submit = () => {
+    if (dockerGemini) {
+      for (const [knob, min, max, label] of [
+        [draft.conc, 1, 64, '同时请求数'],
+        [draft.sessions, 0, 256, '活跃对话窗口上限'],
+      ] as const) {
+        if (
+          knob.own &&
+          (!Number.isInteger(knob.value) ||
+            knob.value < min ||
+            knob.value > max)
+        ) {
+          toast.error(`${label}须为 ${min}–${max} 的整数`)
+          return
+        }
+      }
+    }
     // 退格清掉一段时 <input type=time> 给出 ''；草稿留空，到这里再拦。
     if (
       draft.hours.own &&
@@ -599,6 +635,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
       rpm: { ...draft.rpm, own: false },
       sessions: { ...draft.sessions, own: false },
       level: 'auto',
+      weight: { ...draft.weight, own: false },
       hours: { ...draft.hours, own: false },
       quota: Object.fromEntries(
         QUOTA_FIELDS.map(({ key }) => [
@@ -638,7 +675,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               <h4 className='text-xs font-medium text-muted-foreground'>
                 会话占位与流量
               </h4>
-              {codex ? null : (
+              {codex || dockerGemini ? null : (
                 <KnobRow
                   label='会话占位上限'
                   desc='控制每台 VM 的会话占位数。只有正在执行的会话占位，结束后立即释放；老会话回到原实例时可以超过上限，超出个数按套餐默认值。主会话与子代理共享一个会话占位。'
@@ -671,72 +708,78 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </KnobRow>
               )}
 
-              <KnobRow
-                label='主会话上限'
-                desc='每台 VM 同时占用的主会话数。留空全局时默认跟随会话占位上限。'
-                inheritedText={String(
-                  inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
-                )}
-                own={draft.primary.own}
-                onOwnChange={(own) =>
-                  setDraft({ ...draft, primary: { ...draft.primary, own } })
-                }
-                disabled={pending}
-              >
-                <FamilyLimitSelect
+              {dockerGemini ? null : (
+                <KnobRow
                   label='主会话上限'
-                  min={1}
-                  max={sessionLimitMax(codex)}
-                  value={draft.primary.value}
-                  onChange={(value) =>
-                    value != null &&
-                    setDraft({
-                      ...draft,
-                      primary: { own: true, value },
-                    })
+                  desc='每台 VM 同时占用的主会话数。留空全局时默认跟随会话占位上限。'
+                  inheritedText={String(
+                    inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
+                  )}
+                  own={draft.primary.own}
+                  onOwnChange={(own) =>
+                    setDraft({ ...draft, primary: { ...draft.primary, own } })
                   }
                   disabled={pending}
-                />
-              </KnobRow>
+                >
+                  <FamilyLimitSelect
+                    label='主会话上限'
+                    min={1}
+                    max={sessionLimitMax(codex)}
+                    value={draft.primary.value}
+                    onChange={(value) =>
+                      value != null &&
+                      setDraft({
+                        ...draft,
+                        primary: { own: true, value },
+                      })
+                    }
+                    disabled={pending}
+                  />
+                </KnobRow>
+              )}
 
-              <KnobRow
-                label='每个主会话的子代理上限'
-                desc='每个主会话可同时运行的子代理数。0 表示本机禁止子代理，留空时仅受实例容量限制。'
-                inheritedText={
-                  inherited?.max_subagents_per_session == null
-                    ? '不限（共享主会话占位）'
-                    : String(inherited.max_subagents_per_session)
-                }
-                own={draft.subagents.own}
-                onOwnChange={(own) =>
-                  setDraft({
-                    ...draft,
-                    subagents: { ...draft.subagents, own },
-                  })
-                }
-                disabled={pending}
-              >
-                <FamilyLimitSelect
+              {dockerGemini ? null : (
+                <KnobRow
                   label='每个主会话的子代理上限'
-                  min={0}
-                  max={sessionLimitMax(codex)}
-                  value={draft.subagents.value}
-                  onChange={(value) =>
-                    value != null &&
+                  desc='每个主会话可同时运行的子代理数。0 表示本机禁止子代理，留空时仅受实例容量限制。'
+                  inheritedText={
+                    inherited?.max_subagents_per_session == null
+                      ? '不限（共享主会话占位）'
+                      : String(inherited.max_subagents_per_session)
+                  }
+                  own={draft.subagents.own}
+                  onOwnChange={(own) =>
                     setDraft({
                       ...draft,
-                      subagents: { own: true, value },
+                      subagents: { ...draft.subagents, own },
                     })
                   }
                   disabled={pending}
-                />
-              </KnobRow>
+                >
+                  <FamilyLimitSelect
+                    label='每个主会话的子代理上限'
+                    min={0}
+                    max={sessionLimitMax(codex)}
+                    value={draft.subagents.value}
+                    onChange={(value) =>
+                      value != null &&
+                      setDraft({
+                        ...draft,
+                        subagents: { own: true, value },
+                      })
+                    }
+                    disabled={pending}
+                  />
+                </KnobRow>
+              )}
               <KnobRow
                 label='同时请求数'
                 desc={
-                  codex
-                    ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
-                    : '同时执行的请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。内核只开「会话占位上限 + 老会话可超出」个槽，设得更高不会生效。'
+                  dockerGemini
+                    ? '同时执行的 Gemini 请求数（1–64）；满了以后，新会话去别的账号，老会话在套餐额外保留额度内可继续进入。'
+                    : codex
+                      ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
+                      : '同时执行的请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。内核只开「会话占位上限 + 老会话可超出」个槽，设得更高不会生效。'
                 }
                 inheritedText={
                   inherited ? String(inherited.max_concurrency || '不限') : '—'
@@ -750,17 +793,45 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <ChipGroup
                   label='同时请求数'
                   value={draft.conc.value}
-                  options={withCurrent(CONC_STEPS, draft.conc.value)}
+                  options={
+                    dockerGemini
+                      ? concSteps
+                      : withCurrent(concSteps, draft.conc.value)
+                  }
                   onChange={(value) =>
                     setDraft({ ...draft, conc: { own: true, value } })
                   }
                   disabled={pending}
                 />
+                {dockerGemini && (
+                  <Input
+                    type='number'
+                    min={1}
+                    max={64}
+                    step={1}
+                    aria-label='同时请求数自定义值'
+                    className='h-8 w-24 font-mono tabular-nums'
+                    value={
+                      Number.isFinite(draft.conc.value) ? draft.conc.value : ''
+                    }
+                    disabled={pending}
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        conc: { own: true, value: event.target.valueAsNumber },
+                      })
+                    }
+                  />
+                )}
               </KnobRow>
-              {codex ? (
+              {codex || dockerGemini ? (
                 <KnobRow
                   label='活跃对话窗口上限'
-                  desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
+                  desc={
+                    dockerGemini
+                      ? '每个 Gemini 账号同时保留的活跃对话窗口；0 表示不限。选择「跟随」时按套餐默认值生效。'
+                      : '每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。窗口满了只拦新会话，老会话回来可以超出，个数和执行位相同。'
+                  }
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
                   }
@@ -773,15 +844,11 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   <ChipGroup
                     label='活跃对话窗口上限'
                     value={draft.sessions.value}
-                    options={withCurrent(
-                      [0, 1, 2, 4, 8, 16, 32, 64, 128, 256].map(
-                        (n): [number, string] => [
-                          n,
-                          n === 0 ? '不限' : String(n),
-                        ]
-                      ),
-                      draft.sessions.value
-                    )}
+                    options={
+                      dockerGemini
+                        ? sessionsSteps
+                        : withCurrent(sessionsSteps, draft.sessions.value)
+                    }
                     onChange={(value) =>
                       setDraft({
                         ...draft,
@@ -790,30 +857,57 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                     }
                     disabled={pending}
                   />
+                  {dockerGemini && (
+                    <Input
+                      type='number'
+                      min={0}
+                      max={256}
+                      step={1}
+                      aria-label='活跃对话窗口上限自定义值'
+                      className='h-8 w-24 font-mono tabular-nums'
+                      value={
+                        Number.isFinite(draft.sessions.value)
+                          ? draft.sessions.value
+                          : ''
+                      }
+                      disabled={pending}
+                      onChange={(event) =>
+                        setDraft({
+                          ...draft,
+                          sessions: {
+                            own: true,
+                            value: event.target.valueAsNumber,
+                          },
+                        })
+                      }
+                    />
+                  )}
                 </KnobRow>
               ) : null}
-              <KnobRow
-                label='每分钟请求数上限'
-                desc='每分钟请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。'
-                inheritedText={
-                  inherited ? String(inherited.max_rpm || '不限') : '—'
-                }
-                own={draft.rpm.own}
-                onOwnChange={(own) =>
-                  setDraft({ ...draft, rpm: { ...draft.rpm, own } })
-                }
-                disabled={pending}
-              >
-                <ChipGroup
+              {!dockerGemini && (
+                <KnobRow
                   label='每分钟请求数上限'
-                  value={draft.rpm.value}
-                  options={withCurrent(RPM_STEPS, draft.rpm.value)}
-                  onChange={(value) =>
-                    setDraft({ ...draft, rpm: { own: true, value } })
+                  desc='每分钟请求数。满了以后，新会话去别的账号，老会话按「原账号忙时」的设置处理。'
+                  inheritedText={
+                    inherited ? String(inherited.max_rpm || '不限') : '—'
+                  }
+                  own={draft.rpm.own}
+                  onOwnChange={(own) =>
+                    setDraft({ ...draft, rpm: { ...draft.rpm, own } })
                   }
                   disabled={pending}
-                />
-              </KnobRow>
+                >
+                  <ChipGroup
+                    label='每分钟请求数上限'
+                    value={draft.rpm.value}
+                    options={withCurrent(RPM_STEPS, draft.rpm.value)}
+                    onChange={(value) =>
+                      setDraft({ ...draft, rpm: { own: true, value } })
+                    }
+                    disabled={pending}
+                  />
+                </KnobRow>
+              )}
               <div className='space-y-2 rounded-lg border p-3'>
                 <div className='space-y-0.5'>
                   <Label>调度优先级</Label>
@@ -988,6 +1082,14 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </div>
               </KnobRow>
             </section>
+
+            {dockerGemini && (
+              <section className='flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3'>
+                <Label>所属分组池</Label>
+                <NodePoolBadges pools={vm.pools} maxVisible={3} />
+                <VmPoolMembershipEditor vm={vm} />
+              </section>
+            )}
 
             {!quotaBase ? null : (
               <section className='space-y-2'>

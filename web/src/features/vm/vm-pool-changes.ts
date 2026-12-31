@@ -4,7 +4,7 @@ import type {
   SchedulerPoolMember,
 } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
-import { isCodexVm } from '@/lib/vm-kind'
+import { isCodexVm, isGeminiVm } from '@/lib/vm-kind'
 import { getSchedulerPool, replacePoolMembers } from '@/features/pools/api'
 import {
   candidateMatchesProviderScope,
@@ -12,7 +12,7 @@ import {
 } from '@/features/pools/pool-rules'
 
 function nodeTypeOf(vm: Vm): PoolNodeType {
-  if (vm.gemini) return 'gemini_env'
+  if (isGeminiVm(vm)) return 'gemini_env'
   return isCodexVm(vm) ? 'codex_vm' : 'claude_vm'
 }
 

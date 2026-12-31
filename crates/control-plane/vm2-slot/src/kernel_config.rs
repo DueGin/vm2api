@@ -1996,10 +1996,10 @@ const OPEN_AGY_STRICT_SETTINGS_JSON: &str =
 pub fn write_open_agy_kernel_config(
     project_root: &str,
     vm: &JsValue,
-    _routing: Option<&JsValue>,
+    routing: Option<&JsValue>,
     env: &SlotEnv,
 ) -> Result<String, String> {
-    write_open_agy_files(project_root, vm, env, false)
+    write_open_agy_files(project_root, vm, routing, env, false)
         .map(|(kernel, _)| kernel.config_path)
         .map_err(|e| e.to_string())
 }
@@ -2007,6 +2007,7 @@ pub fn write_open_agy_kernel_config(
 fn write_open_agy_files(
     project_root: &str,
     vm: &JsValue,
+    routing: Option<&JsValue>,
     env: &SlotEnv,
     publish: bool,
 ) -> std::io::Result<(KernelWritten, String)> {
@@ -2114,11 +2115,12 @@ fn write_open_agy_files(
         &proxy_url
     }));
     let guest_home = slot_home(vm, &ModeOpts::default(), env);
-    let max_concurrency = get(vm.get("policy"), "maxConcurrency")
-        .and_then(JsValue::as_f64)
-        .filter(|n| n.is_finite())
-        .unwrap_or(2.0)
-        .clamp(1.0, 8.0) as u8;
+    let vm_serde = crate::json_bridge::to_serde(vm);
+    let routing_serde = routing
+        .map(crate::json_bridge::to_serde)
+        .unwrap_or(Value::Null);
+    let limits = vm2_core::routing::capacity::Capacity::resolve_gemini(&routing_serde, &vm_serde);
+    let max_concurrency = limits.gemini_kernel_max_concurrency();
     let installation_id = open_agy_installation_id(vm).unwrap_or(&generated_installation);
     // Pre-seed installation_id and strict settings.json at 0600 (slot-owned) before `agy models`,
     // `agy usage`, or any first turn runs, skipping rewrites when content/mode/owner already match.
@@ -2225,8 +2227,15 @@ pub fn write_kernel_config(
 ) -> std::io::Result<KernelWritten> {
     let record = record_on_disk.unwrap_or(vm);
     if is_gemini_vm(vm) || is_gemini_vm(record) {
-        return write_open_agy_files(ctx.project_root, vm, ctx.env, opts.publish)
-            .map(|(kernel, _)| kernel);
+        let resolved_routing = opts.routing.as_ref().or(ctx.routing_file);
+        return write_open_agy_files(
+            ctx.project_root,
+            vm,
+            resolved_routing,
+            ctx.env,
+            opts.publish,
+        )
+        .map(|(kernel, _)| kernel);
     }
     let vm_id = str_nullish(vm.get("id"));
     let home_dir = jspath::join(&[ctx.project_root, "vms", &vm_id, "cli-home"]);
@@ -2347,7 +2356,9 @@ pub fn write_worker_files(
         return Err(crate::socks::ProxyUrlError::Ipv6Disabled.into());
     }
     if is_gemini_vm(vm) || is_gemini_vm(record_on_disk.unwrap_or(vm)) {
-        let (kernel, token) = write_open_agy_files(ctx.project_root, vm, env, true)?;
+        let resolved_routing = opts.routing.as_ref().or(ctx.routing_file);
+        let (kernel, token) =
+            write_open_agy_files(ctx.project_root, vm, resolved_routing, env, true)?;
         return Ok(WorkerWritten {
             run_dir: kernel.run_dir.clone(),
             token,
@@ -2486,7 +2497,7 @@ mod tests {
         assert_eq!(account["netns_transparent_egress"], true);
         assert_eq!(account["oauth_proxy_required"], true);
         assert_eq!(account["enable_telemetry"], false);
-        assert_eq!(account["max_concurrency"], 8);
+        assert_eq!(account["max_concurrency"], 64);
         assert_eq!(account["expected_email"], "user@example.org");
         assert_eq!(account["proxy_id"], "proxy-3");
         assert_eq!(
@@ -2563,7 +2574,7 @@ mod tests {
         assert_eq!(with_binary["internal_token"], config["internal_token"]);
         assert_eq!(with_binary["accounts"], config["accounts"]);
         assert!(
-            !write_open_agy_files(root_str, &vm, &env, true)
+            !write_open_agy_files(root_str, &vm, None, &env, true)
                 .unwrap()
                 .0
                 .changed
@@ -2571,6 +2582,22 @@ mod tests {
         fs::write(bins.join("agy"), b"second").unwrap();
         write_open_agy_kernel_config(root_str, &vm, None, &env).unwrap();
         assert_eq!(read()["agy_sha256"], hex::encode(Sha256::digest(b"second")));
+
+        // Inherited plan capacity + sticky_overflow from routing.capacity_defaults.
+        let mut table = vm2_core::routing::capacity::STANDARD.clone();
+        table["gemini_pro"]["max_concurrency"] = json!(11);
+        table["gemini_pro"]["sticky_overflow"] = json!(3);
+        let routing = crate::json_bridge::from_serde(&json!({"capacity_defaults": table}));
+        let vm_pro = crate::json_bridge::from_serde(&json!({
+            "id": "vm-81", "platform": "google", "proxy_id": "proxy-3",
+            "policy": {"maxConcurrency": 2, "concurrencyOverride": false},
+            "open_agy": {"email": "user@example.org", "plan_id": "g1-pro-tier", "plan": "Google AI Pro"}
+        }));
+        write_open_agy_kernel_config(root_str, &vm_pro, Some(&routing), &env).unwrap();
+        let pro_cfg = read();
+        assert_eq!(pro_cfg["accounts"][0]["max_concurrency"], 14);
+        assert_eq!(pro_cfg["max_live_acp_sessions_per_account"], 4);
+
         fs::remove_dir_all(root).unwrap();
     }
 

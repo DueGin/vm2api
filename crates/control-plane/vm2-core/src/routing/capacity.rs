@@ -263,8 +263,8 @@ pub fn openai_key(vm: &Value) -> &'static str {
 }
 
 pub fn gemini_key(env: &Value) -> &'static str {
-    let id = first(env, &["/account/plan_id", "/plan_id"]);
-    let plan = first(env, &["/account/plan", "/plan"]);
+    let id = first(env, &["/account/plan_id", "/open_agy/plan_id", "/plan_id"]);
+    let plan = first(env, &["/account/plan", "/open_agy/plan", "/plan"]);
     match id.as_str() {
         "g1_ultra_tier" | "ultra_200" => "gemini_ultra_200",
         "g1_ultra_lite_tier" | "ultra_100" => "gemini_ultra_100",
@@ -282,12 +282,13 @@ pub fn gemini_key(env: &Value) -> &'static str {
 
 /// A false marker identifies a cached default. Older unmarked explicit numbers are
 /// conservatively pinned, even when equal to today's default.
-fn pinned<'a>(
+fn pinned_with_zero<'a>(
     vm: &'a Value,
     field: &str,
     camel: &str,
     flag: &str,
     flat_flag: &str,
+    allow_zero: bool,
 ) -> Option<&'a Value> {
     let policy = &vm["policy"];
     let marker = policy.get(flag).or_else(|| vm.get(flat_flag)).or_else(|| {
@@ -304,10 +305,26 @@ fn pinned<'a>(
         .into_iter()
         .flatten()
         .find(|v| {
-            v.as_f64().is_some_and(|n| {
-                n.fract() == 0. && (n > 0. || (n == 0. && field == "max_subagents_per_session"))
-            })
+            v.as_f64()
+                .is_some_and(|n| n.fract() == 0. && (n > 0. || (n == 0. && allow_zero)))
         })
+}
+
+fn pinned<'a>(
+    vm: &'a Value,
+    field: &str,
+    camel: &str,
+    flag: &str,
+    flat_flag: &str,
+) -> Option<&'a Value> {
+    pinned_with_zero(
+        vm,
+        field,
+        camel,
+        flag,
+        flat_flag,
+        field == "max_subagents_per_session",
+    )
 }
 
 pub struct Capacity<'a> {
@@ -384,6 +401,53 @@ impl<'a> Capacity<'a> {
         }
     }
 
+    pub fn resolve_gemini(routing: &'a Value, vm: &'a Value) -> Self {
+        let key = gemini_key(vm);
+        // Old Open AGY resets copied the starter pair but discarded both markers.
+        // Only infer inheritance for that shape. Explicit 2/2 and other unmarked
+        // limits (including zero unlimited sessions) must stay pinned.
+        let policy = &vm["policy"];
+        if policy["maxConcurrency"] == 2
+            && policy["maxSessions"] == 2
+            && ["concurrencyOverride", "sessionsOverride"]
+                .iter()
+                .all(|k| policy.get(*k).is_none_or(|v| v == false))
+            && [
+                "concurrency_override",
+                "max_concurrency_override",
+                "max_sessions_override",
+            ]
+            .iter()
+            .all(|k| vm.get(*k).is_none())
+        {
+            return Self {
+                defaults: row(routing, key),
+                concurrency: None,
+                sessions: None,
+                subagents: None,
+            };
+        }
+        Self {
+            defaults: row(routing, key),
+            concurrency: pinned(
+                vm,
+                "max_concurrency",
+                "maxConcurrency",
+                "concurrencyOverride",
+                "max_concurrency_override",
+            ),
+            sessions: pinned_with_zero(
+                vm,
+                "max_sessions",
+                "maxSessions",
+                "sessionsOverride",
+                "max_sessions_override",
+                true,
+            ),
+            subagents: None,
+        }
+    }
+
     /// Requests that returning sessions may run above the node's own limit.
     pub fn sticky_overflow(&self) -> u32 {
         overflow(&self.defaults)
@@ -392,6 +456,22 @@ impl<'a> Capacity<'a> {
     pub fn max_concurrency(&self) -> &Value {
         self.concurrency
             .unwrap_or(&self.defaults["max_concurrency"])
+    }
+
+    pub fn max_sessions(&self) -> &Value {
+        self.sessions.unwrap_or(&self.defaults["max_sessions"])
+    }
+
+    /// Kernel concurrency limit for an Open AGY Gemini slot: resolved `max_concurrency`
+    /// plus the plan's `sticky_overflow` headroom, clamped to the kernel's `1..=64` range.
+    pub fn gemini_kernel_max_concurrency(&self) -> u8 {
+        let base = self
+            .max_concurrency()
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| n.round().clamp(1.0, 64.0) as u32)
+            .unwrap_or(2);
+        base.saturating_add(self.sticky_overflow()).clamp(1, 64) as u8
     }
 
     pub fn project(&self, summary: &mut Value, codex: bool) {
@@ -553,5 +633,66 @@ mod tests {
         validate(&table).unwrap();
         upgrade(&mut table);
         assert_eq!(table["anthropic_pro"]["sticky_overflow"], 0);
+    }
+
+    #[test]
+    fn docker_open_agy_gemini_resolves_plan_defaults_overrides_and_kernel_headroom() {
+        let mut table = STANDARD.clone();
+        table["gemini_pro"]["max_concurrency"] = json!(7);
+        table["gemini_pro"]["max_sessions"] = json!(9);
+        table["gemini_pro"]["sticky_overflow"] = json!(3);
+        table["gemini_ultra_200"]["max_concurrency"] = json!(62);
+        table["gemini_ultra_200"]["sticky_overflow"] = json!(5);
+        let routing = json!({"capacity_defaults": table});
+
+        // Inherited Docker slot with stale cached policy numbers follows plan defaults.
+        let inherited = json!({
+            "open_agy": {"plan_id": "g1-pro-tier", "plan": "Google AI Pro"},
+            "policy": {
+                "maxConcurrency": 2,
+                "concurrencyOverride": false,
+                "maxSessions": 2,
+                "sessionsOverride": false
+            }
+        });
+        assert_eq!(gemini_key(&inherited), "gemini_pro");
+        let c = Capacity::resolve_gemini(&routing, &inherited);
+        assert!(c.concurrency.is_none());
+        assert!(c.sessions.is_none());
+        assert_eq!(c.max_concurrency(), &json!(7));
+        assert_eq!(c.max_sessions(), &json!(9));
+        assert_eq!(c.sticky_overflow(), 3);
+        assert_eq!(c.gemini_kernel_max_concurrency(), 10);
+
+        // Explicit overrides preserve custom numbers (including maxSessions = 0 unlimited)
+        // and still keep the plan's sticky_overflow headroom in the kernel cap.
+        let custom = json!({
+            "open_agy": {"plan": "Google AI Pro"},
+            "policy": {
+                "maxConcurrency": 12,
+                "concurrencyOverride": true,
+                "maxSessions": 0,
+                "sessionsOverride": true
+            }
+        });
+        let c = Capacity::resolve_gemini(&routing, &custom);
+        assert_eq!(c.concurrency, Some(&json!(12)));
+        assert_eq!(c.sessions, Some(&json!(0)));
+        assert_eq!(c.max_concurrency(), &json!(12));
+        assert_eq!(c.max_sessions(), &json!(0));
+        assert_eq!(c.gemini_kernel_max_concurrency(), 15);
+
+        // Kernel limit clamps base + sticky_overflow at 64.
+        let ultra = json!({
+            "open_agy": {"plan_id": "g1-ultra-tier"},
+            "policy": {"concurrencyOverride": false, "sessionsOverride": false}
+        });
+        let c = Capacity::resolve_gemini(&routing, &ultra);
+        assert_eq!(c.max_concurrency(), &json!(62));
+        assert_eq!(c.gemini_kernel_max_concurrency(), 64);
+
+        // Legacy Claude record with unmarked maxSessions=0 must NOT be pinned as session_slots=0.
+        let legacy_claude = json!({"policy": {"maxSessions": 0}});
+        assert!(claude_sessions(&legacy_claude).is_none());
     }
 }

@@ -51,9 +51,9 @@ pub fn gemini_turn_binding(env: &Value) -> Value {
                 .and_then(Value::as_str)
         })
         .map(str::trim);
-    if backend.is_some_and(|b| {
-        b.eq_ignore_ascii_case("open_agy") || b.eq_ignore_ascii_case("open-agy")
-    }) {
+    if backend
+        .is_some_and(|b| b.eq_ignore_ascii_case("open_agy") || b.eq_ignore_ascii_case("open-agy"))
+    {
         binding["kernel_backend"] = Value::String("open_agy".to_owned());
     }
     binding
@@ -99,7 +99,13 @@ pub fn build_gemini_node(
     }
     let e = Some(env);
     let node_key = format_node_key("gemini_env", &node_id);
-    let pref = ctx.prefs.get(&node_id).filter(|p| truthy(Some(p)));
+    // Docker slots own their scheduling policy, even when a host preference for
+    // the same id still exists.
+    let docker = crate::gemini_docker::is_docker_env(env);
+    let pref = ctx
+        .prefs
+        .get(&node_id)
+        .filter(|p| !docker && truthy(Some(p)));
     // `env?.owner_user_id ?? geminiOwnerMap?.get?.(node_id)`; the map keeps the last row per id.
     let mapped = ctx.owners.and_then(|o| {
         o.iter()
@@ -120,7 +126,11 @@ pub fn build_gemini_node(
         let own = prop(e, key).filter(|_| prop(e, marker) != Some(&Value::Bool(false)));
         clamp_int(
             own.or_else(|| prop(pref, key)),
-            1.0,
+            if docker && key == "max_sessions" {
+                0.0
+            } else {
+                1.0
+            },
             max,
             defaults[key].as_f64().expect("validated capacity"),
         )

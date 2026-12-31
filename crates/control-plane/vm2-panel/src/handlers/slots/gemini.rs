@@ -4,7 +4,7 @@
 //! A Gemini slot has neither, so its own fields are laid over their output. The account is under
 //! `open_agy`; `gemini` stays reserved for environments of the host daemon.
 
-use super::js::{at, coalesce, num, number_or0, or_null, path, truthy};
+use super::js::{at, num, number_or0, or_null, path, truthy};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 use vm2_catalog::gemini_policy::catalog::{
@@ -34,10 +34,6 @@ static SECRET_REDACT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     ))
     .expect("static regex")
 });
-
-/// The limits a slot is created with.
-pub(crate) const DEFAULT_CONCURRENCY: u32 = 2;
-pub(crate) const DEFAULT_SESSIONS: u32 = 2;
 
 pub fn is_gemini_vm_val(vm: &Value) -> bool {
     vm2_slot::kind::is_gemini_vm(&vm2_slot::json_bridge::from_serde(vm))
@@ -572,15 +568,9 @@ fn authorized(vm: &Value) -> bool {
 }
 
 /// Lay the Gemini fields over `summarize_vm`'s output.
-pub fn overlay_summary(out: &mut Value, vm: &Value, now_ms: i64) {
-    let policy = vm.get("policy");
-    let limit = |key: &str, default: u32| {
-        coalesce(&[at(policy, key)])
-            .filter(|v| v.is_number())
-            .cloned()
-            .unwrap_or(json!(default))
-    };
-    let set = |key: &str| at(policy, key) == Some(&json!(true));
+pub fn overlay_summary(out: &mut Value, vm: &Value, routing: Option<&Value>, now_ms: i64) {
+    let routing = routing.unwrap_or(&Value::Null);
+    let limits = vm2_core::routing::capacity::Capacity::resolve_gemini(routing, vm);
     let open_agy = public_open_agy(vm, now_ms);
     let windows = quota_window_fields(Some(&open_agy), now_ms);
     let mut fields = json!({
@@ -596,17 +586,18 @@ pub fn overlay_summary(out: &mut Value, vm: &Value, now_ms: i64) {
         "can_claude_reset": false,
         "account_uuid": null,
         "account_tier": null,
-        "max_concurrency": limit("maxConcurrency", DEFAULT_CONCURRENCY),
-        "max_concurrency_override": set("concurrencyOverride"),
-        "max_sessions": limit("maxSessions", DEFAULT_SESSIONS),
-        "max_sessions_override": set("sessionsOverride"),
+        "max_concurrency": limits.max_concurrency().clone(),
+        "max_concurrency_override": limits.concurrency.is_some(),
+        "weight_override": vm["policy"]["weightPinned"] == true || super::summary::effective_slot_weight(vm.get("policy")) != 10,
+        "max_sessions": limits.max_sessions().clone(),
+        "max_sessions_override": limits.sessions.is_some(),
         "session_slots": null,
         "session_slots_override": false,
         "max_subagents_per_session": null,
         "scheduling_inherited": {
-            "max_concurrency": DEFAULT_CONCURRENCY,
+            "max_concurrency": limits.defaults["max_concurrency"].clone(),
             "max_rpm": 0,
-            "max_sessions": DEFAULT_SESSIONS,
+            "max_sessions": limits.defaults["max_sessions"].clone(),
             "session_slots": null,
         },
         "warmup": null,
@@ -657,6 +648,8 @@ pub fn overlay_view(out: &mut Value, v: &Value, live: Option<&Value>, now_ms: i6
         "has_token",
         "has_refresh",
         "max_concurrency",
+        "max_concurrency_override",
+        "weight_override",
         "max_sessions",
         "max_sessions_override",
         "session_slots",
@@ -1019,6 +1012,60 @@ mod tests {
             summary["open_agy"]["models"],
             json!(["gemini-4-neon", "gemini-3.1-flash-image"])
         );
-        assert_eq!(summary["open_agy"]["quota_status"]["snapshot_state"], "fresh");
+        assert_eq!(
+            summary["open_agy"]["quota_status"]["snapshot_state"],
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn docker_gemini_summary_and_view_resolve_plan_capacity_from_routing() {
+        let mut table = vm2_core::routing::capacity::STANDARD.clone();
+        table["gemini_pro"]["max_concurrency"] = json!(9);
+        table["gemini_pro"]["max_sessions"] = json!(11);
+        let routing = json!({"capacity_defaults": table});
+
+        let mut inherited = slot();
+        inherited["open_agy"]["plan"] = json!("Google AI Pro");
+        inherited["open_agy"]["plan_id"] = json!("g1-pro-tier");
+        inherited["policy"] = json!({
+            "maxConcurrency": 2,
+            "concurrencyOverride": false,
+            "maxSessions": 2,
+            "sessionsOverride": false
+        });
+        let summary =
+            super::super::summary::summarize_vm_with_routing(&inherited, 0.0, Some(&routing));
+        let inputs = ListInputs {
+            routing: routing.clone(),
+            ..ListInputs::default()
+        };
+        let view = enrich_vm(&summary, &inputs, "admin", 0.0);
+        for doc in [&summary, &view] {
+            assert_eq!(doc["max_concurrency"], 9);
+            assert_eq!(doc["max_concurrency_override"], false);
+            assert_eq!(doc["max_sessions"], 11);
+            assert_eq!(doc["max_sessions_override"], false);
+            assert_eq!(doc["scheduling_inherited"]["max_concurrency"], 9);
+            assert_eq!(doc["scheduling_inherited"]["max_sessions"], 11);
+        }
+        assert_eq!(view["concurrency_override"], false);
+
+        // Explicit maxSessions = 0 (unlimited) stays overridden and shows plan default in inherited.
+        let mut custom = inherited;
+        custom["policy"]["maxConcurrency"] = json!(15);
+        custom["policy"]["concurrencyOverride"] = json!(true);
+        custom["policy"]["maxSessions"] = json!(0);
+        custom["policy"]["sessionsOverride"] = json!(true);
+        let summary =
+            super::super::summary::summarize_vm_with_routing(&custom, 0.0, Some(&routing));
+        let view = enrich_vm(&summary, &inputs, "admin", 0.0);
+        assert_eq!(view["max_concurrency"], 15);
+        assert_eq!(view["concurrency_override"], true);
+        assert_eq!(view["max_concurrency_override"], true);
+        assert_eq!(view["max_sessions"], 0);
+        assert_eq!(view["max_sessions_override"], true);
+        assert_eq!(view["scheduling_inherited"]["max_concurrency"], 9);
+        assert_eq!(view["scheduling_inherited"]["max_sessions"], 11);
     }
 }

@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use vm2_hostports::BoxFut;
 use vm2_panel::handlers::slots::credw::port::CodexCredError as CredError;
+use vm2_schedcfg::gemini_docker::auth_state;
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsObject, JsValue};
 use vm2_slot::json_bridge::{from_serde, to_serde};
@@ -1543,6 +1544,8 @@ pub struct DockerGemini {
     pub guest: Arc<dyn SlotGuest>,
     pub project_root: PathBuf,
     pub env: SlotEnv,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub health: Option<Arc<crate::cp_wire::telemetry::WorkerHealthCache>>,
     pub on_resync: super::slots::ResyncCallback,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -1702,14 +1705,21 @@ impl DockerGemini {
             .ok_or_else(|| CredError::new(404, "vm_not_found", "vm not found"))
     }
 
-    /// Rewrite kernel.json; `true` when the kernel must be restarted to follow it.
+    /// Rewrite kernel.json and report changes that require a restart. The warm-session
+    /// budget is derived from concurrency and can wait for the next natural start.
     fn write_config(&self, vm: &Value) -> Result<bool, String> {
         let js = from_serde(vm);
         let id = vm["id"].as_str().unwrap_or_default();
         let path = vm2_slot::naming::slot_paths(&self.root(), id, &js, &self.env).kernel_config;
-        let before = std::fs::read(&path).ok();
-        vm2_slot::kernel_config::write_open_agy_kernel_config(&self.root(), &js, None, &self.env)?;
-        Ok(before != std::fs::read(&path).ok())
+        let before = restart_settings(&path);
+        let routing_js = from_serde(&(self.routing)());
+        vm2_slot::kernel_config::write_open_agy_kernel_config(
+            &self.root(),
+            &js,
+            Some(&routing_js),
+            &self.env,
+        )?;
+        Ok(before.is_none() || before != restart_settings(&path))
     }
 
     fn stored(&self, vm: &Value) -> Option<(StoredCredential, Value)> {
@@ -1896,6 +1906,7 @@ impl DockerGemini {
             last_error = Some("凭据缺少可用的 OAuth token，请重新授权".to_owned());
         }
         let now = (self.now_ms)();
+        let routing_doc = (self.routing)();
         let vm = self
             .patch(id, |record, agy| {
                 let generation = agy.get("credential_generation").and_then(JsValue::as_f64);
@@ -1937,6 +1948,7 @@ impl DockerGemini {
                         agy.set("project_id", pid);
                     }
                 }
+                sync_inherited_policy(&routing_doc, record, agy);
                 set_checked(agy, now, last_error.as_deref());
                 record.remove("auto_stop");
                 vm2_slot::schedule_state::migrate_schedule_record(record);
@@ -2046,6 +2058,7 @@ impl DockerGemini {
             .and_then(|p| p.code_assist.as_ref())
             .and_then(|ca| ca.project_id.clone())
             .or_else(|| self.cached_project_id(&vm));
+        let routing_doc = (self.routing)();
         let vm = self
             .patch(id, |record, agy| {
                 // Only `agy` can say that a login ended; a probe that failed otherwise cannot.
@@ -2082,6 +2095,7 @@ impl DockerGemini {
                 if account_probe.is_none() {
                     set_models(agy, &models, false);
                 }
+                sync_inherited_policy(&routing_doc, record, agy);
                 set_checked(agy, now, last_error.as_deref());
                 if signed_out {
                     agy.set("runtime_ready", false);
@@ -2092,7 +2106,7 @@ impl DockerGemini {
                 }
             })
             .await?;
-        let changed = self
+        let restart_required = self
             .write_config(&vm)
             .map_err(|e| CredError::new(500, "open_agy_config_failed", e))?;
         if !running || signed_out {
@@ -2103,17 +2117,26 @@ impl DockerGemini {
         // New settings can wait for the next start; neither active turns nor parked tool
         // continuations can survive a kernel restart.
         let busy = kernel_pool_busy(&health);
-        let vm = if !up || (changed && !busy) {
+        let vm = if !up || (restart_required && !busy) {
             self.start_kernel(id, vm).await?
         } else {
+            if let Err(error) = reconcile_kernel_concurrency(
+                &self.project_root,
+                &vm,
+                Some(&health),
+                self.health.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!(vm = %id, %error, "could not reconcile Open AGY concurrency after refresh");
+            }
             self.patch(id, |_, agy| agy.set("runtime_ready", true))
                 .await?
         };
         Ok(account(vm, false))
     }
 
-    /// Leader background quota refresh: re-read usage + Code Assist on the slot queue and patch
-    /// the record only. Never stops, writes config for, or restarts the running kernel.
+    /// Quota probes also repair old kernel limits and retry unsuccessful live scales.
     pub async fn probe_quota(&self, vm_id: &str) -> Result<Account, CredError> {
         let (cx, id) = (self.clone(), vm_id.to_owned());
         self.on_queue(vm_id, async move { cx.probe_quota_locked(&id).await })
@@ -2131,6 +2154,7 @@ impl DockerGemini {
             .probe_after_models(&vm, Some(&models_probe), None)
             .await;
         let email = probe.email.clone();
+        let routing_doc = (self.routing)();
         let vm = self
             .patch(id, |record, agy| {
                 if let Some(found) = email.as_deref() {
@@ -2152,8 +2176,27 @@ impl DockerGemini {
                     &probe.usage,
                     probe.code_assist.as_ref(),
                 );
+                sync_inherited_policy(&routing_doc, record, agy);
             })
             .await?;
+        // Avoid projecting unrelated account/proxy changes on a routine poll. A mismatched
+        // file can also come from a pre-upgrade slot whose plan was already known.
+        let paths = vm2_kernelops::health::kernel_paths(&vm2_kernelops::health::KernelExec::new(
+            &self.project_root,
+            &vm,
+        ));
+        let target = vm2_core::routing::capacity::Capacity::resolve_gemini(&routing_doc, &vm)
+            .gemini_kernel_max_concurrency();
+        if configured_limit(&paths) != Some(target.into())
+            && let Err(error) = self.write_config(&vm)
+        {
+            tracing::warn!(vm = %id, %error, "could not write Open AGY kernel.json after quota probe");
+        } else if let Err(error) =
+            reconcile_kernel_concurrency(&self.project_root, &vm, None, self.health.as_deref())
+                .await
+        {
+            tracing::warn!(vm = %id, %error, "could not reconcile Open AGY concurrency after quota probe");
+        }
         Ok(account(vm, false))
     }
 
@@ -2178,24 +2221,159 @@ impl DockerGemini {
     }
 }
 
+fn restart_settings(path: &str) -> Option<Value> {
+    let mut value: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    value
+        .as_object_mut()?
+        .remove("max_live_acp_sessions_per_account");
+    value
+        .pointer_mut("/accounts/0")?
+        .as_object_mut()?
+        .remove("max_concurrency");
+    Some(value)
+}
+
+fn configured_limit(paths: &vm2_kernelops::health::KernelPaths) -> Option<u64> {
+    let bytes = std::fs::read(paths.config_path.as_ref()?).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .pointer("/accounts/0/max_concurrency")?
+        .as_u64()
+        .filter(|n| (1..=64).contains(n))
+}
+
+fn confirmed_limit(
+    paths: &vm2_kernelops::health::KernelPaths,
+    vm: &Value,
+    live: Option<&Value>,
+    cache: Option<&super::telemetry::WorkerHealthCache>,
+) -> Option<u64> {
+    if !paths.socket_path.as_ref()?.exists() {
+        return None;
+    }
+    let cached;
+    let health = match live {
+        Some(health) => health,
+        None => {
+            cached = cache?.get(vm["id"].as_str()?)?;
+            if vm2_jscompat::time::now_millis() - cached.at_ms
+                > crate::wiring::DOCKER_GEMINI_HEALTH_MAX_AGE_MS
+                || cached.value["ok"] != true
+                || cached.value["ready"] == false
+            {
+                return None;
+            }
+            &cached.value
+        }
+    };
+    health.pointer("/pool/max_concurrency")?.as_u64()
+}
+
+/// Preview includes outdated files and unconfirmed live limits. Before sign-in,
+/// a running container only needs a live update if a kernel is listening.
+pub(super) async fn kernel_needs_sync(
+    root: &Path,
+    vm: &Value,
+    target: u64,
+    cache: &super::telemetry::WorkerHealthCache,
+) -> bool {
+    let paths =
+        vm2_kernelops::health::kernel_paths(&vm2_kernelops::health::KernelExec::new(root, vm));
+    if configured_limit(&paths) != Some(target) {
+        return true;
+    }
+    if vm["status"] != "running" || confirmed_limit(&paths, vm, None, Some(cache)) == Some(target) {
+        return false;
+    }
+    if auth_state(vm) == "authorized" {
+        return true;
+    }
+    // A running container can be waiting for sign-in. A leftover socket file alone
+    // does not mean a kernel is listening and needs a live update.
+    let Some(socket) = paths.socket_path.filter(|p| p.exists()) else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::net::UnixStream::connect(socket)
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// A fresh live answer takes precedence over the cached probe, including when a
+/// kernel has just started and the persisted slot status still says stopped.
+pub(super) async fn reconcile_kernel_concurrency(
+    root: &Path,
+    vm: &Value,
+    live: Option<&Value>,
+    cache: Option<&super::telemetry::WorkerHealthCache>,
+) -> Result<(), String> {
+    if live.is_none() && vm["status"] != "running" {
+        return Ok(());
+    }
+    let paths =
+        vm2_kernelops::health::kernel_paths(&vm2_kernelops::health::KernelExec::new(root, vm));
+    let target = configured_limit(&paths).ok_or("missing valid max_concurrency in kernel.json")?;
+    let confirmed = confirmed_limit(&paths, vm, live, cache);
+    if live.is_some()
+        && let (Some(cache), Some(id)) = (cache, vm["id"].as_str())
+    {
+        // A stale cache claiming the target must not suppress retries after a failed /scale.
+        if let Some(limit) = confirmed {
+            cache.update_open_agy_max_concurrency(id, limit);
+        } else {
+            cache.forget(id);
+        }
+    }
+    if confirmed == Some(target) {
+        return Ok(());
+    }
+    let mut running;
+    let vm = if vm["status"] == "running" {
+        vm
+    } else {
+        running = vm.clone();
+        running["status"] = json!("running");
+        &running
+    };
+    match scale_kernel_and_refresh_health(root, vm, cache).await? {
+        Some(actual) if actual == target => Ok(()),
+        Some(actual) => Err(format!("kernel applied {actual}, expected {target}")),
+        // Until sign-in starts the kernel, the validated file is the effective configuration.
+        None if auth_state(vm) != "authorized" => Ok(()),
+        None => Err("Open AGY kernel socket is not ready".into()),
+    }
+}
+
 /// Tell a running kernel its new concurrency, so a limit change does not cut the turns in
 /// progress. A kernel that is down reads kernel.json when it starts.
-pub async fn scale_kernel(project_root: &Path, vm: &Value) {
+///
+/// Returns `Ok(None)` when the slot is stopped or has no running kernel socket; `Ok(Some(applied))`
+/// when the kernel confirmed the new concurrency; `Err` when a running kernel could not be scaled.
+pub async fn scale_kernel(project_root: &Path, vm: &Value) -> Result<Option<u64>, String> {
+    if vm.get("status").and_then(Value::as_str) != Some("running") {
+        return Ok(None);
+    }
     let exec = vm2_kernelops::health::KernelExec::new(project_root, vm);
     let paths = vm2_kernelops::health::kernel_paths(&exec);
-    let Some(socket) = paths.socket_path.filter(|s| s.exists()) else {
-        return;
+    let Some(socket) = paths.socket_path.as_ref().filter(|s| s.exists()) else {
+        return Ok(None);
     };
-    let read = |p: Option<PathBuf>| p.and_then(|p| std::fs::read_to_string(p).ok());
-    let token = read(paths.token_path).unwrap_or_default();
-    let config = read(paths.config_path).unwrap_or_default();
-    let config: Value = serde_json::from_str(&config).unwrap_or_default();
-    let limit = &config["accounts"][0]["max_concurrency"];
+    let Some(limit) = configured_limit(&paths) else {
+        return Err("missing valid max_concurrency in kernel.json".to_owned());
+    };
+    let token = paths
+        .token_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let id = vm["id"].as_str().unwrap_or_default();
     let step = Some(Duration::from_secs(2));
-    let sent = vm2_sched_helpers::dataplane::uds::KernelClient::default()
+    let mut resp = match vm2_sched_helpers::dataplane::uds::KernelClient::default()
         .request(
-            &socket,
+            socket,
             http::Method::POST,
             &format!("/internal/v1/accounts/{id}/scale"),
             &[("x-kin-internal-token", token.trim().to_owned())],
@@ -2203,10 +2381,97 @@ pub async fn scale_kernel(project_root: &Path, vm: &Value) {
             step,
             step,
         )
-        .await;
-    if let Err(error) = sent {
-        tracing::warn!(vm = %id, ?error, "could not scale the Open AGY kernel");
+        .await
+    {
+        Ok(resp) => resp,
+        Err(error) => {
+            if auth_state(vm) != "authorized"
+                && error.kind == vm2_sched_helpers::dataplane::uds::TransportKind::Connect
+            {
+                return Ok(None);
+            }
+            return Err(format!("scale request failed: {error}"));
+        }
+    };
+    let body_bytes = resp
+        .body
+        .collect(64 * 1024)
+        .await
+        .map_err(|error| format!("scale response read failed: {error}"))?;
+    if !resp.status.is_success() {
+        return Err(format!(
+            "scale HTTP {}: {}",
+            resp.status.as_u16(),
+            String::from_utf8_lossy(&body_bytes)
+        ));
     }
+    let body: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|error| format!("scale response invalid json: {error}"))?;
+    if body.get("ok") != Some(&Value::Bool(true)) {
+        return Err(format!("scale rejected: {body}"));
+    }
+    let applied = body
+        .get("max_concurrency")
+        .and_then(Value::as_u64)
+        .ok_or("scale did not confirm max_concurrency")?;
+    Ok(Some(applied))
+}
+
+/// Live-scale a running Docker Open AGY kernel and immediately mirror the applied limit into the
+/// control-plane [`WorkerHealthCache`] so the next telemetry tick updates `effective_max_concurrency`.
+pub async fn scale_kernel_and_refresh_health(
+    project_root: &Path,
+    vm: &Value,
+    health: Option<&crate::cp_wire::telemetry::WorkerHealthCache>,
+) -> Result<Option<u64>, String> {
+    let applied = scale_kernel(project_root, vm).await?;
+    if let (Some(limit), Some(cache), Some(id)) =
+        (applied, health, vm.get("id").and_then(Value::as_str))
+    {
+        cache.update_open_agy_max_concurrency(id, limit);
+    }
+    Ok(applied)
+}
+
+/// Keep inherited `policy.maxConcurrency` / `maxSessions` aligned with the slot's detected plan.
+pub(super) fn sync_inherited_policy(
+    routing: &Value,
+    record: &mut JsObject,
+    agy: &JsObject,
+) -> bool {
+    let mut probe = to_serde(&JsValue::Object(record.clone()));
+    probe["open_agy"] = to_serde(&JsValue::Object(agy.clone()));
+    let limits = vm2_core::routing::capacity::Capacity::resolve_gemini(routing, &probe);
+    let mut policy = record
+        .get("policy")
+        .and_then(JsValue::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed = false;
+    if limits.concurrency.is_none() {
+        let next = from_serde(&limits.defaults["max_concurrency"]);
+        if policy.get("maxConcurrency") != Some(&next)
+            || policy.get("concurrencyOverride") != Some(&JsValue::Bool(false))
+        {
+            policy.set("maxConcurrency", next);
+            policy.set("concurrencyOverride", false);
+            changed = true;
+        }
+    }
+    if limits.sessions.is_none() {
+        let next = from_serde(&limits.defaults["max_sessions"]);
+        if policy.get("maxSessions") != Some(&next)
+            || policy.get("sessionsOverride") != Some(&JsValue::Bool(false))
+        {
+            policy.set("maxSessions", next);
+            policy.set("sessionsOverride", false);
+            changed = true;
+        }
+    }
+    if changed {
+        record.set("policy", policy);
+    }
+    changed
 }
 
 fn set_account(record: &mut JsObject, agy: &mut JsObject, email: Option<&str>) {
@@ -2391,6 +2656,265 @@ fn account(vm: Value, swapped: bool) -> Account {
             .collect(),
         swapped,
         vm,
+    }
+}
+
+#[cfg(test)]
+pub(super) mod scale_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    pub fn health(limit: u64) -> Value {
+        json!({"ok":true,"ready":true,"engine":"open_agy","pool":{"max_concurrency":limit,"active_slots":0}})
+    }
+    struct Guest(Arc<AtomicUsize>);
+    impl SlotGuest for Guest {
+        fn running<'a>(&'a self, _: &'a Value) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn models<'a>(&'a self, _: &'a Value) -> BoxFut<'a, ModelProbe> {
+            Box::pin(async { ModelProbe::Models(vec!["gemini-3-pro".into()]) })
+        }
+        fn stop_kernel<'a>(&'a self, _: &'a Value) -> BoxFut<'a, Result<(), String>> {
+            unreachable!()
+        }
+        fn health<'a>(&'a self, _: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async { health(2) })
+        }
+        fn restart_kernel<'a>(&'a self, _: &'a Value) -> BoxFut<'a, Value> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { json!({"ok":true}) })
+        }
+        fn code_assist_probe<'a>(
+            &'a self,
+            _: &'a Value,
+            _: &'a str,
+            _: bool,
+            _: Option<&'a str>,
+        ) -> BoxFut<'a, CodeAssistProbe> {
+            Box::pin(async {
+                CodeAssistProbe {
+                    plan_id: Some("g1-pro-tier".into()),
+                    load_ok: true,
+                    ..Default::default()
+                }
+            })
+        }
+    }
+    pub struct Fixture {
+        pub cx: DockerGemini,
+        pub vm: Value,
+        pub config: PathBuf,
+        restarts: Arc<AtomicUsize>,
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.cx.project_root);
+        }
+    }
+    impl Fixture {
+        pub fn new(custom: bool) -> Self {
+            Self::with_auth(custom, "authorized")
+        }
+        pub fn with_auth(custom: bool, auth: &str) -> Self {
+            // macOS limits a UDS path to 104 bytes.
+            let root =
+                Path::new("/tmp").join(format!("agy-{}", vm2_slot::util::random_hex(8).unwrap()));
+            std::fs::create_dir_all(root.join("vms/vm-7/run")).unwrap();
+            let vm = json!({"id":"vm-7","platform":"google","runtime":{"type":"docker"},"status":"running",
+                "open_agy":{"auth_state":auth,"plan_id":"g1-pro-tier"},
+                "policy":{"maxConcurrency":9,"maxSessions":11,"concurrencyOverride":custom,"sessionsOverride":custom}});
+            std::fs::write(root.join("vms/vm-7.json"), vm.to_string()).unwrap();
+            let mut table = vm2_core::routing::capacity::STANDARD.clone();
+            table["gemini_pro"]["max_concurrency"] = json!(9);
+            table["gemini_pro"]["max_sessions"] = json!(11);
+            table["gemini_pro"]["sticky_overflow"] = json!(3);
+            let routing = json!({"capacity_defaults":table});
+            let restarts = Arc::new(AtomicUsize::new(0));
+            let cx = DockerGemini {
+                lifecycle: crate::codex_supervisor::test_slot_lifecycle(&root),
+                guest: Arc::new(Guest(restarts.clone())),
+                project_root: root.clone(),
+                env: SlotEnv::empty(),
+                routing: Arc::new(move || routing.clone()),
+                health: Some(Arc::default()),
+                on_resync: Arc::new(|_| {}),
+                now_ms: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
+            };
+            if auth == "authorized" {
+                write_credential(
+                    &cx.root(),
+                    &from_serde(&vm),
+                    &cx.env,
+                    false,
+                    &json!({"token":{"access_token":"test-only"}}).to_string(),
+                )
+                .unwrap();
+            }
+            cx.write_config(&vm).unwrap();
+            let now = vm2_jscompat::time::now_millis();
+            cx.health.as_ref().unwrap().record(
+                "vm-7",
+                vm2_schedcfg::gate::DataPath::Local,
+                health(2),
+                now,
+                now,
+                3000,
+                15000.0,
+            );
+            Self {
+                cx,
+                vm,
+                config: root.join("vms/vm-7/run/kernel.json"),
+                restarts,
+            }
+        }
+        pub fn config_json(&self) -> Value {
+            serde_json::from_slice(&std::fs::read(&self.config).unwrap()).unwrap()
+        }
+        pub fn serve(&self, limit: u64, fail_first: bool) -> tokio::task::JoinHandle<()> {
+            let listener = UnixListener::bind(self.config.with_file_name("kernel.sock")).unwrap();
+            tokio::spawn(async move {
+                for attempt in 0..=usize::from(fail_first) {
+                    let (mut socket, _) =
+                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                            .await
+                            .expect("expected /scale")
+                            .unwrap();
+                    let mut req = String::new();
+                    let mut buf = [0; 4096];
+                    while !req.ends_with('}') {
+                        let n = socket.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    assert!(req.contains("POST /internal/v1/accounts/vm-7/scale "));
+                    assert!(
+                        req.ends_with(&json!({"max_concurrency":limit}).to_string()),
+                        "{req}"
+                    );
+                    let status = if attempt == 0 && fail_first {
+                        "500 Failed"
+                    } else {
+                        "200 OK"
+                    };
+                    let body = json!({"ok":true,"max_concurrency":limit}).to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_stale_socket_is_optional_only_before_sign_in() {
+        for auth in ["unverified", "authorized"] {
+            let f = Fixture::with_auth(false, auth);
+            let root = &f.cx.project_root;
+            let cache = f.cx.health.as_deref().unwrap();
+            for stale in [false, true] {
+                if stale {
+                    let listener =
+                        UnixListener::bind(f.config.with_file_name("kernel.sock")).unwrap();
+                    assert!(kernel_needs_sync(root, &f.vm, 12, cache).await);
+                    drop(listener);
+                }
+                assert_eq!(
+                    kernel_needs_sync(root, &f.vm, 12, cache).await,
+                    auth == "authorized",
+                );
+                assert!(kernel_needs_sync(root, &f.vm, 14, cache).await);
+                let result = reconcile_kernel_concurrency(root, &f.vm, None, Some(cache)).await;
+                assert_eq!(
+                    result.is_ok(),
+                    auth == "unverified",
+                    "{auth} {stale} {result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unverified_slot_with_a_live_kernel_still_checks_scale_responses() {
+        let f = Fixture::with_auth(false, "unverified");
+        let root = &f.cx.project_root;
+        let cache = f.cx.health.as_deref().unwrap();
+        let server = f.serve(12, true);
+        let error = reconcile_kernel_concurrency(root, &f.vm, None, Some(cache))
+            .await
+            .unwrap_err();
+        assert!(error.contains("scale HTTP 500"), "{error}");
+        reconcile_kernel_concurrency(root, &f.vm, None, Some(cache))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            cache.get("vm-7").unwrap().value["pool"]["max_concurrency"],
+            12
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_probe_detects_plan_change_and_projects_new_limit() {
+        let f = Fixture::new(false);
+        let starter =
+            f.cx.patch("vm-7", |_, agy| {
+                agy.remove("plan_id");
+            })
+            .await
+            .unwrap();
+        f.cx.write_config(&starter).unwrap();
+        assert_ne!(f.config_json()["accounts"][0]["max_concurrency"], 12);
+        let server = f.serve(12, false);
+        let account = f.cx.probe_quota("vm-7").await.unwrap();
+        assert_eq!(account.vm["open_agy"]["plan_id"], "g1-pro-tier");
+        assert_eq!(account.vm["policy"]["maxConcurrency"], 9);
+        assert_eq!(account.vm["policy"]["maxSessions"], 11);
+        assert_eq!(f.config_json()["accounts"][0]["max_concurrency"], 12);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_probe_retries_scale_without_plan_or_file_changes() {
+        let f = Fixture::new(false);
+        let before = f.config_json();
+        let server = f.serve(12, true);
+        let cache = f.cx.health.as_deref().unwrap();
+        for expected in [2, 12] {
+            f.cx.probe_quota("vm-7").await.unwrap();
+            assert_eq!(
+                cache.get("vm-7").unwrap().value["pool"]["max_concurrency"],
+                expected
+            );
+            assert_eq!(f.config_json(), before);
+        }
+        server.await.unwrap();
+        // A third /scale would fail now that the listener is gone.
+        reconcile_kernel_concurrency(&f.cx.project_root, &f.vm, None, Some(cache))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_refresh_live_scales_only_concurrency_and_restarts_for_sensitive_changes() {
+        let f = Fixture::new(false);
+        let mut old = f.config_json();
+        old["accounts"][0]["max_concurrency"] = json!(2);
+        old["max_live_acp_sessions_per_account"] = json!(2);
+        std::fs::write(&f.config, old.to_string()).unwrap();
+        let server = f.serve(12, false);
+        f.cx.refresh("vm-7").await.unwrap();
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 0);
+        server.await.unwrap();
+        old["accounts"][0]["account_id"] = json!("stale");
+        std::fs::write(&f.config, old.to_string()).unwrap();
+        f.cx.refresh("vm-7").await.unwrap();
+        assert_eq!(f.restarts.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -3057,5 +3581,145 @@ mod tests {
             .values()
             .filter(|v| v.is_null())
             .count()
+    }
+
+    #[test]
+    fn sync_inherited_policy_follows_plan_defaults_without_overwriting_custom_limits() {
+        let mut table = vm2_core::routing::capacity::STANDARD.clone();
+        table["gemini_pro"]["max_concurrency"] = json!(6);
+        table["gemini_pro"]["max_sessions"] = json!(8);
+        let routing = json!({"capacity_defaults": table});
+
+        // Inherited fields follow the newly detected Google AI Pro plan.
+        let mut record = match from_serde(&json!({
+            "id": "vm-1",
+            "platform": "google",
+            "policy": {
+                "maxConcurrency": 2,
+                "concurrencyOverride": false,
+                "maxSessions": 2,
+                "sessionsOverride": false
+            }
+        })) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        let agy = match from_serde(&json!({
+            "plan": "Google AI Pro",
+            "plan_id": "g1-pro-tier"
+        })) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        sync_inherited_policy(&routing, &mut record, &agy);
+        let after = to_serde(&JsValue::Object(record));
+        assert_eq!(after["policy"]["maxConcurrency"], 6);
+        assert_eq!(after["policy"]["concurrencyOverride"], false);
+        assert_eq!(after["policy"]["maxSessions"], 8);
+        assert_eq!(after["policy"]["sessionsOverride"], false);
+
+        // Partial override: custom maxSessions=0 stays pinned while inherited maxConcurrency updates.
+        let mut partial = match from_serde(&json!({
+            "id": "vm-2",
+            "platform": "google",
+            "policy": {
+                "maxConcurrency": 2,
+                "concurrencyOverride": false,
+                "maxSessions": 0,
+                "sessionsOverride": true
+            }
+        })) {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        };
+        sync_inherited_policy(&routing, &mut partial, &agy);
+        let after = to_serde(&JsValue::Object(partial));
+        assert_eq!(after["policy"]["maxConcurrency"], 6);
+        assert_eq!(after["policy"]["concurrencyOverride"], false);
+        assert_eq!(after["policy"]["maxSessions"], 0);
+        assert_eq!(after["policy"]["sessionsOverride"], true);
+    }
+
+    #[tokio::test]
+    async fn scale_kernel_and_refresh_health_updates_running_uds_kernel_and_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!(
+            "vm2-scale-{}",
+            vm2_slot::util::random_hex(6).unwrap()
+        ));
+        let run_dir = root.join("vms/vm-7/run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let sock_path = run_dir.join("kernel.sock");
+        std::fs::write(run_dir.join("internal.token"), "tok-scale-test\n").unwrap();
+        std::fs::write(
+            run_dir.join("kernel.json"),
+            json!({"accounts": [{"account_id": "vm-7", "max_concurrency": 14}]}).to_string(),
+        )
+        .unwrap();
+
+        // Stopped VM returns Ok(None) without dialing a socket.
+        let stopped_vm = json!({
+            "id": "vm-7",
+            "status": "stopped",
+            "platform": "google",
+            "open_agy": {"auth_state": "authorized"}
+        });
+        assert_eq!(scale_kernel(&root, &stopped_vm).await, Ok(None));
+
+        // Running VM posts to /internal/v1/accounts/vm-7/scale and refreshes WorkerHealthCache.
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"ok":true,"max_concurrency":14}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let cache = crate::cp_wire::telemetry::WorkerHealthCache::default();
+        cache.record(
+            "vm-7",
+            vm2_schedcfg::gate::DataPath::Local,
+            json!({
+                "ok": true,
+                "ready": true,
+                "engine": "open_agy",
+                "pool": {"active_slots": 0, "queued_requests": 0, "max_concurrency": 2},
+                "accounts": [{"account_id": "vm-7", "max_concurrency": 2, "circuit_open": false}]
+            }),
+            0.0,
+            100.0,
+            3_000,
+            15_000.0,
+        );
+
+        let running_vm = json!({
+            "id": "vm-7",
+            "status": "running",
+            "platform": "google",
+            "open_agy": {"auth_state": "authorized"}
+        });
+        let applied = scale_kernel_and_refresh_health(&root, &running_vm, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(applied, Some(14));
+        let req = server.await.unwrap();
+        assert!(req.contains("POST /internal/v1/accounts/vm-7/scale "), "{req}");
+        assert!(req.contains("x-kin-internal-token: tok-scale-test"), "{req}");
+        assert!(req.contains("\"max_concurrency\":14"), "{req}");
+        let cached = cache.get("vm-7").unwrap().value;
+        assert_eq!(cached["pool"]["max_concurrency"], 14);
+        assert_eq!(cached["accounts"][0]["max_concurrency"], 14);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
