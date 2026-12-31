@@ -1856,7 +1856,8 @@ impl FailoverRunner {
                     .copied()
                     .unwrap_or(1)
                     .saturating_sub(1)
-                    + hop_in_slot.saturating_sub(1)) as u32;
+                    + hop_in_slot.saturating_sub(1))
+                    as u32;
                 // An acquire happens once per lease, not once per retry. Silent repairs and
                 // transport fallbacks reuse the lease unlogged; only a logged pre-commit
                 // failure consumes the lease's timings before the final row, after which
@@ -1936,6 +1937,7 @@ impl FailoverRunner {
                 };
                 let make_pre_dispatch_log_snap =
                     |slot_ctx: &SlotContext, upstream_status: Option<i32>| LastAttemptLogSnapshot {
+                        status_counted_on_attempt: false,
                         upstream_error_message: None,
                         upstream_model: slot_ctx
                             .model_override
@@ -2764,9 +2766,15 @@ impl FailoverRunner {
                     };
                 }
                 let err_outbound_capture = attempt_outbound_capture.clone();
+                let managed_claude = matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                );
                 let make_post_dispatch_log_snap =
                     |upstream_status: Option<i32>, upstream_type: Option<String>, refusal: bool| {
                         LastAttemptLogSnapshot {
+                            status_counted_on_attempt: managed_claude
+                                && upstream_status == Some(401),
                             upstream_error_message: None,
                             upstream_model: upstream_model.clone(),
                             attempt_has_tools,
@@ -2968,7 +2976,11 @@ impl FailoverRunner {
                     let mut audio_failover = None;
                     let mut crag_local_validation = false;
                     let mut local_cooldown_sec = None;
+                    let mut claude_revoked = false;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
+                        claude_revoked = managed_claude
+                            && up_status == StatusCode::UNAUTHORIZED
+                            && crate::quota_headers::claude_oauth_revoked(&body);
                         diagnostics.observe_body(&body);
                         if matches!(
                             target_channel,
@@ -3454,6 +3466,12 @@ impl FailoverRunner {
                                 self.engine().now_ms(),
                             )));
                         });
+                    }
+                    if claude_revoked {
+                        class.reason = CompactString::const_new("oauth_revoked");
+                        class.wording_only_ban = false;
+                        class.error_class = ErrorClass::AuthError;
+                        class.retry_same_account = false;
                     }
                     if let Some(reason) = codex_refresh_grant_dead_reason {
                         class.error_class = ErrorClass::PermanentBan;
@@ -4086,6 +4104,33 @@ impl FailoverRunner {
                     None
                 };
 
+                // The HTTP handshake succeeded. A rejection in the first frame belongs to
+                // this hop, even if the request ultimately succeeds on another slot.
+                let record_stream_failure = |pending: &PendingAttemptFailure| {
+                    push_pre_commit_auth_dead_telemetry(
+                        self.engine(),
+                        &node.node_key,
+                        pending,
+                        Some(hop_started_ms),
+                    );
+                    if managed_claude && pending.canonical.status == 401 {
+                        if let Some(obs) = self.observability()
+                            && let Some(delta) =
+                                gateway_store::CredentialLifecycleDelta::attempt_error(
+                                    node.node_id.as_str(),
+                                    "anthropic",
+                                    401,
+                                    None,
+                                )
+                        {
+                            obs.record_lifecycle_delta(delta);
+                        }
+                        401
+                    } else {
+                        i32::from(up_status.as_u16())
+                    }
+                };
+
                 // Step 5: Symmetric Response Anti-Rectification (`holdWriter` + Shared Event Chain).
                 if !facts.stream {
                     let mut collection = SseCollectionDeadline {
@@ -4242,15 +4287,10 @@ impl FailoverRunner {
                                         .as_ref(),
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                 );
-                                push_pre_commit_auth_dead_telemetry(
-                                    self.engine(),
-                                    &node.node_key,
-                                    &pending,
-                                    Some(hop_started_ms),
-                                );
+                                let attempt_status = record_stream_failure(&pending);
                                 let attempt_log = make_attempt_log(
                                     &diagnostics,
-                                    Some(up_status.as_u16() as i32),
+                                    Some(attempt_status),
                                     None,
                                     "stream",
                                     None,
@@ -4283,7 +4323,7 @@ impl FailoverRunner {
                                     UnifiedAttemptFailureAction::RetrySameSlot => continue,
                                     UnifiedAttemptFailureAction::SwitchToNextNode => {
                                         last_attempt_log_snap = Some(make_post_dispatch_log_snap(
-                                            Some(up_status.as_u16() as i32),
+                                            Some(attempt_status),
                                             None,
                                             false,
                                         ));
@@ -4300,7 +4340,7 @@ impl FailoverRunner {
                                             &pending,
                                             &resp,
                                             make_post_dispatch_log_snap(
-                                                Some(up_status.as_u16() as i32),
+                                                Some(attempt_status),
                                                 None,
                                                 false,
                                             ),
@@ -4653,15 +4693,10 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
-                                self.engine(),
-                                &node.node_key,
-                                &pending,
-                                Some(hop_started_ms),
-                            );
+                            let attempt_status = record_stream_failure(&pending);
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
-                                Some(up_status.as_u16() as i32),
+                                Some(attempt_status),
                                 None,
                                 "stream",
                                 None,
@@ -4701,7 +4736,7 @@ impl FailoverRunner {
                                         hard_exclude_nodes.push(node.node_key.clone());
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
-                                        Some(up_status.as_u16() as i32),
+                                        Some(attempt_status),
                                         None,
                                         false,
                                     );
@@ -4727,7 +4762,7 @@ impl FailoverRunner {
                                         );
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
-                                        Some(up_status.as_u16() as i32),
+                                        Some(attempt_status),
                                         None,
                                         false,
                                     );
@@ -5029,12 +5064,7 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
-                            push_pre_commit_auth_dead_telemetry(
-                                self.engine(),
-                                &node.node_key,
-                                &pending,
-                                Some(hop_started_ms),
-                            );
+                            record_stream_failure(&pending);
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
                                 Some(pending.canonical.status as i32),
@@ -5628,15 +5658,10 @@ impl FailoverRunner {
                                 pending.canonical.retryable = false;
                                 pending.retry_same_account = false;
                             }
-                            push_pre_commit_auth_dead_telemetry(
-                                self.engine(),
-                                &node.node_key,
-                                &pending,
-                                Some(hop_started_ms),
-                            );
+                            let attempt_status = record_stream_failure(&pending);
                             let mut attempt_log = make_attempt_log(
                                 &diagnostics,
-                                Some(up_status.as_u16() as i32),
+                                Some(attempt_status),
                                 None,
                                 "stream",
                                 None,
@@ -5676,7 +5701,7 @@ impl FailoverRunner {
                                         hard_exclude_nodes.push(node.node_key.clone());
                                     }
                                     let mut snap = make_post_dispatch_log_snap(
-                                        Some(up_status.as_u16() as i32),
+                                        Some(attempt_status),
                                         None,
                                         false,
                                     );
@@ -5687,7 +5712,7 @@ impl FailoverRunner {
                                 }
                                 UnifiedAttemptFailureAction::ReturnImmediate(resp) => {
                                     let mut snap = make_post_dispatch_log_snap(
-                                        Some(up_status.as_u16() as i32),
+                                        Some(attempt_status),
                                         None,
                                         false,
                                     );

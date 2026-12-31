@@ -61,6 +61,11 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
                 "account_verification" | "verification_required" | "identity_verification_required",
             ),
         ) => Some(VerifyAccount),
+        (
+            Source::Inference,
+            Some(401),
+            Some("oauth_unconfirmed" | "credential_required" | "upstream_stream_incomplete"),
+        ) => None,
         (_, Some(401), _) => Some(AuthRejected),
         _ => None,
     };

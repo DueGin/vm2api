@@ -1325,7 +1325,12 @@ impl FailoverRunner {
             ));
         }
         if let Some(obs) = self.observability() {
-            emit_sideband_observability(obs, &err_row, now_ms, inbound_val);
+            crate::failover::emit_request_observability(
+                obs,
+                &err_row,
+                inbound_val,
+                snap.status_counted_on_attempt,
+            );
         }
         self.log_sink().enqueue_usage(err_row);
     }

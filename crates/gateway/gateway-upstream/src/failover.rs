@@ -1300,7 +1300,17 @@ pub fn emit_sideband_observability(
     _now_ms: u64,
     inbound_body_json: Option<&serde_json::Value>,
 ) {
-    if let Some(delta) = CredentialLifecycleDelta::from_usage_log(row) {
+    emit_request_observability(obs, row, inbound_body_json, false);
+}
+
+pub(crate) fn emit_request_observability(
+    obs: &Arc<dyn SidebandObservabilitySink>,
+    row: &UsageLogRow,
+    inbound_body_json: Option<&serde_json::Value>,
+    status_counted_on_attempt: bool,
+) {
+    if let Some(mut delta) = CredentialLifecycleDelta::from_usage_log(row) {
+        delta.status_counted_on_attempt = status_counted_on_attempt;
         obs.record_lifecycle_delta(delta);
     }
 

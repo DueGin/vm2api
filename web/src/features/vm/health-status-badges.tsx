@@ -4,6 +4,7 @@ import type { HealthFinding, Vm } from '@/types/panel-vm'
 import { Activity, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import {
+  findingMessage,
   formatRecoveryHint,
   formatRemainingShort,
   formatScopeLabel,
@@ -492,7 +493,7 @@ export function HealthEvidenceDialog({
                         </div>
                         {f.message ? (
                           <p className='text-xs break-all text-muted-foreground'>
-                            {f.message}
+                            {findingMessage(f)}
                           </p>
                         ) : null}
                         <div className='flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground'>

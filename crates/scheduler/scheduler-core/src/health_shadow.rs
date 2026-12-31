@@ -9,6 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use compact_str::CompactString;
+pub use credential_health::ClaudeAuthCheck;
 use credential_health::adapters::{Origin, claude, codex, gemini};
 use credential_health::breaker::{FleetBreaker, PlatformBreakerStatus};
 use credential_health::{
@@ -48,6 +49,8 @@ pub struct CredentialHealthTracker {
     gemini_generations: DashMap<NodeKey, Option<String>>,
     inherited: dashmap::DashSet<NodeKey>,
     states: DashMap<NodeKey, HealthState>,
+    // Only unresolved incidents are indexed. A leader handover can pick these back up.
+    claude_checks: DashMap<NodeKey, u64>,
     persisted_keys: DashMap<NodeKey, HashSet<PersistedSlotKey>>,
     breaker: Mutex<FleetBreaker>,
     recent_diffs: Mutex<VecDeque<HealthShadowDiffEntry>>,
@@ -63,7 +66,10 @@ impl CredentialHealthTracker {
     // Serialize topology rebinding with observation through node application. The stripe
     // precedes both tracker and node locks and is never held during handoff or I/O.
     pub(crate) fn lock_codex(&self, key: &str) -> Option<parking_lot::MutexGuard<'_, ()>> {
-        (key.starts_with("codex_vm:") || key.starts_with("gemini_env:")).then(|| {
+        (key.starts_with("codex_vm:")
+            || key.starts_with("gemini_env:")
+            || key.starts_with("claude_vm:"))
+        .then(|| {
             let mut hash = DefaultHasher::new();
             key.hash(&mut hash);
             self.codex_locks[hash.finish() as usize % self.codex_locks.len()].lock()
@@ -230,6 +236,16 @@ impl CredentialHealthTracker {
             let exported = export_long_lived_slots(&state, now_ms);
             let keys: HashSet<PersistedSlotKey> = exported.iter().map(slot_key).collect();
             loaded += exported.len();
+            if node_key.starts_with("claude_vm:") {
+                self.claude_checks.remove(&node_key);
+                if let Some(slot) = exported.iter().find(|s| {
+                    s.code == ReasonCode::AuthRejected
+                        && s.message.as_deref() == Some(credential_health::CLAUDE_CHECK_PENDING)
+                }) {
+                    self.claude_checks
+                        .insert(node_key.clone(), slot.observed_at_ms);
+                }
+            }
             self.states.insert(node_key.clone(), state);
             if host && keys.is_empty() {
                 self.persisted_keys.remove(&node_key);
@@ -295,6 +311,55 @@ impl CredentialHealthTracker {
             .as_ref()
             .and_then(|g| g.as_deref())
             == generation
+    }
+
+    pub(crate) fn pending_claude_checks(&self) -> Vec<(NodeKey, u64)> {
+        if self.claude_checks.is_empty() {
+            return Vec::new();
+        }
+        self.claude_checks
+            .iter()
+            .map(|entry| (entry.key().clone(), *entry))
+            .collect()
+    }
+
+    pub(crate) fn claude_check_pending(&self, key: &str, since: u64) -> bool {
+        self.claude_checks.get(key).is_some_and(|v| *v == since)
+    }
+
+    pub(crate) fn claude_rejection_at(&self, key: &str) -> Option<u64> {
+        self.states.get(key)?.claude_rejection_at()
+    }
+
+    pub(crate) fn annotate_claude_rejection(
+        &self,
+        key: &NodeKey,
+        since: u64,
+        check: ClaudeAuthCheck,
+        delta_ring: &DirtyDeltaRing,
+        now: u64,
+    ) -> bool {
+        let Some(id) = key.strip_prefix("claude_vm:") else {
+            return false;
+        };
+        let Some(mut state) = self.states.get_mut(key) else {
+            return false;
+        };
+        if !state.annotate_claude_rejection(since, check) {
+            return false;
+        }
+        self.sync_persisted_slots(
+            NodeType::ClaudeVm,
+            key,
+            id,
+            &state,
+            delta_ring,
+            now,
+            true,
+            |s| s.code == ReasonCode::AuthRejected,
+        );
+        self.claude_checks.remove(key);
+        true
     }
 
     pub fn verdict_for(&self, node_key: &str, now_ms: u64) -> Option<Verdict> {
@@ -473,6 +538,7 @@ impl CredentialHealthTracker {
                         | "token_invalidated"
                         | "unauthorized_detail"
                         | "oauth_revoked"
+                        | "oauth_invalid_grant"
                         | "token_revoked"
                         | "invalid_grant"
                         | "account_banned"
@@ -586,13 +652,21 @@ impl CredentialHealthTracker {
                         });
                     }
                 }
-                claude::observe(
+                let mut observation = claude::observe(
                     origin,
                     &claude::Evidence {
                         http,
                         quota_headers,
                     },
-                )
+                );
+                // A synthesized status (or a quota diagnosis carrying a 401) is
+                // not a rejection of the credential. Keep the other signals.
+                if failure.http_status != 401 || effective_class != ErrorClass::AuthError {
+                    observation
+                        .signals
+                        .retain(|s| s.code != ReasonCode::AuthRejected);
+                }
+                observation
             }
             Platform::Codex => codex::observe(
                 origin,
@@ -855,6 +929,7 @@ impl CredentialHealthTracker {
         let tr = reset_for_new_credential(channel, source, observed_at_ms, now_ms);
         let cleared = channel == Channel::GeminiHost || !tr.events.is_empty();
         let v = verdict(&tr.state, now_ms);
+        self.claude_checks.remove(&req.node_key);
         self.states.insert(req.node_key.clone(), tr.state);
         self.clear_all_persisted_for_node(node_type, &req.node_key, node_id.as_str(), delta_ring);
         HealthCredentialReplacedResponse {
@@ -895,6 +970,9 @@ impl CredentialHealthTracker {
                 true,
                 |_| true,
             );
+            if tr.state.claude_rejection_at().is_none() {
+                self.claude_checks.remove(node_key);
+            }
             self.states.insert(node_key.clone(), tr.state);
         }
         changed
@@ -958,6 +1036,19 @@ impl CredentialHealthTracker {
                     && s.observed_at_ms <= observation.observed_at_ms
                     && observation.observed_at_ms <= now_ms
             });
+        let mut observation = observation;
+        if node_type == NodeType::ClaudeVm && observation.source == Source::Inference {
+            for signal in &mut observation.signals {
+                if signal.code == ReasonCode::AuthRejected {
+                    // Never persist the upstream response text with a pending check.
+                    signal.message = None;
+                    if cfg.credential_health.claude == CredentialHealthMode::Enforce {
+                        signal.message = Some(credential_health::CLAUDE_CHECK_PENDING.into());
+                        signal.until_ms = Some(observation.observed_at_ms.saturating_add(5_000));
+                    }
+                }
+            }
+        }
         let tr = apply(prev, observation, now_ms);
         let accepted = tr.events.len().max(usize::from(confirmed));
         let entered_quarantine = tr.events.iter().any(|ev| {
@@ -1021,6 +1112,13 @@ impl CredentialHealthTracker {
                             .any(|e| e.axis == slot.axis && e.scope == slot.scope)
                 },
             );
+        }
+        if node_type == NodeType::ClaudeVm && tr.events.iter().any(|e| e.axis == Axis::Credential) {
+            if let Some(since) = tr.state.claude_rejection_at() {
+                self.claude_checks.insert(node_key.clone(), since);
+            } else {
+                self.claude_checks.remove(node_key);
+            }
         }
         entry.insert(tr.state);
         ObserveOutcome {
@@ -1238,7 +1336,9 @@ fn slot_to_dto(
         observed_at_ms: slot.observed_at_ms,
         until_ms: slot.until_ms,
         confirm_deadline_ms: slot.confirm_deadline_ms,
-        history_json: if node_type == NodeType::GeminiEnv {
+        history_json: if node_type == NodeType::ClaudeVm && slot.code == ReasonCode::AuthRejected {
+            serde_json::json!({"history":slot.history,"message":slot.message,"http_status":slot.http_status}).to_string()
+        } else if node_type == NodeType::GeminiEnv {
             serde_json::json!({"credential_generation":generation,"last_test":slot.last_test,"history":slot.history,"message":slot.message,"action_url":slot.action_url,"http_status":slot.http_status}).to_string()
         } else {
             serde_json::to_string(&slot.history).unwrap_or_else(|_| "[]".to_owned())
@@ -1413,6 +1513,194 @@ mod tests {
             "no_queue": true,
         }))
         .expect("valid AcquireRequest")
+    }
+
+    #[tokio::test]
+    async fn claude_rejection_is_single_flight_persistent_and_replacement_safe() {
+        use super::ClaudeAuthCheck;
+        let clock = Arc::new(ManualClock::new(10_000));
+        let node = test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic);
+        let key = &node.node_key;
+        let start = || {
+            setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy::default(),
+                vec![node.clone()],
+            )
+        };
+        let engine = start();
+        let first = engine.acquire(acq_req("first")).await.unwrap();
+        let duplicate = engine.acquire(acq_req("duplicate")).await.unwrap();
+        let stale_success = engine.acquire(acq_req("stale")).await.unwrap();
+        assert!(
+            engine
+                .commit(scheduler_proto::CommitRequest {
+                    lease_id: stale_success.lease_id.clone()
+                })
+                .committed
+        );
+        for acq in [first, duplicate] {
+            engine.release(ReleaseRequest {
+                lease_id: acq.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(401),
+                error_class: Some(ErrorClass::AuthError),
+                error_signature: Some("authentication_error".into()),
+                error_message: Some("private upstream text".into()),
+                ..Default::default()
+            });
+            clock.advance_ms(1);
+        }
+        engine.release(ReleaseRequest {
+            lease_id: stale_success.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+        let pending = vec![(key.clone(), 10_000)];
+        assert_eq!(engine.pending_claude_checks(), pending);
+        let live = engine.live_snapshot();
+        assert!(!live.nodes[0].schedulable);
+        assert!(!live.nodes[0].permanent_unschedulable);
+        let rows = engine
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_upserts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].code, "auth_rejected");
+        assert!(!rows[0].history_json.contains("private upstream text"));
+        assert!(
+            rows[0]
+                .history_json
+                .contains(credential_health::CLAUDE_CHECK_PENDING)
+        );
+        let restarted = start();
+        assert_eq!(restarted.hydrate_credential_health_states(&rows), 1);
+        assert_eq!(restarted.pending_claude_checks(), pending);
+        let rotated = start();
+        rotated.hydrate_credential_health_states(&rows);
+        rotated.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: key.clone(),
+                    credential_rotated_at_ms: Some(10_001),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert_eq!(
+            rotated.finish_claude_check(key, 10_000, ClaudeAuthCheck::Revoked),
+            Some(ClaudeAuthCheck::Inconclusive)
+        );
+        restarted.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: key.clone(),
+                    schedulable: Some(true),
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(!restarted.live_snapshot().nodes[0].schedulable);
+        assert_eq!(
+            restarted.finish_claude_check(key, 10_000, ClaudeAuthCheck::ProfileAccepted),
+            Some(ClaudeAuthCheck::ProfileAccepted)
+        );
+        assert!(restarted.pending_claude_checks().is_empty());
+        let checked = restarted
+            .drain_persistence(DrainRequest::default())
+            .unwrap()
+            .credential_health_upserts;
+        assert_eq!(checked.len(), 1);
+        assert!(checked[0].history_json.contains("claude_profile_accepted"));
+        clock.advance_ms(10_000);
+        let recovered = start();
+        assert_eq!(recovered.hydrate_credential_health_states(&checked), 1);
+        assert!(!recovered.live_snapshot().nodes[0].schedulable);
+        assert!(recovered.pending_claude_checks().is_empty());
+        assert!(
+            engine
+                .credential_replaced(HealthCredentialReplacedRequest {
+                    node_key: key.clone(),
+                    ..Default::default()
+                })
+                .cleared
+        );
+        assert_eq!(
+            engine.finish_claude_check(key, 10_000, ClaudeAuthCheck::Revoked),
+            None
+        );
+        assert!(engine.live_snapshot().nodes[0].schedulable);
+    }
+
+    #[tokio::test]
+    async fn claude_rejection_distinguishes_revocation_local_errors_and_shadow() {
+        use super::ClaudeAuthCheck;
+        for (mode, code, check) in [
+            (CredentialHealthMode::Enforce, "authentication_error", true),
+            (CredentialHealthMode::Enforce, "oauth_unconfirmed", false),
+            (CredentialHealthMode::Enforce, "credential_required", false),
+            (
+                CredentialHealthMode::Enforce,
+                "upstream_stream_incomplete",
+                false,
+            ),
+            (CredentialHealthMode::Shadow, "authentication_error", false),
+        ] {
+            let clock = Arc::new(ManualClock::new(10_000));
+            let node = test_node("vm1", NodeType::ClaudeVm, Provider::Anthropic);
+            let key = node.node_key.clone();
+            let engine = setup_engine(
+                clock.clone(),
+                CredentialHealthPolicy {
+                    claude: mode,
+                    ..Default::default()
+                },
+                vec![node],
+            );
+            let acq = engine.acquire(acq_req("reject")).await.unwrap();
+            engine.release(ReleaseRequest {
+                lease_id: acq.lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(401),
+                error_class: Some(ErrorClass::AuthError),
+                error_signature: Some(code.into()),
+                ..Default::default()
+            });
+            assert_eq!(
+                !engine.pending_claude_checks().is_empty(),
+                check,
+                "{code} {mode:?}"
+            );
+            if mode == CredentialHealthMode::Shadow {
+                assert!(
+                    engine
+                        .drain_persistence(DrainRequest::default())
+                        .unwrap()
+                        .credential_health_upserts
+                        .is_empty()
+                );
+            }
+            if check {
+                assert_eq!(
+                    engine.finish_claude_check(&key, 10_000, ClaudeAuthCheck::Revoked),
+                    Some(ClaudeAuthCheck::Revoked)
+                );
+                assert!(engine.pending_claude_checks().is_empty());
+                let live = engine.live_snapshot();
+                assert_eq!(
+                    live.nodes[0].unschedulable_reason.as_deref(),
+                    Some("oauth_revoked")
+                );
+                assert_eq!(
+                    live.nodes[0].health_verdict.as_ref().unwrap()["credential"]["kind"],
+                    "revoked"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -87,6 +87,9 @@ pub struct CredentialLifecycleDelta {
     pub upstream_status: Option<u16>,
     pub is_success: bool,
     pub is_attempt_error: bool,
+    /// A failed hop already reported this upstream status, including on terminal failure.
+    #[serde(default)]
+    pub status_counted_on_attempt: bool,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
@@ -142,6 +145,7 @@ impl CredentialLifecycleDelta {
             upstream_status,
             is_success,
             is_attempt_error: false,
+            status_counted_on_attempt: false,
             input_tokens: row.input_tokens.max(0),
             output_tokens: row.output_tokens.max(0),
             cache_read_tokens: row.cache_read_tokens.max(0),
@@ -838,7 +842,11 @@ fn merge_raw_delta_into_map(
         .upstream_status
         .filter(|&s| s > 0)
         .unwrap_or(d.http_status);
-    let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
+    let (s429, s401, s403, s5xx, s529) = if d.status_counted_on_attempt {
+        (0, 0, 0, 0, 0)
+    } else {
+        classify_status_buckets(status_code)
+    };
 
     if !by_slot.contains_key(&slot_id) && by_slot.len() >= max_pending {
         by_slot.pop_first();
@@ -2326,6 +2334,29 @@ pub(crate) fn live_recent_row_with_mode(
 mod tests {
     use super::*;
     use crate::db::test_pg::IsolatedPgSchema;
+
+    #[test]
+    fn terminal_auth_failure_counts_the_hop_once_and_keeps_request_totals() {
+        let mut slots = BTreeMap::new();
+        let attempt =
+            CredentialLifecycleDelta::attempt_error("vm-01", "anthropic", 401, None).unwrap();
+        merge_raw_delta_into_map(&mut slots, attempt, 4);
+        let mut completed = CredentialLifecycleDelta::from_usage_log(&UsageLogRow {
+            vm_id: Some("vm-01".into()),
+            status: Some(429),
+            upstream_status: Some(401),
+            ..Default::default()
+        })
+        .unwrap();
+        completed.status_counted_on_attempt = true;
+        merge_raw_delta_into_map(&mut slots, completed, 4);
+        let row = &slots["vm-01"];
+        assert_eq!(
+            (row.requests, row.error_requests, row.attempt_errors),
+            (1, 1, 1)
+        );
+        assert_eq!((row.status_401_count, row.status_429_count), (1, 0));
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kin_obs_{tag}_{}", Uuid::new_v4()));

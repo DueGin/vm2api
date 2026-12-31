@@ -1334,6 +1334,11 @@ pub(super) async fn collect_full_response_from_upstream(
                 &mut explicit_stream_err,
                 cancel_state,
             );
+            if matches!(decoder, AnyUpstreamDecoder::Anthropic(_))
+                && let Some(error) = explicit_stream_err.take()
+            {
+                return Err(error);
+            }
             if limiter
                 .as_ref()
                 .is_some_and(ClientOutputLimiter::is_triggered)

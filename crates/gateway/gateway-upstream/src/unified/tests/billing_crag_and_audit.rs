@@ -4433,6 +4433,42 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         assert!(auth_store.take_deltas().is_empty());
     }
 
+    // The HTTP 200 handshake can carry a first-frame authentication rejection. It
+    // must count once for both native and decoded responses, including final failure.
+    for (stream, decoded, delivery) in [
+        (false, false, SseMode::Realtime),
+        (false, true, SseMode::Realtime),
+        (true, false, SseMode::Realtime),
+        (true, true, SseMode::Verified),
+    ] {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"Authentication failed\"}}\n\n",
+        )]);
+        let (runner, engine, _, logs) = build_runner(delivery);
+        let obs = Arc::new(CaptureObservabilitySink::new());
+        let runner = runner.with_observability(obs.clone());
+        let mut body = json!({"model":"claude-sonnet-4-6", "stream":stream, "max_tokens":256,
+            "messages":[{"role":"user","content":"hi"}]});
+        if decoded {
+            body["stop_sequences"] = json!(["DONE"]);
+        }
+        let req = make_req("req-crag-precommit-auth-error", body);
+        let _ = tokio::time::timeout(Duration::from_secs(3), runner.execute_unified(req))
+            .await
+            .expect("first-frame error must close the attempt");
+        let attempts = logs.take_attempt_rows();
+        assert_eq!(attempts.len(), 1, "stream={stream} decoded={decoded}");
+        assert_eq!(attempts[0].upstream_status, Some(401));
+        let usage = logs.take_usage_rows();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].upstream_status, Some(401));
+        let deltas = obs.take_deltas();
+        assert_eq!(deltas.len(), 2);
+        assert!(deltas[0].is_attempt_error);
+        assert_eq!(deltas[0].http_status, 401);
+        assert!(deltas[1].status_counted_on_attempt);
+        assert_eq!(engine.pending_claude_checks().len(), 1);
+    }
     uds_handle.abort();
 }
 

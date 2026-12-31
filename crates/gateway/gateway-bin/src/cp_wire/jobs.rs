@@ -1128,6 +1128,15 @@ pub fn register(
     // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);
 
+    if !i.crs_mock {
+        super::claude_auth_check::register(
+            runner,
+            Arc::clone(&i.engine),
+            Arc::clone(&slots),
+            Arc::clone(&i.live_routing),
+        );
+    }
+
     // Official Claude usage probe monitor (Leader-only, dynamic interval).
     register_usage_probe(runner, i.usage_plane, Arc::clone(&i.live_routing));
 

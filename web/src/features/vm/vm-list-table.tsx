@@ -18,6 +18,7 @@ import {
   geminiGoogleAccountBadge,
   geminiModelAvailability,
 } from '@/lib/gemini-account-status'
+import { findingMessage } from '@/lib/health-verdict'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { fmtHealthPct, healthSummary } from '@/lib/vm-health'
@@ -338,7 +339,7 @@ function unavailableReasonDetail(
     vm.gemini?.last_error,
     vm.gemini?.account?.error_message,
     vm.gemini?.account_health?.reason,
-    finding?.message,
+    findingMessage(finding),
     vm.refresh_error,
     vm.last_probe?.error,
   ]

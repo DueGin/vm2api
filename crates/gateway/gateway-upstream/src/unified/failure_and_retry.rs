@@ -1655,6 +1655,7 @@ pub(super) fn render_pending_terminal_response(
 
 #[derive(Clone, Debug)]
 pub(super) struct LastAttemptLogSnapshot {
+    pub(super) status_counted_on_attempt: bool,
     pub(super) upstream_error_message: Option<String>,
     pub(super) upstream_model: String,
     pub(super) attempt_has_tools: bool,

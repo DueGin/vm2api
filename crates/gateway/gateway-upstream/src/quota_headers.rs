@@ -1265,6 +1265,20 @@ pub(crate) fn is_org_disabled(text_lower: &str) -> bool {
                 || text_lower.contains("disabled")))
 }
 
+/// Only a structured, provider-issued code can confirm a Claude OAuth revocation.
+/// Error messages can contain arbitrary quoted text, including example error codes.
+pub fn claude_oauth_revoked(body: &serde_json::Value) -> bool {
+    let error = &body["error"];
+    let code = error
+        .as_str()
+        .or_else(|| error["code"].as_str())
+        .or_else(|| error["type"].as_str());
+    matches!(
+        code,
+        Some("invalid_grant" | "oauth_invalid_grant" | "oauth_revoked" | "token_revoked")
+    )
+}
+
 pub(crate) fn is_grant_revoked(text_lower: &str) -> bool {
     text_lower.contains("invalid_grant")
         || text_lower.contains("token has been revoked")
@@ -3276,6 +3290,22 @@ mod tests {
             );
             assert_eq!(invalid.reason.as_str(), "upstream_400");
         }
+    }
+
+    #[test]
+    fn claude_revocation_needs_an_explicit_oauth_code() {
+        use serde_json::json;
+        assert!(claude_oauth_revoked(&json!({"error":"invalid_grant"})));
+        assert!(claude_oauth_revoked(
+            &json!({"error":{"type":"oauth_revoked"}})
+        ));
+        assert!(claude_oauth_revoked(
+            &json!({"error":{"type":"authentication_error","code":"token_revoked"}})
+        ));
+        assert!(!claude_oauth_revoked(
+            &json!({"error":{"type":"authentication_error","message":"invalid_grant"}})
+        ));
+        assert!(!claude_oauth_revoked(&json!({"error":"invalid_token"})));
     }
 
     #[test]

@@ -149,6 +149,20 @@ export type VerdictPrimaryView = {
   badgeText: string | null
 }
 
+const authCheckLabels = new Map([
+  ['claude_auth_check_pending', '认证被拒，核验中'],
+  ['claude_profile_accepted', '推理被拒，账户信息可读'],
+  ['claude_profile_rejected', '推理和账户查询均被拒'],
+  ['claude_profile_inconclusive', '认证被拒，待人工核验'],
+])
+
+export function findingMessage(finding?: HealthFinding): string | undefined {
+  if (finding?.code === 'auth_rejected') {
+    return authCheckLabels.get(finding.message ?? '') ?? '认证被拒'
+  }
+  return finding?.message
+}
+
 function findFinding(
   verdict: HealthVerdict,
   axis: HealthFinding['axis'],
@@ -213,17 +227,16 @@ export function verdictPrimaryView(
       badgeText: null,
     }
   }
-  if (
-    cred.kind === 'unknown' &&
-    findFinding(verdict, 'credential', 'auth_rejected')
-  ) {
+  const rejected = findFinding(verdict, 'credential', 'auth_rejected')
+  if (cred.kind === 'unknown' && rejected) {
+    const text = findingMessage(rejected) ?? '认证被拒'
     return {
       availability: 'unavailable',
       restricted: false,
       tone: {
         key: 'unschedulable',
-        text: '认证被拒',
-        label: '认证被拒',
+        text,
+        label: text,
         cls: 'bad',
       },
       badgeText: null,

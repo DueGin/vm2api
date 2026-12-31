@@ -123,7 +123,21 @@ pub(super) async fn collect_native_anthropic_non_stream(
                             &mut None,
                         );
                     }
+                    // An Anthropic error event is terminal. Some transports keep the
+                    // connection open, so waiting for EOF can turn a 401 into a timeout.
+                    let terminal =
+                        batch
+                            .iter()
+                            .any(|(name, data)| match name.as_deref().map(str::trim) {
+                                Some("error") => true,
+                                None | Some("") => serde_json::from_str::<Value>(data)
+                                    .is_ok_and(|frame| frame["type"] == "error"),
+                                _ => false,
+                            });
                     frames.extend(batch);
+                    if terminal {
+                        break;
+                    }
                 }
                 Ok(Some(Err(e))) => {
                     stream_err = Some(CanonicalStreamError {

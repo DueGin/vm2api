@@ -56,6 +56,7 @@
 
 pub mod boot;
 pub mod catalog;
+mod claude_auth_check;
 pub mod console;
 pub mod diagnose;
 pub mod egress;

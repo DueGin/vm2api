@@ -10,6 +10,48 @@ use std::collections::BTreeMap;
 use ReasonCode::*;
 
 const RETRY_MS: u64 = 60_000;
+pub const CLAUDE_CHECK_PENDING: &str = "claude_auth_check_pending";
+
+fn claude_rejection(
+    channel: Channel,
+    code: ReasonCode,
+    source: Source,
+    message: Option<&str>,
+) -> bool {
+    matches!(
+        channel,
+        Channel::ClaudeNode | Channel::ClaudeDocker | Channel::ClaudeKvm
+    ) && code == AuthRejected
+        && source == Source::Inference
+        && (message == Some(CLAUDE_CHECK_PENDING)
+            || [
+                ClaudeAuthCheck::ProfileAccepted,
+                ClaudeAuthCheck::ProfileRejected,
+                ClaudeAuthCheck::Inconclusive,
+            ]
+            .iter()
+            .any(|check| message == Some(check.label())))
+}
+
+/// Only these fixed labels may accompany a persisted inference rejection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeAuthCheck {
+    ProfileAccepted,
+    ProfileRejected,
+    Inconclusive,
+    Revoked,
+}
+
+impl ClaudeAuthCheck {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ProfileAccepted => "claude_profile_accepted",
+            Self::ProfileRejected => "claude_profile_rejected",
+            Self::Inconclusive => "claude_profile_inconclusive",
+            Self::Revoked => "oauth_revoked",
+        }
+    }
+}
 const MAX_WIRE_MS: u64 = 9_007_199_254_740_991;
 const HISTORY: usize = 3;
 pub const BAN_SUSPECT_QUARANTINE_MS: u64 = 300_000;
@@ -142,6 +184,28 @@ impl HealthState {
 
     pub fn channel(&self) -> Channel {
         self.channel
+    }
+
+    pub fn claude_rejection_at(&self) -> Option<u64> {
+        let entry = self.entries.get(&(Axis::Credential, Scope::Account))?;
+        let ev = entry.current;
+        claude_rejection(self.channel, ev.code, ev.source, entry.message.as_deref())
+            .then_some(ev.observed_at_ms)
+    }
+
+    /// A secondary endpoint can annotate a rejection but cannot prove inference access.
+    pub fn annotate_claude_rejection(&mut self, since: u64, result: ClaudeAuthCheck) -> bool {
+        if self.claude_rejection_at() != Some(since) || result == ClaudeAuthCheck::Revoked {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&(Axis::Credential, Scope::Account)) else {
+            return false;
+        };
+        if entry.message.as_deref() != Some(CLAUDE_CHECK_PENDING) {
+            return false;
+        }
+        entry.message = Some(result.label().into());
+        true
     }
 
     pub fn operator_pause(&self) -> Option<OperatorPause> {
@@ -520,9 +584,9 @@ pub fn clear_recoverable(
     Transition { state, events }
 }
 
-/// Quarantine guard: refuse control-plane re-enable while quarantined.
+/// A routine topology update is not new evidence of successful authentication.
 pub fn can_accept_control_plane_enable(state: &HealthState, now_ms: u64) -> bool {
-    !verdict(state, now_ms).quarantined
+    state.claude_rejection_at().is_none() && !verdict(state, now_ms).quarantined
 }
 
 fn accept(
@@ -550,6 +614,13 @@ fn accept(
         observed_at_ms,
     };
     // An in-flight success may clear a passive latch, never an explicit rejection.
+    if matches!(
+        signal.code,
+        AuthRejected | InferenceSucceeded | CredentialValidated
+    ) && state.claude_rejection_at().is_some()
+    {
+        return;
+    }
     if state.channel == Channel::GeminiNative
         && matches!(signal.code, InferenceSucceeded | CredentialValidated)
         && state.entries.get(&key).is_some_and(|entry| {
@@ -558,10 +629,15 @@ fn accept(
     {
         return;
     }
-    if state
-        .entries
-        .get(&key)
-        .is_some_and(|entry| !can_replace(entry, evidence, effect, strike_based))
+    // A structured revocation can complete a pending check within the same clock tick.
+    let confirms_rejection = signal.code == CredentialRevoked
+        && source == Source::AuxiliaryEndpoint
+        && state.claude_rejection_at() == Some(observed_at_ms);
+    if !confirms_rejection
+        && state
+            .entries
+            .get(&key)
+            .is_some_and(|entry| !can_replace(entry, evidence, effect, strike_based))
     {
         return;
     }
@@ -828,7 +904,12 @@ pub fn export_long_lived_slots(state: &HealthState, now_ms: u64) -> Vec<Persiste
                             CredentialValidated | RateLimited | Overloaded
                         );
             }
-            is_long_lived_entry(
+            claude_rejection(
+                state.channel,
+                entry.current.code,
+                entry.current.source,
+                entry.message.as_deref(),
+            ) || is_long_lived_entry(
                 entry.current.code,
                 entry.current.observed_at_ms,
                 entry.until_ms,
@@ -891,7 +972,9 @@ pub fn hydrate_from_persisted(
             {
                 state.last_test = Some(test.clone());
             }
-        } else if !is_long_lived_entry(slot.code, slot.observed_at_ms, slot.until_ms, now_ms) {
+        } else if !claude_rejection(channel, slot.code, slot.source, slot.message.as_deref())
+            && !is_long_lived_entry(slot.code, slot.observed_at_ms, slot.until_ms, now_ms)
+        {
             continue;
         }
         let scope = match (slot.axis, slot.code) {
@@ -971,6 +1054,17 @@ pub fn verdict(state: &HealthState, now_ms: u64) -> Verdict {
             Effect::Action(action) => {
                 credential = CredentialState::NeedsUserAction { action };
                 (Severity::ActionRequired, Recovery::UserAction { action })
+            }
+            Effect::AuthProbe
+                if state.claude_rejection_at().is_some()
+                    && entry.message.as_deref() != Some(CLAUDE_CHECK_PENDING) =>
+            {
+                (
+                    Severity::ActionRequired,
+                    Recovery::UserAction {
+                        action: UserAction::Reauth,
+                    },
+                )
             }
             Effect::AuthProbe => (
                 Severity::Temporary,

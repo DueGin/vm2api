@@ -1,6 +1,6 @@
 use super::SchedulerEngine;
 use crate::health::{self, FailureVerdict};
-use crate::health_shadow::CredentialHealthTracker;
+use crate::health_shadow::{ClaudeAuthCheck, CredentialHealthTracker};
 use crate::lease::ActiveLease;
 use crate::node_state::TransientBanHold;
 use crate::snapshot::IndexedSnapshot;
@@ -53,9 +53,82 @@ impl SchedulerEngine {
             .unwrap_or(CredentialHealthMode::Off)
     }
 
+    pub fn pending_claude_checks(&self) -> Vec<(NodeKey, u64)> {
+        if self.config.load().raw.credential_health.claude != CredentialHealthMode::Enforce {
+            return Vec::new();
+        }
+        self.health_tracker.pending_claude_checks()
+    }
+
+    /// A completed check only applies to its still-pending inference rejection. Hold the
+    /// same stripe as lease release and manual recovery, never across the network call.
+    pub fn finish_claude_check(
+        &self,
+        key: &NodeKey,
+        since: u64,
+        check: ClaudeAuthCheck,
+    ) -> Option<ClaudeAuthCheck> {
+        let _guard = self.health_tracker.lock_codex(key);
+        let now = self.now_ms();
+        let snap = self.config.load();
+        if snap.raw.credential_health.claude != CredentialHealthMode::Enforce
+            || !self.health_tracker.claude_check_pending(key, since)
+        {
+            return None;
+        }
+        let rotated = self
+            .nodes
+            .get(key)
+            .and_then(|rt| rt.inner.lock().credential_rotated_at_ms);
+        let mut result = if rotated.is_some_and(|at| at > since && at <= now) {
+            ClaudeAuthCheck::Inconclusive
+        } else {
+            check
+        };
+        if result == ClaudeAuthCheck::Revoked {
+            let response = self.health_tracker.observe_request(
+                &HealthObserveRequest {
+                    node_key: key.clone(),
+                    source: "auxiliary_endpoint".into(),
+                    http_status: Some(401),
+                    error_code: Some("oauth_revoked".into()),
+                    ..Default::default()
+                },
+                &snap.raw,
+                &self.delta_ring,
+                now,
+            );
+            if response.accepted > 0
+                && !response.breaker_tripped
+                && self.health_tracker.verdict_for(key, now).is_some_and(|v| {
+                    matches!(v.credential, credential_health::CredentialState::Revoked)
+                })
+            {
+                self.apply_credential_lock(key, "oauth_revoked");
+                self.persistence_wake.notify_one();
+                return Some(result);
+            }
+            result = ClaudeAuthCheck::Inconclusive;
+        }
+        let changed = self.health_tracker.annotate_claude_rejection(
+            key,
+            since,
+            result,
+            &self.delta_ring,
+            now,
+        );
+        if changed {
+            self.persistence_wake.notify_one();
+        }
+        changed.then_some(result)
+    }
+
     fn apply_credential_lock(&self, node_key: &str, reason: &'static str) {
         if let Some(rt) = self.nodes.get(node_key) {
             let mut st = rt.inner.lock();
+            if reason == "auth_dead" && (!st.schedulable || st.permanent_unschedulable) {
+                return;
+            }
             st.schedulable = false;
             st.dataplane_locked_unschedulable = true;
             st.credential_lock_generation = st.credential_lock_generation.wrapping_add(1);
@@ -80,6 +153,12 @@ impl SchedulerEngine {
         let reason = match verdict.credential {
             credential_health::CredentialState::NeedsUserAction { action } => {
                 user_action_unschedulable_reason(action)
+            }
+            credential_health::CredentialState::Unknown
+                if node_key.starts_with("claude_vm:")
+                    && self.health_tracker.claude_rejection_at(node_key).is_some() =>
+            {
+                "auth_dead"
             }
             credential_health::CredentialState::Revoked => "oauth_revoked",
             credential_health::CredentialState::Banned => "permanent_ban",
@@ -200,6 +279,9 @@ impl SchedulerEngine {
         let resp = self
             .health_tracker
             .credential_replaced_request(&req, &self.delta_ring, now);
+        if resp.cleared {
+            self.persistence_wake.notify_one();
+        }
         if self.health_tracker.uses_gemini_model_test(&req.node_key) {
             if let Some(v) = self.health_tracker.verdict_for(&req.node_key, now) {
                 self.apply_health_verdict_to_node(&req.node_key, &v);
@@ -430,6 +512,27 @@ impl SchedulerEngine {
             legacy_sched,
             legacy_reason,
         );
+
+        if lease.node_type == NodeType::ClaudeVm
+            && failure.http_status == 401
+            && matches!(eff_class, ErrorClass::AuthError | ErrorClass::PermanentBan)
+            && let Some(v) = outcome.verdict.as_ref()
+        {
+            if matches!(v.credential, credential_health::CredentialState::Revoked) {
+                self.apply_credential_lock(&lease.node_key, "oauth_revoked");
+                self.persistence_wake.notify_one();
+                return FailureVerdict::Recorded;
+            }
+            if self
+                .health_tracker
+                .claude_rejection_at(&lease.node_key)
+                .is_some()
+            {
+                self.apply_credential_lock(&lease.node_key, "auth_dead");
+                self.persistence_wake.notify_one();
+                return FailureVerdict::Recorded;
+            }
+        }
 
         if eff_class == ErrorClass::PermanentBan && outcome.breaker_tripped {
             // Fleet breaker tripped: a ban-class signal is downgraded to a transient fault with
@@ -837,7 +940,7 @@ impl SchedulerEngine {
                 now,
             );
         }
-        if resp.cleared_cooldowns > 0 {
+        if resp.cleared_cooldowns > 0 || req.node_key.starts_with("claude_vm:") {
             self.persistence_wake.notify_one();
         }
         drop(guard);
