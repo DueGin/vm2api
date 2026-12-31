@@ -11,6 +11,10 @@ on:
       - '.github/workflows/guest-images.yml'
   workflow_dispatch:
     inputs:
+      guest_only:
+        description: 'Publish only the Docker guest OS images'
+        type: boolean
+        default: false
       build_custom_kernel:
         description: 'Build pinned Debian 13 Linux 6.12 LTS custom KVM kernel (vmlinuz-custom + initrd.img-custom)'
         required: false
@@ -63,18 +67,31 @@ jobs:
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           IMAGE: ${{ matrix.guest.image }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
         run: echo "tag=ghcr.io/${REPOSITORY_OWNER,,}/kin-os-${IMAGE}" >> "$GITHUB_OUTPUT"
-      - name: build and push guest image
+      - name: build guest image
         uses: docker/build-push-action@v7
         with:
           context: docker/kin-os/${{ matrix.guest.directory }}
           platforms: linux/${{ matrix.arch }}
-          push: true
+          load: true
           tags: ${{ steps.meta.outputs.tag }}
           cache-from: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }}
           cache-to: type=gha,scope=kin-os-${{ matrix.guest.directory }}-${{ matrix.arch }},mode=max
+      - name: verify guest mount targets before publishing
+        env:
+          IMAGE: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker image inspect "$IMAGE" | jq -e '.[0].Config.Labels["org.vm2api.regular-etc-targets"] == "1"'
+          docker run --rm --network none --read-only --entrypoint /bin/sh "$IMAGE" -ec '
+            for path in /etc/os-release /etc/localtime /etc/timezone; do
+              test -f "$path"
+              test ! -L "$path"
+              test -s "$path"
+            done'
+          docker push "$IMAGE"
 
   # Optional slot desktop companion (src/lib/vm/slot-desktop.mjs DESKTOP_IMAGE).
   desktop:
+    if: ${{ !inputs.guest_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -102,6 +119,7 @@ jobs:
 
   # URLs must match src/lib/vm/os-catalog.mjs kvm.cloud_image.
   kvm:
+    if: ${{ !inputs.guest_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -154,7 +172,7 @@ jobs:
 
   # Optional Phase B pinned Linux 6.12 LTS custom KVM kernel (opt-in via workflow_dispatch).
   custom-kernel:
-    if: github.event_name == 'workflow_dispatch' && inputs.build_custom_kernel == true
+    if: github.event_name == 'workflow_dispatch' && !inputs.guest_only && inputs.build_custom_kernel == true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

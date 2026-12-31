@@ -6,7 +6,17 @@ RUN dnf install -y ca-certificates curl git tzdata python3 bash procps-ng \
  && groupadd -g 987 kincli \
  && useradd -u 999 -g 987 -d /home/kincli -m -s /bin/bash kincli \
  && echo "fedora-41" > /etc/kin-os \
- && echo "claude-code=2.1.293" > /etc/kin-claude
+ && echo "claude-code=2.1.293" > /etc/kin-claude \
+ && cp -L /usr/lib/os-release /etc/.os-release.reg \
+ && rm -f /etc/os-release \
+ && mv -f /etc/.os-release.reg /etc/os-release \
+ && rm -f /etc/localtime /etc/timezone \
+ && cp -L /usr/share/zoneinfo/UTC /etc/localtime \
+ && printf '%s\n' 'UTC' > /etc/timezone \
+ && chmod 0644 /etc/os-release /etc/localtime /etc/timezone
+
+LABEL org.vm2api.regular-etc-targets="1"
+
 WORKDIR /home/kincli
 USER kincli
 CMD ["sleep", "infinity"]
