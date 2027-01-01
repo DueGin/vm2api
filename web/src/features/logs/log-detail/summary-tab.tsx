@@ -55,7 +55,12 @@ import {
   viaLabel,
 } from '../log-display'
 import type { CodexSignalSnapshot } from './codex-signal'
-import { JevScoreBars, jevScoresOf } from './jev-scores'
+import {
+  JevScoreBars,
+  JevSentBody,
+  jevInputOf,
+  jevScoresOf,
+} from './jev-scores'
 
 function SectionTitle({
   icon: Icon,
@@ -187,6 +192,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
   const details = row.errorDetails || {}
   const clientSession = clientSessionLabel(row)
   const jevScores = jevScoresOf(row)
+  const jevInput = jevInputOf(row)
   const riskVia = [
     'jev',
     'hard-regex',
@@ -214,7 +220,8 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
     !!riskBucket ||
     !!u400Category ||
     !!u400Action ||
-    !!jevScores
+    !!jevScores ||
+    !!jevInput
   if (!hasRisk) return null
   const disguised429 =
     row.statusCode === 429 && (row.via === 'jev' || row.via === 'refusal-guard')
@@ -287,6 +294,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
           ) : null}
         </div>
         {jevScores ? <JevScoreBars scores={jevScores} /> : null}
+        {jevInput ? <JevSentBody input={jevInput} /> : null}
         {row.inboundDeviceId || clientSession ? (
           <div className='grid gap-1.5 border-t border-[var(--hairline)] pt-2.5 text-[11px] text-[var(--text-tertiary)] sm:grid-cols-2'>
             <div className='min-w-0 break-all'>

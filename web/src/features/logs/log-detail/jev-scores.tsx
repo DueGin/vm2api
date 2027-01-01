@@ -1,5 +1,9 @@
+import { useState } from 'react'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
+import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react'
+import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
 
 const JEV_QUESTION_LABELS: Record<string, string> = {
   usage_policy: '使用政策',
@@ -19,10 +23,21 @@ export type JevScores = {
   items: JevScore[]
 }
 
+export type JevSentInput = {
+  text: string
+  chars: number
+  truncated: boolean
+}
+
 /** 逐题得分：优先取裁决里的记录，旧记录回落 `errorDetails.jev_score_*`。 */
 export function jevScoresOf(row: UsageLogRow): JevScores | null {
   const jev = row.intercept?.jev
-  if (jev && Array.isArray(jev.scores) && jev.scores.length > 0) {
+  if (
+    jev &&
+    typeof jev.threshold === 'number' &&
+    Array.isArray(jev.scores) &&
+    jev.scores.length > 0
+  ) {
     return {
       threshold: jev.threshold,
       blockIfBelow: jev.block_if_below !== false,
@@ -49,6 +64,26 @@ export function jevScoresOf(row: UsageLogRow): JevScores | null {
     })
   }
   return items.length > 0 ? { threshold: 0.5, blockIfBelow: true, items } : null
+}
+
+/** 被 JEV 拦截时实际发往 JEV 的正文（`intercept.jev.input`）。放行或旧记录返回 null。 */
+export function jevInputOf(row: UsageLogRow): JevSentInput | null {
+  const intercept = row.intercept
+  if (!intercept || intercept.kind !== 'block' || intercept.by !== 'jev') {
+    return null
+  }
+  const text = intercept.jev?.input
+  if (typeof text !== 'string' || text.length === 0) return null
+  const reportedChars = intercept.jev?.input_chars
+  const chars =
+    typeof reportedChars === 'number' && Number.isFinite(reportedChars)
+      ? reportedChars
+      : Array.from(text).length
+  return {
+    text,
+    chars,
+    truncated: intercept.jev?.input_truncated === true,
+  }
 }
 
 /** 每道题一条横条：填充到得分处，竖线是拦截阈值。 */
@@ -112,6 +147,90 @@ export function JevScoreBars({ scores }: { scores: JevScores }) {
           </div>
         )
       })}
+    </div>
+  )
+}
+
+/** 展示被 JEV 拦截时实际发往 JEV 审核的正文，便于人工复核是否存在误判。 */
+export function JevSentBody({ input }: { input: JevSentInput }) {
+  const [expanded, setExpanded] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const shownChars = Array.from(input.text).length
+  const expandable = shownChars > 400 || input.text.split('\n').length > 8
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(input.text)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      toast.error('复制失败，请检查剪贴板权限')
+    }
+  }
+
+  return (
+    <div className='space-y-2 border-t border-[var(--hairline)] pt-2.5'>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <div className='flex flex-wrap items-center gap-1.5 text-[11px]'>
+          <span className='font-medium text-foreground'>发往 JEV 的正文</span>
+          <span className='font-mono text-[var(--text-tertiary)] tabular-nums'>
+            {input.truncated
+              ? `前 ${shownChars.toLocaleString()} / 共 ${input.chars.toLocaleString()} 字符`
+              : `${input.chars.toLocaleString()} 字符`}
+          </span>
+          {input.truncated ? (
+            <span className='rounded-md bg-[var(--status-warn-bg)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]'>
+              日志已截断
+            </span>
+          ) : null}
+        </div>
+        <div className='flex items-center gap-1'>
+          {expandable ? (
+            <Button
+              type='button'
+              variant='ghost'
+              size='sm'
+              className='h-6 gap-1 px-2 text-[11px]'
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              {expanded ? (
+                <>
+                  <ChevronUp className='h-3 w-3' aria-hidden='true' />
+                  收起
+                </>
+              ) : (
+                <>
+                  <ChevronDown className='h-3 w-3' aria-hidden='true' />
+                  展开
+                </>
+              )}
+            </Button>
+          ) : null}
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            className='h-6 gap-1 px-2 text-[11px]'
+            onClick={() => void handleCopy()}
+          >
+            {copied ? (
+              <Check className='h-3 w-3' aria-hidden='true' />
+            ) : (
+              <Copy className='h-3 w-3' aria-hidden='true' />
+            )}
+            {copied ? '已复制' : '复制'}
+          </Button>
+        </div>
+      </div>
+      <pre
+        data-testid='jev-sent-body'
+        className={cn(
+          'overflow-auto rounded-md border border-[var(--hairline)] bg-muted/30 p-2.5 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground select-text',
+          expanded ? 'max-h-[65vh]' : 'max-h-72'
+        )}
+      >
+        {input.text}
+      </pre>
     </div>
   )
 }

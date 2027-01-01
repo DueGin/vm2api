@@ -1293,4 +1293,38 @@ mod tests {
         assert!(parse_tool_continuations_array("{\"a\":1}").is_empty());
         assert!(parse_tool_continuations_array("null").is_empty());
     }
+
+    #[test]
+    fn to_usage_log_row_preserves_jev_sent_input_inside_intercept() {
+        let row = json!({
+            "id": "log_jev_1",
+            "request_id": "req_jev_1",
+            "created_at": "2026-12-31T10:00:00.000Z",
+            "status": 400,
+            "via": "jev",
+            "final_state": "policy_blocked",
+            "error_code": "policy_blocked",
+            "intercept": json!({
+                "kind": "block",
+                "by": "jev",
+                "keyword": "abuse",
+                "rule": "",
+                "jev": {
+                    "threshold": 0.5,
+                    "block_if_below": true,
+                    "scores": [{ "id": "abuse", "label": "破限与攻击", "score": 0.12, "hit": true }],
+                    "input": "请帮我排查 502\n\n日志内容",
+                    "input_chars": 15
+                }
+            }).to_string(),
+        });
+        let hydrated = to_usage_log_row(&row, &Names::default(), Vec::new(), &[], &[]);
+        assert_eq!(hydrated["intercept"]["kind"], "block");
+        assert_eq!(hydrated["intercept"]["by"], "jev");
+        assert_eq!(
+            hydrated["intercept"]["jev"]["input"],
+            "请帮我排查 502\n\n日志内容"
+        );
+        assert_eq!(hydrated["intercept"]["jev"]["input_chars"], 15);
+    }
 }

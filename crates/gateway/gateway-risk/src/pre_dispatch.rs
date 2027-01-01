@@ -687,6 +687,28 @@ fn pass_intercept_json(by: &str) -> String {
     format!(r#"{{"kind":"pass","by":"{by}","keyword":"","rule":""}}"#)
 }
 
+fn standalone_jev_block_intercept_json(keyword: &str, sent_doc: &str) -> String {
+    let keyword_cut: String = keyword.chars().take(40).collect();
+    let mut root = serde_json::json!({
+        "kind": "block",
+        "by": "jev",
+        "keyword": keyword_cut,
+        "rule": "",
+    });
+    if let Some((input, input_chars, truncated)) =
+        vm2_gate::evaluate::sanitize_jev_input_for_log(&vm2_jscompat::string::w(sent_doc))
+    {
+        let mut jev = serde_json::Map::new();
+        jev.insert("input".to_owned(), serde_json::Value::String(input));
+        jev.insert("input_chars".to_owned(), serde_json::json!(input_chars));
+        if truncated {
+            jev.insert("input_truncated".to_owned(), serde_json::Value::Bool(true));
+        }
+        root["jev"] = serde_json::Value::Object(jev);
+    }
+    root.to_string()
+}
+
 fn resolve_vm2_gate_decision(
     decision: &vm2_gate::decision::Decision,
     jev_profile: JevProfile,
@@ -3854,6 +3876,7 @@ impl UnifiedPreDispatchGate {
                 return Ok(PreDispatchDecision::Allow);
             }
             Err(err) => {
+                *intercept_out = Some(standalone_jev_block_intercept_json("unavailable", &doc));
                 return Ok(PreDispatchDecision::Block {
                     http_status: 503,
                     code: CompactString::const_new("policy_blocked"),
@@ -3866,6 +3889,10 @@ impl UnifiedPreDispatchGate {
 
         if verdict.action == JevAction::Block {
             if verdict.category == "review_incomplete" {
+                *intercept_out = Some(standalone_jev_block_intercept_json(
+                    "context_incomplete",
+                    &doc,
+                ));
                 return Ok(incomplete_review());
             }
             if verdict.unavailable {
@@ -3874,6 +3901,7 @@ impl UnifiedPreDispatchGate {
                     *intercept_out = Some(pass_intercept_json("fail-open"));
                     return Ok(PreDispatchDecision::Allow);
                 }
+                *intercept_out = Some(standalone_jev_block_intercept_json("unavailable", &doc));
                 let msg = match verdict.detail.as_deref().filter(|s| !s.is_empty()) {
                     Some(detail) => format!(
                         "{POLICY_BLOCK_MESSAGE}: 决策模型不可用（{detail}）。本次请求已拦截，未封禁设备"
@@ -3995,6 +4023,10 @@ impl UnifiedPreDispatchGate {
                 "category": verdict.category.as_str(),
                 "detail": verdict.detail.as_deref(),
             }));
+            *intercept_out = Some(standalone_jev_block_intercept_json(
+                verdict.category.as_str(),
+                &doc,
+            ));
             return Ok(PreDispatchDecision::Block {
                 http_status: 400,
                 code: CompactString::const_new("policy_blocked"),

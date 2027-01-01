@@ -119,6 +119,9 @@ pub struct Verdict {
     pub scores: Vec<(JsString, f64)>,
     /// Set for the population-guard block (`populationError` is built by the caller).
     pub population: Option<crate::sensitive::population::PopulationScan>,
+    /// Exact `state` text sent to the judge on a blocking verdict (live call or cache replay).
+    /// Kept off `fields` so `Verdict::to_value()` stays byte-identical to Node.
+    pub sent_state: Option<JsString>,
 }
 
 fn s(text: &str) -> Value {
@@ -131,6 +134,7 @@ impl Verdict {
             fields,
             scores: Vec::new(),
             population: None,
+            sent_state: None,
         }
     }
 
@@ -275,6 +279,11 @@ impl Verdict {
     /// `verdict.reviewedDocument` (kept when `policy_keep_document`).
     pub fn reviewed_document(&self) -> Option<&[u16]> {
         self.str_field("reviewedDocument")
+    }
+
+    /// Exact `state` text sent to the judge when this verdict blocked (or `None`).
+    pub fn sent_state(&self) -> Option<&[u16]> {
+        self.sent_state.as_deref()
     }
 
     /// The JS object Node returns.

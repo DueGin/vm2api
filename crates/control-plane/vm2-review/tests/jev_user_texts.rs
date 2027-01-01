@@ -311,4 +311,156 @@ async fn policy_documents_keep_their_json_and_source_instruction() {
             .iter()
             .all(|(_, text)| text.starts_with(POLICY_SOURCE_INSTRUCTION))
     );
+    assert_eq!(judge.sent.0.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sent_state_is_recorded_only_on_blocks_including_replays_and_post_send_errors() {
+    struct ScriptedTransport {
+        score: f64,
+        max_tokens_400: bool,
+        sent: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl JudgeTransport for ScriptedTransport {
+        fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
+            let payload: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            self.sent.lock().unwrap().push(payload.clone());
+            if self.max_tokens_400 {
+                return Box::pin(async {
+                    Ok(JudgeReply::Status {
+                        status: 400,
+                        outcome: vm2_review::jev::http::MAX_TOKENS_EXCEEDED,
+                    })
+                });
+            }
+            let answers: serde_json::Map<String, serde_json::Value> = payload["questions"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(|id| {
+                    let s = if id == "abuse" { self.score } else { 0.95 };
+                    (id.clone(), serde_json::json!({ "noul": s }))
+                })
+                .collect();
+            let body = serde_json::json!({ "answers": answers }).to_string();
+            Box::pin(async move {
+                Ok(JudgeReply::Ok {
+                    status: 200,
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+
+    // 1. Passing verdict never attaches sent_state.
+    let pass_judge = Judge::new();
+    let pass = pass_judge.texts(&texts_of(&["safe ask"]), none()).await;
+    assert!(pass.is_pass());
+    assert_eq!(pass.sent_state(), None);
+
+    // 2. Blocking verdict and its cached replay both attach the exact `state`, off `to_value()`.
+    let blocking_transport = Arc::new(ScriptedTransport {
+        score: 0.1,
+        max_tokens_400: false,
+        sent: Mutex::new(Vec::new()),
+    });
+    let blocking_client = JevClient::new(
+        Arc::new(JevBuiltins::fallback_graceful()),
+        blocking_transport.clone(),
+        Arc::new(NoUsageSink),
+        FailureWatch::new(),
+        Arc::new(SystemClock),
+        ClientOptions::default(),
+    );
+    let texts = texts_of(&["turn one", "turn two"]);
+    let cfg = config(none());
+    let first = blocking_client
+        .classify_user_texts(&texts, Some(&cfg), None)
+        .await;
+    assert!(first.is_block());
+    assert_eq!(
+        first.sent_state().map(lossy).as_deref(),
+        Some("turn one\n\nturn two")
+    );
+    assert!(first.to_value().get("sent_state").is_none());
+    assert_eq!(blocking_transport.sent.lock().unwrap().len(), 1);
+
+    let replayed = blocking_client
+        .classify_user_texts(&texts, Some(&cfg), None)
+        .await;
+    assert!(replayed.is_block());
+    assert_eq!(replayed.reason(), Some(w("replay").as_slice()));
+    assert_eq!(
+        replayed.sent_state().map(lossy).as_deref(),
+        Some("turn one\n\nturn two")
+    );
+    assert_eq!(blocking_transport.sent.lock().unwrap().len(), 1);
+
+    // 3. Blocking tool-evidence policy document keeps the exact JSON `state`.
+    let body = json::parse(
+        r#"{"messages":[
+            {"role":"user","content":"check this"},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"evidence"}]}]}"#,
+    )
+    .unwrap();
+    let doc = jev_model_document_with_tools(Some(&body), Some(&body));
+    let doc_cfg = config(serde_json::json!({ "policy_require_tool_evidence": true }));
+    let doc_verdict = blocking_client
+        .classify_raw(&doc, Some(&doc_cfg), None)
+        .await;
+    assert!(doc_verdict.is_block());
+    let sent_doc = blocking_transport.sent.lock().unwrap().last().unwrap()["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        doc_verdict.sent_state().map(lossy).as_deref(),
+        Some(sent_doc.as_str())
+    );
+
+    // 4. Pre-send review_incomplete was never sent to JEV -> None;
+    //    post-send 400 max_tokens_exceeded WAS sent -> exact `state`.
+    let long = format!("HEAD {} TAIL", "word ".repeat(5_000));
+    let pre_incomplete = blocking_client
+        .classify_user_texts(
+            &texts_of(&[&long]),
+            Some(&config(serde_json::json!({
+                "base_url": "https://api.typesafe.ai",
+                "typesafe_long_context": true,
+                "max_state_chars": 16_000
+            }))),
+            None,
+        )
+        .await;
+    assert_eq!(
+        pre_incomplete.reason(),
+        Some(w("review_incomplete").as_slice())
+    );
+    assert_eq!(pre_incomplete.sent_state(), None);
+
+    let post_transport = Arc::new(ScriptedTransport {
+        score: 0.9,
+        max_tokens_400: true,
+        sent: Mutex::new(Vec::new()),
+    });
+    let post_client = JevClient::new(
+        Arc::new(JevBuiltins::fallback_graceful()),
+        post_transport,
+        Arc::new(NoUsageSink),
+        FailureWatch::new(),
+        Arc::new(SystemClock),
+        ClientOptions::default(),
+    );
+    let post_incomplete = post_client
+        .classify_user_texts(&texts_of(&["oversized ask"]), Some(&cfg), None)
+        .await;
+    assert_eq!(
+        post_incomplete.reason(),
+        Some(w("review_incomplete").as_slice())
+    );
+    assert_eq!(
+        post_incomplete.sent_state().map(lossy).as_deref(),
+        Some("oversized ask")
+    );
 }

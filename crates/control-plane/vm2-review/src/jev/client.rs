@@ -668,7 +668,8 @@ impl JevClient {
                       scores: &[(JsString, f64)],
                       cache_hit: bool,
                       reason: Option<&str>,
-                      unavailable: bool| {
+                      unavailable: bool,
+                      sent: bool| {
             let mut v = raw;
             if let Some(base) = &audit_base {
                 let mut a = base.clone();
@@ -685,19 +686,23 @@ impl JevClient {
                 v.fields
                     .set("reviewedDocument", Value::String(document.clone()));
             }
+            if sent && v.is_block() && !document.is_empty() {
+                v.sent_state = Some(document.clone());
+            }
             v
         };
-        let unavailable_verdict = |detail: &[u16], aborted: bool| {
+        let unavailable_verdict = |detail: &[u16], aborted: bool, sent: bool| {
             finish(
                 Verdict::unavailable(config.fail_open, detail),
                 &[],
                 false,
                 Some(if aborted { "aborted" } else { "unavailable" }),
                 true,
+                sent,
             )
         };
         if !config.enabled || config.base_url.is_empty() {
-            return finish(Verdict::pass("skip"), &[], false, None, false);
+            return finish(Verdict::pass("skip"), &[], false, None, false, false);
         }
         let tool_evidence_len = source_doc
             .as_ref()
@@ -717,17 +722,18 @@ impl JevClient {
                 false,
                 Some("review_incomplete"),
                 true,
+                false,
             );
         }
         if document.is_empty() {
-            return finish(Verdict::pass("skip"), &[], false, None, false);
+            return finish(Verdict::pass("skip"), &[], false, None, false, false);
         }
         let url = decision_url(&config.base_url);
         if url.is_empty() {
-            return finish(Verdict::pass("skip"), &[], false, None, false);
+            return finish(Verdict::pass("skip"), &[], false, None, false, false);
         }
         if opts.aborted() {
-            return unavailable_verdict(&[], true);
+            return unavailable_verdict(&[], true, false);
         }
         let dedup = Duration::from_secs(config.dedup_sec.max(0) as u64);
         // sourceBinding = hash({ source, scope, full_source_hash?, format?, questions })
@@ -774,7 +780,7 @@ impl JevClient {
         let cache = self.caches.lane(opts.observation_only);
         let replay = |v: Verdict| {
             let scores = v.scores.clone();
-            finish(v.replay(), &scores, true, Some("replay"), false)
+            finish(v.replay(), &scores, true, Some("replay"), false, true)
         };
         if opts.observation_only && opts.observation_cache_only {
             return match cache.lookup(&key, Instant::now(), dedup) {
@@ -784,6 +790,7 @@ impl JevClient {
                     &[],
                     false,
                     None,
+                    false,
                     false,
                 ),
             };
@@ -801,7 +808,7 @@ impl JevClient {
             if let Some(Shared::Decided(v)) = cache.lookup(&key, Instant::now(), dedup) {
                 return replay(v);
             }
-            return unavailable_verdict(&detail, opts.aborted());
+            return unavailable_verdict(&detail, opts.aborted(), false);
         }
         let mut payload = Object::new();
         payload.set("state", Value::String(document.clone()));
@@ -855,7 +862,7 @@ impl JevClient {
             Ok((Shared::Decided(v), _)) => {
                 let scores = v.scores.clone();
                 let empty = scores.is_empty();
-                finish(v, &scores, false, None, empty)
+                finish(v, &scores, false, None, empty, true)
             }
             Ok((Shared::ReviewIncomplete, _)) => finish(
                 Verdict::review_incomplete(opts.require_tool_evidence),
@@ -863,11 +870,12 @@ impl JevClient {
                 false,
                 Some("review_incomplete"),
                 true,
+                true,
             ),
             Ok((Shared::Unavailable { detail, aborted }, _)) => {
-                unavailable_verdict(&detail, aborted || opts.aborted())
+                unavailable_verdict(&detail, aborted || opts.aborted(), !aborted)
             }
-            Err(_) => unavailable_verdict(&[], opts.aborted()),
+            Err(_) => unavailable_verdict(&[], opts.aborted(), false),
         }
     }
 }

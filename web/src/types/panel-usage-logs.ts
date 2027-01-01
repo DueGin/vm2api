@@ -22,12 +22,18 @@ export type InterceptVerdict = {
   keyword?: string
   rule?: string
   route?: { kind: string; target: string; score?: number }
-  /** 决策模型逐题得分；没有拿到分数（未送审、模型不可用）时缺省。 */
+  /** 决策模型逐题得分及拦截时的送审正文；没有拿到分数（未送审、模型不可用）时 scores 可缺省。 */
   jev?: {
-    threshold: number
+    threshold?: number
     /** true：分数越高越安全，低于阈值拦截；false 相反。 */
-    block_if_below: boolean
-    scores: { id: string; label: string; score: number; hit: boolean }[]
+    block_if_below?: boolean
+    scores?: { id: string; label: string; score: number; hit: boolean }[]
+    /** 被 JEV 拦截时实际发往 JEV 的 state 正文（仅拦截记录保留）。 */
+    input?: string
+    /** 发往 JEV 的完整字符数（日志截断前）。 */
+    input_chars?: number
+    /** 日志保存的正文是否因超出体积上限而被截断。 */
+    input_truncated?: boolean
   }
 }
 

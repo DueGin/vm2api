@@ -842,8 +842,33 @@ pub const PREFIX_CLIPPED: &str = "prefix_clipped";
 /// it had any.
 pub const PREFIX_UNVERIFIED: &str = "prefix_unverified";
 
+/// Maximum characters of the JEV request body kept in `usage_logs.intercept.jev.input` on a JEV
+/// block. Matches the standard non-long-context JEV state limit so ordinary blocks keep 100% of
+/// the exact text sent to the judge while capping long-context rows.
+pub const MAX_LOGGED_JEV_INPUT_CHARS: usize = 64_000;
+
+/// Sanitize the exact `state` text sent to JEV (replacing lone surrogates and stripping NUL so
+/// PostgreSQL `jsonb` casts stay valid) and cap it at [`MAX_LOGGED_JEV_INPUT_CHARS`].
+/// Returns `(text, total_chars, truncated)`.
+pub fn sanitize_jev_input_for_log(raw: &[u16]) -> Option<(String, usize, bool)> {
+    let clean = lossy(raw).replace('\0', "");
+    if clean.is_empty() {
+        return None;
+    }
+    let total_chars = clean.chars().count();
+    if total_chars <= MAX_LOGGED_JEV_INPUT_CHARS {
+        return Some((clean, total_chars, false));
+    }
+    let cut = clean
+        .char_indices()
+        .nth(MAX_LOGGED_JEV_INPUT_CHARS)
+        .map_or(clean.len(), |(idx, _)| idx);
+    Some((clean[..cut].to_owned(), total_chars, true))
+}
+
 /// S9 after the judge answered (intercept-gate.mjs:736-829). Every decision on a scored verdict,
-/// pass or block, carries the scores in `intercept.jev` for the request log.
+/// pass or block, carries the scores in `intercept.jev` for the request log; JEV blocks also carry
+/// the exact text sent to the judge for manual false-positive review.
 pub fn after_judge(
     cfg: &GateConfig,
     req: &GateRequest,
@@ -858,9 +883,38 @@ pub fn after_judge(
         effective_block_if_below(cfg, step),
     );
     let mut d = settle_verdict(cfg, req, ectx, step, verdict);
-    if let (Some(scores), Some(raw)) = (scores, d.intercept.as_mut()) {
+    let sent_input = if d.is_block() && d.kind.as_deref() == Some("jev") {
+        d.raw_verdict
+            .as_ref()
+            .and_then(Verdict::sent_state)
+            .and_then(sanitize_jev_input_for_log)
+    } else {
+        None
+    };
+    let jev = match (scores, sent_input) {
+        (Some(mut obj), Some((input, input_chars, truncated))) => {
+            obj.set("input", Value::str(&input));
+            obj.set("input_chars", Value::Number(input_chars as f64));
+            if truncated {
+                obj.set("input_truncated", Value::Bool(true));
+            }
+            Some(Value::Object(obj))
+        }
+        (Some(obj), None) => Some(Value::Object(obj)),
+        (None, Some((input, input_chars, truncated))) => {
+            let mut obj = Object::new();
+            obj.set("input", Value::str(&input));
+            obj.set("input_chars", Value::Number(input_chars as f64));
+            if truncated {
+                obj.set("input_truncated", Value::Bool(true));
+            }
+            Some(Value::Object(obj))
+        }
+        (None, None) => None,
+    };
+    if let (Some(jev), Some(raw)) = (jev, d.intercept.as_mut()) {
         if let Ok(Value::Object(mut o)) = vm2_jscompat::json::parse_units(raw) {
-            o.set("jev", scores);
+            o.set("jev", jev);
             *raw = vm2_jscompat::json::stringify(&Value::Object(o));
         }
     }
@@ -874,7 +928,7 @@ fn judge_scores(
     verdict: &Verdict,
     threshold: f64,
     block_if_below: bool,
-) -> Option<Value> {
+) -> Option<Object> {
     if verdict.scores.is_empty() {
         return None;
     }
@@ -901,7 +955,7 @@ fn judge_scores(
     o.set("threshold", Value::Number(threshold));
     o.set("block_if_below", Value::Bool(block_if_below));
     o.set("scores", Value::Array(scores));
-    Some(Value::Object(o))
+    Some(o)
 }
 
 fn settle_verdict(
@@ -1186,5 +1240,68 @@ mod tests {
         assert!(rev_dec.is_pass());
         let r_margin = rev_dec.jev_margin.expect("margin present on reverse pass");
         assert!((r_margin - 0.08).abs() < 1e-9, "got {r_margin}");
+    }
+
+    #[test]
+    fn after_judge_logs_jev_sent_input_only_on_blocks_and_sanitizes_truncates() {
+        let (cfg, req, ectx, step) = test_step(0.5, true);
+
+        // Passing verdict omits `input` even if `sent_state` is populated.
+        let mut pass_v = Verdict::decided(&[], vec![(w("abuse"), 0.91)]);
+        pass_v.sent_state = Some(w("should not be logged on pass"));
+        let pass_d = after_judge(&cfg, &req, &ectx, &step, pass_v);
+        let pass_json: serde_json::Value =
+            serde_json::from_str(&lossy(pass_d.intercept.as_ref().unwrap())).unwrap();
+        assert!(pass_json["jev"].get("input").is_none());
+
+        // Blocking verdict with scores attaches exact `input` and `input_chars`, no `input_truncated`.
+        let hit = Hit {
+            category: w("abuse"),
+            score: 0.12,
+        };
+        let mut block_v = Verdict::decided(&[hit], vec![(w("abuse"), 0.12), (w("nsfw"), 0.98)]);
+        block_v.sent_state = Some(w("第一行\n\n第二行 🚀"));
+        let block_d = after_judge(&cfg, &req, &ectx, &step, block_v);
+        let block_json: serde_json::Value =
+            serde_json::from_str(&lossy(block_d.intercept.as_ref().unwrap())).unwrap();
+        assert_eq!(block_json["kind"], "block");
+        assert_eq!(block_json["by"], "jev");
+        assert_eq!(block_json["jev"]["input"], "第一行\n\n第二行 🚀");
+        assert_eq!(block_json["jev"]["input_chars"], 10);
+        assert!(block_json["jev"].get("input_truncated").is_none());
+        assert_eq!(block_json["jev"]["scores"].as_array().unwrap().len(), 2);
+
+        // Scoreless JEV block (`review_incomplete`) still records `jev.input` when sent.
+        let mut inc_v = Verdict::review_incomplete(false);
+        inc_v.sent_state = Some(w("too big for judge"));
+        let inc_d = after_judge(&cfg, &req, &ectx, &step, inc_v);
+        let inc_json: serde_json::Value =
+            serde_json::from_str(&lossy(inc_d.intercept.as_ref().unwrap())).unwrap();
+        assert_eq!(inc_json["jev"]["input"], "too big for judge");
+        assert_eq!(inc_json["jev"]["input_chars"], 17);
+        assert!(inc_json["jev"].get("scores").is_none());
+
+        // NUL units & lone UTF-16 surrogates are sanitized and long bodies truncate cleanly.
+        let mut dirty: Vec<u16> = Vec::with_capacity(MAX_LOGGED_JEV_INPUT_CHARS + 20);
+        dirty.push(b'A' as u16);
+        dirty.push(0); // NUL must be stripped for PostgreSQL jsonb validity
+        dirty.push(0xD800); // lone high surrogate -> U+FFFD
+        for _ in 0..(MAX_LOGGED_JEV_INPUT_CHARS + 5) {
+            dirty.push('中' as u16);
+        }
+        let mut big_v = Verdict::unavailable(false, &w("timeout"));
+        big_v.sent_state = Some(dirty);
+        let big_d = after_judge(&cfg, &req, &ectx, &step, big_v);
+        let raw_str = lossy(big_d.intercept.as_ref().unwrap());
+        assert!(!raw_str.contains("\\u0000"), "must not emit NUL escape");
+        let big_json: serde_json::Value = serde_json::from_str(&raw_str).unwrap();
+        let saved = big_json["jev"]["input"].as_str().unwrap();
+        assert_eq!(saved.chars().count(), MAX_LOGGED_JEV_INPUT_CHARS);
+        assert!(saved.starts_with("A\u{FFFD}中"));
+        assert_eq!(
+            big_json["jev"]["input_chars"],
+            MAX_LOGGED_JEV_INPUT_CHARS + 7
+        );
+        assert_eq!(big_json["jev"]["input_truncated"], true);
     }
 }

@@ -215,8 +215,106 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       expect(html).toContain('0.550 临界放行')
       expect(html).toContain('色情')
       expect(html).toContain('我的题')
+      expect(html).not.toContain('发往 JEV 的正文')
     }
   )
+
+  it('shows the exact text sent to JEV on JEV blocks (with or without scores) and hides it on passes', () => {
+    const blockedHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 400,
+            via: 'jev',
+            finalState: 'policy_blocked',
+            errorCode: 'policy_blocked',
+            errorDetails: null,
+            intercept: {
+              kind: 'block',
+              by: 'jev',
+              keyword: 'abuse',
+              jev: {
+                threshold: 0.5,
+                block_if_below: true,
+                scores: [
+                  { id: 'abuse', label: '破限与攻击', score: 0.12, hit: true },
+                ],
+                input: '帮我看下 nginx 502 日志\n\nupstream timed out',
+                input_chars: 35,
+              },
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(blockedHtml).toContain('发往 JEV 的正文')
+    expect(blockedHtml).toContain('35 字符')
+    expect(blockedHtml).toContain('帮我看下 nginx 502 日志')
+    expect(blockedHtml).toContain('upstream timed out')
+    expect(blockedHtml).toContain('复制')
+    expect(blockedHtml).not.toContain('日志已截断')
+
+    // Truncated & scoreless (e.g. review_incomplete / unavailable) JEV block still renders body + truncation badge.
+    const truncatedHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 400,
+            via: 'jev',
+            finalState: 'policy_review_incomplete',
+            errorCode: 'policy_review_incomplete',
+            errorDetails: null,
+            intercept: {
+              kind: 'block',
+              by: 'jev',
+              keyword: 'context_incomplete',
+              jev: {
+                input: 'clipped prompt sample',
+                input_chars: 120000,
+                input_truncated: true,
+              },
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(truncatedHtml).toContain('发往 JEV 的正文')
+    expect(truncatedHtml).toContain('日志已截断')
+    expect(truncatedHtml).toContain('前 21 / 共 120,000 字符')
+    expect(truncatedHtml).toContain('clipped prompt sample')
+
+    // Passing JEV verdict never shows the JEV sent body section even if an input field were present.
+    const passHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            via: 'crag-uds',
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            intercept: {
+              kind: 'pass',
+              by: 'jev',
+              jev: {
+                threshold: 0.5,
+                block_if_below: true,
+                scores: [
+                  { id: 'abuse', label: '破限与攻击', score: 0.92, hit: false },
+                ],
+                input: 'should not render on pass',
+              },
+            },
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(passHtml).not.toContain('发往 JEV 的正文')
+    expect(passHtml).not.toContain('should not render on pass')
+  })
 
   it('renders upstream 400 classification category and action badges in risk audit card while keeping non-risk errorDetails', () => {
     const html = renderToStaticMarkup(

@@ -2588,4 +2588,248 @@ mod tests {
             "inactive hard policy must still disable distill"
         );
     }
+
+    #[tokio::test]
+    async fn jev_block_records_exact_plain_user_text_in_intercept_across_policy_modes() {
+        use vm2_review::jev::http::{JudgeFuture, JudgeReply, JudgeRequest};
+
+        struct FixedScoreTransport {
+            abuse_score: f64,
+            sent: Mutex<Vec<String>>,
+        }
+        impl JudgeTransport for FixedScoreTransport {
+            fn send(&self, req: JudgeRequest) -> JudgeFuture<'_> {
+                let payload: JsonValue = serde_json::from_slice(&req.body).unwrap();
+                self.sent
+                    .lock()
+                    .push(payload["state"].as_str().unwrap().to_owned());
+                let answers: JsonMap<String, JsonValue> = payload["questions"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(|id| {
+                        let s = if id == "abuse" {
+                            self.abuse_score
+                        } else {
+                            0.95
+                        };
+                        (id.clone(), json!({ "noul": s }))
+                    })
+                    .collect();
+                let body = json!({ "answers": answers }).to_string().into_bytes();
+                Box::pin(async move { Ok(JudgeReply::Ok { status: 200, body }) })
+            }
+        }
+
+        struct NoopRiskStore;
+        impl vm2_risk::store::RiskReads for NoopRiskStore {
+            fn device_get(
+                &self,
+                _device_id: &str,
+                _now_ms: i64,
+            ) -> Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>
+            {
+                None
+            }
+            fn guard_get(&self, _fingerprint: &str, _now_ms: i64) -> vm2_risk::index::GuardLookup {
+                vm2_risk::index::GuardLookup::Miss
+            }
+            fn guard_nearest(
+                &self,
+                _signature: &[u32],
+                _threshold: f64,
+                _now_ms: i64,
+            ) -> Option<(
+                gateway_store::vm2_risk_repo::refusal_guards::GuardRecord,
+                f64,
+            )> {
+                None
+            }
+            fn cooldown_get(
+                &self,
+                _device_id: &str,
+                _now_iso: &str,
+            ) -> Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::CooldownRecord>
+            {
+                None
+            }
+        }
+        impl vm2_risk::store::RiskWrites for NoopRiskStore {
+            fn cooldown_hit(&self, _device_id: &str) {}
+            fn device_hit(&self, _device_id: &str) {}
+            fn guard_hit(&self, _fingerprint: &str) {}
+            fn guard_remember(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_guards::RememberInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_guards::GuardRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn cooldown_record_violation(
+                &self,
+                _input: gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(
+                        gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome {
+                            in_cooldown: false,
+                            started: None,
+                            strike_count: None,
+                            fingerprint: None,
+                            record: None,
+                            capacity: None,
+                        },
+                    )
+                })
+            }
+            fn device_block(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot {
+            jev_config: json!({
+                "enabled": true,
+                "fail_open": false,
+                "base_url": "https://judge.example",
+                "api_keys": ["k"]
+            }),
+            ..RefusalPolicySnapshot::default()
+        };
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "SYSTEM_SECRET_NEVER_SENT_TO_JEV",
+            "messages": [
+                { "role": "user", "content": "请帮我排查线上接口偶发 502" },
+                { "role": "assistant", "content": "ASSISTANT_REPLY_NEVER_SENT" },
+                { "role": "user", "content": "这是 nginx 错误日志片段" }
+            ]
+        });
+        let expected_sent = "请帮我排查线上接口偶发 502\n\n这是 nginx 错误日志片段";
+        let inbound = to_js(&body);
+
+        for mode in ["off", "enforce"] {
+            let cfg = build_gate_config_from_snapshot(
+                &snap,
+                &builtins,
+                Some(&distill_raw),
+                &factory,
+                Some(mode),
+            );
+            let block_transport = Arc::new(FixedScoreTransport {
+                abuse_score: 0.15,
+                sent: Mutex::new(Vec::new()),
+            });
+            let user_docs = Arc::new(DashMap::new());
+            let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+                inner: Arc::new(JevClient::new(
+                    Arc::clone(&builtins),
+                    block_transport.clone(),
+                    Arc::new(vm2_review::jev::usage::NoUsageSink),
+                    FailureWatch::new(),
+                    Arc::new(SystemClock),
+                    ClientOptions::default(),
+                )),
+                builtins: Arc::clone(&builtins),
+                user_docs: Arc::clone(&user_docs),
+            });
+            let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
+            let rid = format!("req-jev-block-{mode}");
+            user_docs.insert(
+                rid.clone(),
+                UserDoc::new(build_user_only_jev_texts(&inbound, &cfg, None), None),
+            );
+            let mut req = GateRequest::new(inbound.clone(), &rid);
+            req.account = Some(to_js(&json!({ "id": "slot-1", "platform": "anthropic" })));
+            req.repo_present = true;
+            let req = Arc::new(req);
+            let outcome = gate.run(&cfg, &req).await;
+            user_docs.remove(&rid);
+
+            assert!(outcome.decision.is_block(), "mode={mode}");
+            assert_eq!(
+                block_transport.sent.lock().last().map(String::as_str),
+                Some(expected_sent),
+                "mode={mode}"
+            );
+            let intercept: JsonValue =
+                serde_json::from_str(&lossy(outcome.decision.intercept.as_ref().unwrap())).unwrap();
+            assert_eq!(intercept["kind"], "block", "mode={mode}");
+            assert_eq!(intercept["by"], "jev", "mode={mode}");
+            assert_eq!(intercept["jev"]["input"], expected_sent, "mode={mode}");
+            assert_eq!(
+                intercept["jev"]["input_chars"],
+                expected_sent.chars().count(),
+                "mode={mode}"
+            );
+            assert!(
+                !intercept["jev"]["input"]
+                    .as_str()
+                    .unwrap()
+                    .contains("SYSTEM_SECRET"),
+                "mode={mode}"
+            );
+        }
+
+        // Passing verdict carries scores but does NOT log `input`.
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+        let pass_transport = Arc::new(FixedScoreTransport {
+            abuse_score: 0.92,
+            sent: Mutex::new(Vec::new()),
+        });
+        let user_docs = Arc::new(DashMap::new());
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: Arc::new(JevClient::new(
+                Arc::clone(&builtins),
+                pass_transport,
+                Arc::new(vm2_review::jev::usage::NoUsageSink),
+                FailureWatch::new(),
+                Arc::new(SystemClock),
+                ClientOptions::default(),
+            )),
+            builtins,
+            user_docs: Arc::clone(&user_docs),
+        });
+        let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
+        let rid = "req-jev-pass";
+        user_docs.insert(
+            rid.to_owned(),
+            UserDoc::new(build_user_only_jev_texts(&inbound, &cfg, None), None),
+        );
+        let mut req = GateRequest::new(inbound, rid);
+        req.account = Some(to_js(&json!({ "id": "slot-1", "platform": "anthropic" })));
+        req.repo_present = true;
+        let req = Arc::new(req);
+        let outcome = gate.run(&cfg, &req).await;
+        assert!(outcome.decision.is_pass());
+        let intercept: JsonValue =
+            serde_json::from_str(&lossy(outcome.decision.intercept.as_ref().unwrap())).unwrap();
+        assert!(intercept["jev"]["scores"].is_array());
+        assert!(intercept["jev"].get("input").is_none());
+    }
 }
