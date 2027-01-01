@@ -215,6 +215,10 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       expect(html).toContain('0.550 临界放行')
       expect(html).toContain('色情')
       expect(html).toContain('我的题')
+      expect(html).toContain('flex flex-wrap gap-2')
+      expect(html).toContain('bg-[var(--ok-2)]')
+      expect(html).toContain('-inset-y-1')
+      expect(html).not.toContain('bg-[var(--status-ok-solid)]')
       expect(html).not.toContain('发往 JEV 的正文')
     }
   )

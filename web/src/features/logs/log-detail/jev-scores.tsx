@@ -86,67 +86,90 @@ export function jevInputOf(row: UsageLogRow): JevSentInput | null {
   }
 }
 
-/** 每道题一条横条：填充到得分处，竖线是拦截阈值。 */
+/** 每道题一张小卡片 flex 平铺：柔和色条填充到得分处，上下出头的高对比竖线标出拦截阈值。 */
 export function JevScoreBars({ scores }: { scores: JevScores }) {
   const { threshold, blockIfBelow, items } = scores
   const line = threshold.toFixed(2)
   return (
-    <div className='space-y-2.5'>
+    <div className='space-y-2'>
       <p className='text-[11px] text-[var(--text-tertiary)]'>
         JEV 逐题得分（0–1），竖线为阈值 {line}，
         {blockIfBelow ? '低于阈值拦截' : '达到阈值拦截'}。内置题分数越高越安全
       </p>
-      {items.map((item) => {
-        const pct = Math.max(0, Math.min(100, item.score * 100))
-        const wrongSide = blockIfBelow
-          ? item.score < threshold
-          : item.score >= threshold
-        const [state, fg, bar] = item.hit
-          ? ['拦截', 'text-[var(--status-bad)]', 'bg-[var(--status-bad-solid)]']
-          : wrongSide
+      <div className='flex flex-wrap gap-2'>
+        {items.map((item) => {
+          const pct = Math.max(0, Math.min(100, item.score * 100))
+          const wrongSide = blockIfBelow
+            ? item.score < threshold
+            : item.score >= threshold
+          const [state, fg, bar, cardTone] = item.hit
             ? [
-                '临界放行',
-                'text-[var(--status-caution)]',
-                'bg-[var(--status-caution-solid)]',
+                '拦截',
+                'text-[var(--status-bad)]',
+                'bg-[var(--status-bad-solid)]/75',
+                'border-[var(--status-bad)]/35 bg-[var(--status-bad-bg)]/40',
               ]
-            : ['通过', 'text-[var(--status-ok)]', 'bg-[var(--status-ok-solid)]']
-        return (
-          <div key={item.id} className='space-y-1'>
-            <div className='flex items-baseline justify-between gap-2 text-[11px]'>
-              <span className='min-w-0 font-medium break-words text-foreground'>
-                {item.label}
-              </span>
-              <span
-                className={cn(
-                  'shrink-0 font-mono font-semibold tabular-nums',
-                  fg
-                )}
-              >
-                {item.score.toFixed(3)} {state}
-              </span>
-            </div>
+            : wrongSide
+              ? [
+                  '临界放行',
+                  'text-[var(--status-caution)]',
+                  'bg-[var(--caution-2)]',
+                  'border-[var(--status-caution)]/30 bg-[var(--status-caution-bg)]/35',
+                ]
+              : [
+                  '通过',
+                  'text-[var(--status-ok)]',
+                  'bg-[var(--ok-2)]',
+                  'border-[var(--hairline)] bg-muted/20',
+                ]
+          return (
             <div
-              role='meter'
-              aria-label={item.label}
-              aria-valuemin={0}
-              aria-valuemax={1}
-              aria-valuenow={item.score}
-              aria-valuetext={`${item.score.toFixed(3)}，${state}，阈值 ${line}`}
-              className='relative h-2 w-full overflow-hidden rounded-full bg-[var(--track)]'
+              key={item.id}
+              className={cn(
+                'min-w-[180px] flex-1 basis-[210px] space-y-1.5 rounded-md border px-2.5 py-2 sm:max-w-[320px]',
+                cardTone
+              )}
             >
-              <div
-                className={cn('h-full rounded-full', bar)}
-                style={{ width: `${pct}%` }}
-              />
-              <span
-                aria-hidden='true'
-                className='absolute inset-y-0 w-0.5 bg-foreground/60'
-                style={{ left: `${threshold * 100}%` }}
-              />
+              <div className='flex items-baseline justify-between gap-2 text-[11px]'>
+                <span className='min-w-0 font-medium break-words text-foreground'>
+                  {item.label}
+                </span>
+                <span
+                  className={cn(
+                    'shrink-0 font-mono font-semibold tabular-nums',
+                    fg
+                  )}
+                >
+                  {item.score.toFixed(3)} {state}
+                </span>
+              </div>
+              <div className='py-1'>
+                <div
+                  role='meter'
+                  aria-label={item.label}
+                  aria-valuemin={0}
+                  aria-valuemax={1}
+                  aria-valuenow={item.score}
+                  aria-valuetext={`${item.score.toFixed(3)}，${state}，阈值 ${line}`}
+                  className='relative h-1.5 w-full rounded-full bg-[var(--track)]'
+                >
+                  <div className='h-full w-full overflow-hidden rounded-full'>
+                    <div
+                      className={cn('h-full rounded-full', bar)}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                  <span
+                    aria-hidden='true'
+                    className='pointer-events-none absolute -inset-y-1 w-0.5 -translate-x-1/2 rounded-full bg-foreground shadow-[0_0_0_1px_var(--card)]'
+                    style={{ left: `${threshold * 100}%` }}
+                  />
+                </div>
+              </div>
             </div>
-          </div>
-        )
-      })}
+          )
+        })}
+      </div>
     </div>
   )
 }
