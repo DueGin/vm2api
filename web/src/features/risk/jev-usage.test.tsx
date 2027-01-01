@@ -1,12 +1,13 @@
-import type { ReactNode } from 'react'
+import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { NumericDraftInput, normalizeNumericDraft } from './blocks'
 import { RiskAuditPage } from './index'
 import { JevUsagePanel } from './jev-usage'
 import { usageMoney } from './jev-usage-format'
 import { jevKeyStatusTone } from './model'
-import { ModelSettings } from './model-settings'
+import { ModelSettings, NumField } from './model-settings'
 import { SessionBlockCopySettings } from './session-block-copy-settings'
 
 const riskHarness = vi.hoisted(() => ({
@@ -531,6 +532,77 @@ describe('JEV prescreen advanced collapsible settings', () => {
     } finally {
       refusalGuardsState.data = prevRefusal
       riskHarness.blockerStatus = 'idle'
+      client.clear()
+    }
+  })
+
+  it('allows decimal values in NumField when integer={false} and preserves decimal JEV thresholds', () => {
+    expect(normalizeNumericDraft(0.5, false)).toBe(0.5)
+    expect(normalizeNumericDraft(0.35, false)).toBe(0.35)
+    expect(normalizeNumericDraft(0.5, undefined)).toBe(0.5)
+    expect(normalizeNumericDraft(0.5, 'round')).toBe(1)
+    expect(normalizeNumericDraft(0.4, 'round')).toBe(0)
+    expect(normalizeNumericDraft(1.9, 'floor')).toBe(1)
+
+    const decimalEl = NumField({
+      id: 'jev-threshold',
+      label: '阈值',
+      min: 0,
+      max: 1,
+      step: 0.05,
+      integer: false,
+      value: 0.45,
+      onCommit: () => {},
+    }) as ReactElement<{ children: ReactNode[] }>
+    const decimalInput = decimalEl.props.children.find(
+      (child): child is ReactElement<{ integer?: unknown }> =>
+        isValidElement(child) && child.type === NumericDraftInput
+    )
+    expect(decimalInput?.props.integer).toBe(false)
+
+    const intEl = NumField({
+      id: 'jev-dedup',
+      label: '去重（秒）',
+      min: 0,
+      max: 3600,
+      value: 60,
+      onCommit: () => {},
+    }) as ReactElement<{ children: ReactNode[] }>
+    const intInput = intEl.props.children.find(
+      (child): child is ReactElement<{ integer?: unknown }> =>
+        isValidElement(child) && child.type === NumericDraftInput
+    )
+    expect(intInput?.props.integer).toBe('round')
+
+    jevInterceptState.data = {
+      enabled: true,
+      provider: 'jev',
+      base_url: 'https://api.typesafe.ai',
+      model: 'jev-latest',
+      timeout_ms: 4000,
+      safety_instruction: '',
+      safety_threshold: 0.45,
+      block_if_below: true,
+      fail_open: true,
+      dedup_sec: 60,
+      max_state_chars: 16000,
+      endpoints: [],
+      question_bank: [],
+      builtin_questions: [],
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    })
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('id="jev-threshold"')
+      expect(html).toContain('value="0.45"')
+      expect(html).toContain('step="0.05"')
+    } finally {
       client.clear()
     }
   })

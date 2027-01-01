@@ -1202,7 +1202,7 @@ export function ModelSettings({
             min={0}
             max={1}
             step={0.05}
-            integer={undefined}
+            integer={false}
             value={draft.safety_threshold ?? 0.5}
             onCommit={(v) => setDraft({ ...draft, safety_threshold: v })}
           />
@@ -1272,7 +1272,7 @@ export function ModelSettings({
   )
 }
 
-function NumField({
+export function NumField({
   id,
   label,
   integer = 'round',

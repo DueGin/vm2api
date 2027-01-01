@@ -204,6 +204,17 @@ export function ActionConfirm({
   )
 }
 
+export function normalizeNumericDraft(
+  n: number,
+  integer?: 'floor' | 'round' | false
+): number {
+  return integer === 'floor'
+    ? Math.floor(n)
+    : integer === 'round'
+      ? Math.round(n)
+      : n
+}
+
 export function NumericDraftInput({
   value,
   min,
@@ -220,12 +231,11 @@ export function NumericDraftInput({
   min: number
   max?: number
   requireMinOnChange?: boolean
-  integer?: 'floor' | 'round'
+  integer?: 'floor' | 'round' | false
   onCommit: (next: number) => void
 }) {
   const [draft, setDraft] = useState<string | null>(null)
-  const norm = (n: number) =>
-    integer === 'floor' ? Math.floor(n) : integer ? Math.round(n) : n
+  const norm = (n: number) => normalizeNumericDraft(n, integer)
   return (
     <Input
       {...props}
