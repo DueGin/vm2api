@@ -380,6 +380,7 @@ pub fn persist_oauth_to_vm(
     {
         let c = claude_mut(vm);
         c.insert("refresh_error".into(), Value::Null);
+        c.shift_remove("refresh_error_at");
         c.insert("refreshed_at".into(), json!(iso_now));
         let tv = if truthy(n.get("_token_version")) {
             n["_token_version"].clone()

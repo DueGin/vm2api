@@ -988,6 +988,14 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
                 or_null(&[at(c, "refresh_error")])
             },
         )
+        .opt(
+            "refresh_error_at",
+            if !is_codex && truthy(at(c, "refresh_error")) {
+                or(&[at(c, "refresh_error_at"), vm.get("refresh_error_at")]).cloned()
+            } else {
+                None
+            },
+        )
         .set(
             "account_tier",
             if is_codex {

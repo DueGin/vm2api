@@ -1035,8 +1035,10 @@ pub fn mark_vm_refresh_error(
         .unwrap_or_else(|| json!({}));
     crate::import::strip_credential_secrets(&mut claude);
     let code = refresh_error_code_of(result);
+    let error_at = json!(js::iso_from_ms(now_ms));
     if let Some(c) = claude.as_object_mut() {
         c.insert("refresh_error".into(), json!(code));
+        c.insert("refresh_error_at".into(), error_at.clone());
     }
     obj(vm).insert("claude".into(), claude);
     let fatal = classify_credential_refresh(result) == "fatal";
@@ -1107,7 +1109,7 @@ pub fn mark_vm_refresh_error(
         }
         normalized_reason = Some(n);
     }
-    obj(vm).insert("updated_at".into(), json!(js::iso_from_ms(now_ms)));
+    obj(vm).insert("updated_at".into(), error_at);
     let mut lifecycle = Vec::new();
     if fatal {
         let slot_id = {
@@ -1177,9 +1179,36 @@ pub fn clear_upgrade_required(vm: &mut Value, now_ms: i64) -> bool {
     crate::import::strip_credential_secrets(&mut claude);
     if let Some(c) = claude.as_object_mut() {
         c.insert("refresh_error".into(), Value::Null);
+        c.shift_remove("refresh_error_at");
     }
     let m = obj(vm);
     m.insert("claude".into(), claude);
     m.insert("updated_at".into(), json!(js::iso_from_ms(now_ms)));
     true
+}
+
+#[test]
+fn claude_refresh_error_at_is_set_and_cleared_with_the_error() {
+    let mut vm = json!({"id": "vm-test", "platform": "anthropic"});
+    let reap = DeadSlotReapConfig::default();
+    let failure = json!({"error_code": "worker_timeout", "attempt_guard": false});
+    mark_vm_refresh_error(&mut vm, "vm-test", &failure, &reap, 1000);
+    assert_eq!(vm["claude"]["refresh_error_at"], js::iso_from_ms(1000));
+    assert!(clear_upgrade_required(&mut vm, 2000));
+    assert!(vm["claude"]["refresh_error_at"].is_null());
+
+    let revoked = json!({"error_code": "oauth_revoked"});
+    mark_vm_refresh_error(&mut vm, "vm-test", &revoked, &reap, 3000);
+    assert_eq!(vm["claude"]["refresh_error_at"], js::iso_from_ms(3000));
+    crate::import::persist_oauth_to_vm(
+        &mut vm,
+        &json!({"access_token": "live"}),
+        &crate::import::PersistOptions {
+            accept_live_grant: true,
+            ..Default::default()
+        },
+        4000,
+    );
+    assert!(vm["claude"]["refresh_error"].is_null());
+    assert!(vm["claude"]["refresh_error_at"].is_null());
 }

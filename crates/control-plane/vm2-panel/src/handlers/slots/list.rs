@@ -762,6 +762,61 @@ mod tests {
     use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
 
     #[test]
+    fn claude_refresh_error_at_tracks_the_error_across_list_and_detail_reads() {
+        let mut inputs = ListInputs::default();
+        inputs.credential_files.insert(
+            "vm-test".into(),
+            json!({"has_access": true, "has_refresh": true}),
+        );
+        let check = |raw: &Value, inputs: &ListInputs, expected: Value| {
+            for now in [1_800_000_000_000.0, 1_800_000_060_000.0] {
+                let list = build_vm_list(
+                    std::slice::from_ref(raw),
+                    inputs,
+                    PanelRole::Admin,
+                    None,
+                    now,
+                );
+                let detail = build_vm_detail(
+                    "vm-test",
+                    Some(raw),
+                    &[],
+                    inputs,
+                    &DetailFacts::default(),
+                    "admin",
+                    None,
+                    false,
+                    now,
+                )
+                .unwrap();
+                for vm in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                    assert_eq!(vm["worker_credential"]["observed_at"].as_f64(), Some(now));
+                    assert_eq!(vm.get("refresh_error_at"), Some(&expected));
+                }
+            }
+        };
+        let mut raw = json!({"id": "vm-test", "platform": "anthropic", "claude": {}});
+        check(&raw, &inputs, Value::Null);
+        raw["claude"]["refresh_error"] = json!("oauth_revoked");
+        check(&raw, &inputs, Value::Null);
+        let parked = json!("2027-01-01T15:19:39.083Z");
+        raw["unschedulable"] = json!({"at": parked, "detail": {"refresh_error": "invalid_grant"}});
+        check(&raw, &inputs, Value::Null);
+        raw["unschedulable"]["detail"]["refresh_error"] = json!("oauth_revoked");
+        check(&raw, &inputs, parked);
+        let recorded = json!("2027-01-01T15:20:00.000Z");
+        raw["claude"]["refresh_error_at"] = recorded.clone();
+        check(&raw, &inputs, recorded.clone());
+        raw["claude"]["refresh_error"] = Value::Null;
+        check(&raw, &inputs, Value::Null);
+        let runtime = json!({"refresh_error": "timeout", "refresh_error_at": recorded});
+        inputs.runtime_by_id = Some([("vm-test".into(), runtime)].into());
+        check(&raw, &inputs, recorded);
+        raw["claude"] = json!({"refresh_error": "invalid_grant"});
+        check(&raw, &inputs, Value::Null);
+    }
+
+    #[test]
     fn list_and_detail_report_the_saved_warmup_even_when_auto_start_is_off() {
         let inputs = ListInputs {
             routing: json!({"warmup": {"enabled": false, "fatal_window_hours": 2}}),

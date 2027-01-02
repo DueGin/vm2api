@@ -2938,39 +2938,38 @@ pub fn enrich_vm_with(
         "unschedulable_at",
         or_null(&[path(Some(&v), &["unschedulable", "at"])]),
     )
-    .set("circuit", circuit)
-    .set(
-        "refresh_error",
-        if is_codex {
-            or_null(&[
-                v.get("refresh_error"),
-                path(Some(&v), &["codex", "refresh_error"]),
-            ])
-        } else {
-            or_null(&[
-                v.get("refresh_error"),
-                path(Some(&v), &["claude", "refresh_error"]),
-                at(rt, "refresh_error"),
-            ])
-        },
-    )
-    .set(
-        "refresh_error_at",
-        if is_codex {
-            or_null(&[
-                v.get("refresh_error_at"),
-                path(Some(&v), &["codex", "refresh_error_at"]),
-            ])
-        } else {
-            or_null(&[
-                v.get("refresh_error_at"),
-                path(Some(&v), &["claude", "refresh_error_at"]),
-                at(rt, "refresh_error_at"),
-                at(worker_cred, "observed_at"),
-            ])
-        },
-    )
-    .set(
+    .set("circuit", circuit);
+    let displayed_error = if is_codex {
+        or_null(&[v.get("refresh_error"), v.pointer("/codex/refresh_error")])
+    } else {
+        or_null(&[
+            v.get("refresh_error"),
+            v.pointer("/claude/refresh_error"),
+            at(rt, "refresh_error"),
+        ])
+    };
+    let error_at = if is_codex {
+        or_null(&[
+            v.get("refresh_error_at"),
+            v.pointer("/codex/refresh_error_at"),
+        ])
+    } else if displayed_error.is_null() {
+        Value::Null
+    } else {
+        // Older records only timestamped the park caused by this specific refresh failure.
+        or_null(&[
+            v.get("refresh_error_at"),
+            v.pointer("/claude/refresh_error_at"),
+            at(rt, "refresh_error_at")
+                .filter(|_| at(rt, "refresh_error") == Some(&displayed_error)),
+            v.pointer("/unschedulable/at").filter(|_| {
+                v.pointer("/unschedulable/detail/refresh_error") == Some(&displayed_error)
+            }),
+        ])
+    };
+    o.set("refresh_error", displayed_error)
+        .set("refresh_error_at", error_at);
+    o.set(
         "revoked_at",
         or_null(&[v.get("revoked_at"), v.get("invalid_at")]),
     )
